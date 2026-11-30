@@ -578,7 +578,7 @@ mod tests {
     fn status_while_running_shows_live_start_time_link_and_latest_words() {
         let text = render_status(
             ExecutorKind::T3,
-            "LeadGen",
+            "my-app",
             1_700_000_000,
             Duration::from_secs(5),
             &progress(true, Some("Reading  the\nsearch   code"), false),
@@ -586,7 +586,7 @@ mod tests {
         );
         assert_eq!(
             text,
-            "⏳ `t3` is working in `LeadGen` · started <t:1700000000:R> · [open in T3](<https://app.t3.codes/threads/x/y>)\n> Reading the search code"
+            "⏳ `t3` is working in `my-app` · started <t:1700000000:R> · [open in T3](<https://app.t3.codes/threads/x/y>)\n> Reading the search code"
         );
     }
 
@@ -627,7 +627,7 @@ mod tests {
     fn final_status_shows_duration_and_drops_the_latest_words() {
         let done = render_status(
             ExecutorKind::T3,
-            "LeadGen",
+            "my-app",
             42,
             Duration::from_secs(3725),
             &progress(true, Some("pong"), false),
@@ -635,17 +635,17 @@ mod tests {
         );
         assert_eq!(
             done,
-            "✅ `t3` finished in `LeadGen` after 1:02:05 · [open in T3](<https://app.t3.codes/threads/x/y>)"
+            "✅ `t3` finished in `my-app` after 1:02:05 · [open in T3](<https://app.t3.codes/threads/x/y>)"
         );
         let failed = render_status(
             ExecutorKind::T3,
-            "LeadGen",
+            "my-app",
             42,
             Duration::from_secs(75),
             &Progress::default(),
             Some(false),
         );
-        assert_eq!(failed, "❌ `t3` failed in `LeadGen` after 1:15");
+        assert_eq!(failed, "❌ `t3` failed in `my-app` after 1:15");
     }
 
     #[test]

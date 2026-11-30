@@ -1,21 +1,37 @@
 # agent-bots
 
+> [!WARNING]
+> **Work in progress.** This is an early personal tool, shared as it is being
+> built. Config keys, behaviour and the code layout change without notice,
+> there are no releases, and nothing here is supported. It turns chat messages
+> into coding-agent runs on your own machine, so read
+> [Security](#security-read-this-first) before you run it.
+
 Proactive agent bots: an event from outside starts a coding-agent run in the
 right project, and the answer goes back to where the event came from.
 
-This first version has one source and two executors:
+**Status**
+
+| | |
+|---|---|
+| Works today | Discord mentions start runs, live status message, follow-ups by reply |
+| Tested on | macOS only, with T3 Code and Claude Code installed |
+| Planned | scheduled check-ins (the bot messages first), webhook sources (GitHub CI, Sentry) |
+| Not covered live yet | splitting long answers in a real channel, the `claude` executor through Discord follow-ups |
+
+It has one source and two executors:
 
 - **Source: Discord.** Mention the bot in a configured channel; the message
   text (without the mention) becomes the task.
 - **Executor `t3`:** runs the task as a T3 Code thread with
-  `t3 thread start <project> - --wait --json`.
+  `t3 thread start <project> - --json`, then follows it with `t3 thread show`.
 - **Executor `claude`:** runs the task with Claude Code headless,
   `claude -p --output-format json`, in the project folder.
 
 The bot replies straight away with a status message and keeps it up to date
 while the run goes on:
 
-> ⏳ `t3` is working in `LeadGen` · started 2 minutes ago · [open in T3](…)
+> ⏳ `t3` is working in `my-app` · started 2 minutes ago · [open in T3](…)
 > > Reading the search code…
 
 For `t3` runs it shows the T3 Code link as soon as the thread exists, the
