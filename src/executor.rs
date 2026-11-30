@@ -41,10 +41,25 @@ pub struct RunOutput {
     pub reference: Option<String>,
 }
 
+/// What a run is doing right now. Executors report what they can; the source
+/// decides how and how often to show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// Where to watch the run live, e.g. the T3 Code thread link.
+    pub link: Option<String>,
+    /// The latest thing the agent said during this run.
+    pub latest: Option<String>,
+    /// The agent is blocked on an approval or a question.
+    pub waiting_for_input: bool,
+}
+
+pub type ProgressSender = tokio::sync::watch::Sender<Progress>;
+
 #[async_trait]
 pub trait Executor: Send + Sync {
-    /// Runs the job to completion. An `Err` carries a message fit to show the user.
-    async fn run(&self, job: &Job) -> anyhow::Result<RunOutput>;
+    /// Runs the job to completion, publishing progress on `progress` as it goes.
+    /// An `Err` carries a message fit to show the user.
+    async fn run(&self, job: &Job, progress: &ProgressSender) -> anyhow::Result<RunOutput>;
 }
 
 pub type Executors = HashMap<ExecutorKind, Arc<dyn Executor>>;
@@ -166,6 +181,11 @@ pub(crate) mod test_support {
 
     /// A task full of shell metacharacters; if it ever reaches a shell, `pwned` appears.
     pub const HOSTILE_TASK: &str = "hi $(touch pwned) `touch pwned`; touch pwned && echo 'x' \"y\"";
+
+    /// A progress channel nobody reads.
+    pub fn progress() -> super::ProgressSender {
+        tokio::sync::watch::channel(super::Progress::default()).0
+    }
 }
 
 #[cfg(test)]
@@ -234,11 +254,19 @@ mod live_tests {
     #[tokio::test]
     #[ignore = "runs the real t3 CLI"]
     async fn real_t3_replies_pong() {
+        let (tx, rx) = tokio::sync::watch::channel(Progress::default());
         let out = T3Executor::new(T3Config::default())
-            .run(&pong_job())
+            .run(&pong_job(), &tx)
             .await
             .unwrap();
         println!("t3 result: {out:?}");
+        println!("t3 last progress: {:?}", *rx.borrow());
+        assert!(
+            rx.borrow()
+                .link
+                .as_deref()
+                .is_some_and(|l| l.starts_with("https://"))
+        );
         assert_eq!(
             out.reply.trim().trim_end_matches('.').to_lowercase(),
             "pong"
@@ -253,7 +281,10 @@ mod live_tests {
             permission_mode: PermissionMode::Plan,
             ..ClaudeConfig::default()
         };
-        let out = ClaudeExecutor::new(config).run(&pong_job()).await.unwrap();
+        let out = ClaudeExecutor::new(config)
+            .run(&pong_job(), &test_support::progress())
+            .await
+            .unwrap();
         println!("claude result: {out:?}");
         assert_eq!(
             out.reply.trim().trim_end_matches('.').to_lowercase(),

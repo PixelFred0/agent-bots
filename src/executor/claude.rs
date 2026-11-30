@@ -6,7 +6,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{Executor, Job, RunOutput, run_process, stderr_tail};
+use super::{Executor, Job, ProgressSender, RunOutput, run_process, stderr_tail};
 use crate::config::ClaudeConfig;
 
 pub struct ClaudeExecutor {
@@ -39,7 +39,7 @@ impl ClaudeExecutor {
 
 #[async_trait]
 impl Executor for ClaudeExecutor {
-    async fn run(&self, job: &Job) -> anyhow::Result<RunOutput> {
+    async fn run(&self, job: &Job, _progress: &ProgressSender) -> anyhow::Result<RunOutput> {
         let output = run_process(
             &self.config.command,
             &self.args(),
@@ -91,7 +91,7 @@ fn interpret(output: &Output) -> anyhow::Result<RunOutput> {
 mod tests {
     use super::*;
     use crate::config::PermissionMode;
-    use crate::executor::test_support::{HOSTILE_TASK, fake_command};
+    use crate::executor::test_support::{HOSTILE_TASK, fake_command, progress};
 
     fn job(dir: &std::path::Path) -> Job {
         Job {
@@ -125,7 +125,10 @@ cat > {d}/stdin
 echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"s-1"}}'"#
             ),
         );
-        let out = executor(cmd).run(&job(dir.path())).await.unwrap();
+        let out = executor(cmd)
+            .run(&job(dir.path()), &progress())
+            .await
+            .unwrap();
         assert_eq!(
             out,
             RunOutput {
@@ -162,7 +165,7 @@ echo '{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":
 exit 1"#,
         );
         let err = executor(cmd)
-            .run(&job(dir.path()))
+            .run(&job(dir.path()), &progress())
             .await
             .unwrap_err()
             .to_string();
@@ -174,7 +177,7 @@ exit 1"#,
         let dir = tempfile::tempdir().unwrap();
         let cmd = fake_command(dir.path(), "claude", "echo 'Invalid API key' >&2\nexit 1");
         let err = executor(cmd)
-            .run(&job(dir.path()))
+            .run(&job(dir.path()), &progress())
             .await
             .unwrap_err()
             .to_string();
