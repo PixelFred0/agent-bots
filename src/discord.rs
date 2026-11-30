@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use serenity::Client;
 use serenity::all::{
-    Context as Ctx, CreateAllowedMentions, CreateMessage, EditMessage, EventHandler,
-    GatewayIntents, Message, Ready, UserId,
+    ChannelId, Context as Ctx, CreateAllowedMentions, CreateMessage, EditMessage, EventHandler,
+    GatewayIntents, Http, Message, Ready, UserId,
 };
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -160,11 +160,7 @@ impl EventHandler for Handler {
                 continue_from: None,
             },
         };
-        let project_name = job
-            .project
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| job.project.display().to_string());
+        let project_name = project_name(&job.project);
 
         eprintln!(
             "discord: user {} in channel {}: running {} in {}{}",
@@ -274,19 +270,47 @@ async fn edit(ctx: &Ctx, sent: Option<&Message>, text: &str) {
     }
 }
 
-/// Posts `text` as replies to `msg`, split to Discord's length limit, with all
-/// pings disabled so agent output cannot mention @everyone or users.
+/// Posts `text` as replies to `msg`. Failures are logged, not fatal.
 async fn reply(ctx: &Ctx, msg: &Message, text: &str) {
-    for chunk in split_message(text, MESSAGE_LIMIT) {
-        let message = CreateMessage::new()
-            .content(chunk)
-            .reference_message(msg)
-            .allowed_mentions(CreateAllowedMentions::new());
-        if let Err(err) = msg.channel_id.send_message(&ctx.http, message).await {
-            eprintln!("discord: could not send reply in {}: {err}", msg.channel_id);
-            return;
-        }
+    if let Err(err) = send_split(&ctx.http, msg.channel_id, Some(msg), text).await {
+        eprintln!("discord: could not send reply in {}: {err}", msg.channel_id);
     }
+}
+
+/// Posts `text` in a channel without a message to answer: how a source that
+/// starts the conversation itself (a scheduled check-in) reaches the owner.
+/// It needs only the REST client, not the gateway connection.
+pub async fn post(http: &Http, channel_id: u64, text: &str) -> anyhow::Result<()> {
+    send_split(http, ChannelId::new(channel_id), None, text).await?;
+    Ok(())
+}
+
+/// Sends `text` split to Discord's length limit, with all pings disabled so
+/// agent output cannot mention @everyone or users.
+async fn send_split(
+    http: &Http,
+    channel_id: ChannelId,
+    in_reply_to: Option<&Message>,
+    text: &str,
+) -> serenity::Result<()> {
+    for chunk in split_message(text, MESSAGE_LIMIT) {
+        let mut message = CreateMessage::new()
+            .content(chunk)
+            .allowed_mentions(CreateAllowedMentions::new());
+        if let Some(msg) = in_reply_to {
+            message = message.reference_message(msg);
+        }
+        channel_id.send_message(http, message).await?;
+    }
+    Ok(())
+}
+
+/// The folder name of a project, for status lines.
+pub fn project_name(project: &std::path::Path) -> String {
+    project
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| project.display().to_string())
 }
 
 /// The route to run for a message, or `None` to ignore it silently.
@@ -303,10 +327,7 @@ pub fn route_for(
     if author_is_bot || !mentions_bot || !config.allowed_user_ids.contains(&author_id) {
         return None;
     }
-    config
-        .channels
-        .iter()
-        .find(|route| route.channel_id == channel_id)
+    config.route(channel_id)
 }
 
 /// Removes every mention of the bot (`<@id>` and the older `<@!id>`) and trims.
