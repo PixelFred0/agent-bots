@@ -1,2 +1,171 @@
 # agent-bots
-Proactive agent bots: events from chat and webhooks start coding-agent runs
+
+Proactive agent bots: an event from outside starts a coding-agent run in the
+right project, and the answer goes back to where the event came from.
+
+This first version has one source and two executors:
+
+- **Source: Discord.** Mention the bot in a configured channel; the message
+  text (without the mention) becomes the task.
+- **Executor `t3`:** runs the task as a T3 Code thread with
+  `t3 thread start <project> - --wait --json`.
+- **Executor `claude`:** runs the task with Claude Code headless,
+  `claude -p --output-format json`, in the project folder.
+
+The bot replies straight away with a short "Started" message, then with the
+agent's final answer (split into 2000-character Discord messages) or a plain
+error message. The answer ends with the T3 thread id or Claude session id, so
+you can follow up in T3 Code (`t3 thread send <id> ...`) or with
+`claude --resume <id>`.
+
+## Security: read this first
+
+A Discord message becomes a prompt for a coding agent running on this machine,
+as your user.
+
+- The bot acts only on messages that **@mention it**, from a user in
+  `discord.allowed_user_ids`, in a channel listed under `discord.channels`.
+  Everything else is ignored without a reply. **An empty allowlist means
+  nobody.** Messages from bots are always ignored, and messages in a thread
+  under a configured channel are ignored too (a thread has its own channel ID).
+- The task reaches `t3` / `claude` on stdin. No shell is involved, so shell
+  metacharacters in a message are just text.
+- Replies are sent with all pings disabled, so agent output cannot ping
+  `@everyone` or other users.
+- The token comes from the `DISCORD_TOKEN` environment variable. The config
+  file rejects unknown keys, so a token pasted into it fails to load.
+
+**What an allowed user can make the agent do:** anything the agent can do in
+that project with its permission settings. They can ask it to read any file
+the agent can read (including outside the project, if the agent's tools allow
+it), change code, and, where shell commands are allowed, run commands as your
+user, which includes network access. Treat everyone on the allowlist as
+someone you would hand your keyboard to for that project.
+
+**The executor's own permission mode is the real limit**, not this bot:
+
+- `claude`: `executors.claude.permission_mode` is passed as
+  `--permission-mode`, together with `--permission-prompts none`, so anything
+  that would ask for approval is denied. The default, `acceptEdits`, lets the
+  agent edit files in the project but not run shell commands that are not
+  already allowed in your Claude Code settings. `plan` is read-only.
+  `bypassPermissions` lets it do anything; don't use it here.
+- `t3`: the `t3` CLI has no permission flag. The thread runs with whatever
+  runtime and approval mode T3 Code uses for new threads in that project. If
+  the agent stops to ask for approval, the bot reports that the thread is
+  waiting and you answer in T3 Code.
+
+Anyone who can read the Discord channel can read the answers, so use private
+channels.
+
+## Setup
+
+### 1. Create the Discord bot
+
+1. Open <https://discord.com/developers/applications> and click
+   **New Application**. Give it a name.
+2. **Bot** tab:
+   - Click **Reset Token**, copy the token. This is `DISCORD_TOKEN`; keep it
+     out of the repo and the config file.
+   - Turn **Public Bot** off, so only you can add it to servers.
+   - **Privileged Gateway Intents:** leave all three off. The bot connects with
+     the `GUILDS` and `GUILD_MESSAGES` intents only. Discord includes the
+     message text for messages that mention the bot even without the
+     privileged *Message Content* intent, and the bot only acts on mentions.
+3. **OAuth2 → URL Generator** (or build the URL by hand):
+   - Scopes: `bot`.
+   - Bot permissions: **View Channels**, **Send Messages**,
+     **Read Message History** (needed to reply to a message).
+   - The resulting URL, with your application ID from **General Information**:
+     ```
+     https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot&permissions=68608
+     ```
+   Open it and add the bot to your server. Make sure it can see the channels
+   you configure (for private channels, add the bot's role to the channel).
+
+### 2. Find the IDs
+
+In Discord, turn on **User Settings → Advanced → Developer Mode**. Then:
+
+- right-click a channel → **Copy Channel ID**,
+- right-click yourself → **Copy User ID**.
+
+### 3. Write the config
+
+```sh
+cp agent-bots.example.toml agent-bots.toml   # agent-bots.toml is git-ignored
+```
+
+```toml
+prompt_template = """
+A request arrived from Discord. Work on it in this project and finish with a
+short answer suitable for a chat message.
+
+Request:
+{task}
+"""
+
+[discord]
+allowed_user_ids = [123456789012345678]          # your user ID
+
+[[discord.channels]]
+channel_id = 234567890123456789
+project = "~/software-projects/agent-bots"
+executor = "t3"                                   # or "claude"
+# worktree = "main"                               # t3 only: fresh git worktree from this ref
+
+[executors.t3]
+command = "t3"
+# provider = "claudeAgent"                        # needs model
+# model = "claude-opus-5-5"
+timeout_secs = 3600
+
+[executors.claude]
+command = "claude"
+permission_mode = "acceptEdits"                   # acceptEdits | plan | dontAsk | auto | manual | bypassPermissions
+# model = "sonnet"
+timeout_secs = 3600
+```
+
+The config is checked at startup: `{task}` must appear in the template, each
+channel may appear once, every project must be an existing folder, and unknown
+keys are errors.
+
+### 4. Run it
+
+```sh
+cargo build --release
+export DISCORD_TOKEN='...'
+./target/release/agent-bots agent-bots.toml
+```
+
+For T3 runs, T3 Code must be running (the `t3` CLI talks to its server), and
+the project must be a T3 Code project. Then in a configured channel:
+
+> @agent-bots fix the failing test in src/config.rs
+
+Each mention starts its own run; several can run at once. Two runs in the same
+project folder can step on each other, so for busy channels give the `t3`
+route a `worktree`. A run is stopped after `timeout_secs`.
+
+## Development
+
+```sh
+cargo build
+cargo test                      # no Discord, no model calls: fake t3/claude scripts
+cargo clippy --all-targets -- -D warnings
+cargo test -- --ignored --nocapture   # real t3 and claude runs ("pong"), costs model calls
+```
+
+### Layout
+
+- `src/source.rs`: the `Source` trait. A source receives events, turns them
+  into jobs and reports results back to the origin.
+- `src/discord.rs`: the Discord source, plus the pure parts (allowlist
+  decision, mention stripping, message splitting).
+- `src/executor.rs`: the `Executor` trait (`Job` in, `RunOutput` or error
+  out) and the shared child-process runner; `src/executor/{t3,claude}.rs`.
+- `src/config.rs`: the TOML config.
+
+A webhook source (Sentry, GitHub, PostHog) is a new `Source` implementation
+plus a config section for its routes; the executors don't change.
