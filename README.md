@@ -40,9 +40,12 @@ while the run goes on:
 For `t3` runs it shows the T3 Code link as soon as the thread exists, the
 latest thing the agent said, and when the agent waits for an approval or an
 answer in T3 Code. `claude` runs show only the running time for now. When the
-run ends the status turns into ✅ or ❌ with the duration, and the agent's final
-answer arrives as a new reply (split into 2000-character Discord messages), or
-a plain error message. The answer ends with the T3 thread id or Claude session id.
+run ends the status message is deleted, and the agent's final answer (or an
+error) arrives as a new reply. Long answers are split into 2000-character
+Discord messages. The last chunk ends with a small footer carrying the executor,
+duration, T3 link when available, and T3 thread id or Claude session id when
+known. If deleting the status fails, it is updated to its final state instead;
+the answer is still sent.
 
 **Follow-ups:** reply to the bot's status message or to the end of its answer
 (Discord's *Reply*, with the ping left **on**), and your text goes into the same

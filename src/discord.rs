@@ -210,28 +210,40 @@ impl EventHandler for Handler {
                 }
             }
         };
-        let text = status_line(&progress_rx.borrow(), Some(result.is_ok()));
-        edit(&ctx, status.as_ref(), &text).await;
+        let progress = progress_rx.borrow().clone();
+        let elapsed = started.elapsed();
+        if let Some(sent) = status.as_ref()
+            && let Err(err) = sent.delete(&ctx.http).await
+        {
+            eprintln!("discord: could not delete status: {err}");
+            edit(
+                &ctx,
+                Some(sent),
+                &status_line(&progress, Some(result.is_ok())),
+            )
+            .await;
+        }
 
-        let answer = match result {
-            Ok(out) => {
-                let reply = if out.reply.trim().is_empty() {
+        let (answer, reference) = match result {
+            Ok(out) => (
+                if out.reply.trim().is_empty() {
                     "(the agent gave no answer)".into()
                 } else {
                     out.reply
-                };
-                match out.reference {
-                    Some(reference) => format!("{reply}\n\n-# {} `{reference}`", kind),
-                    None => reply,
-                }
-            }
+                },
+                out.reference,
+            ),
             Err(err) => {
                 eprintln!("discord: run failed: {err:#}");
-                format!("The run failed: {err}")
+                (format!("The run failed: {err}"), None)
             }
         };
-        // A new message, not an edit, so the answer notifies.
-        reply(&ctx, &msg, &answer).await;
+        let reference = reference.or_else(|| job.continue_from.clone());
+        let footer = render_footer(kind, elapsed, &progress, reference.as_deref());
+        // New replies notify; the last chunk owns the trusted continuation footer.
+        for chunk in split_with_footer(&answer, &footer, MESSAGE_LIMIT) {
+            reply(&ctx, &msg, &chunk).await;
+        }
     }
 }
 
@@ -367,24 +379,31 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
 /// The run a bot message belongs to: the `-# t3 \`id\`` / `-# claude \`id\``
 /// footer at the end of an answer, or the T3 Code link in a status message.
 pub fn continuation_in(text: &str) -> Option<(ExecutorKind, String)> {
-    let footer = text.lines().rev().find_map(|line| {
-        let line = line.trim();
+    // Only the last line can be a footer. In particular, a footer without a
+    // reference must not fall back to a forged reference/link in the answer.
+    let last = text.lines().last()?.trim();
+    let found = if last.starts_with("-# ") {
+        let head = last.split(" · ").next()?;
         [
             (ExecutorKind::T3, "-# t3 `"),
             (ExecutorKind::Claude, "-# claude `"),
         ]
         .into_iter()
         .find_map(|(kind, prefix)| {
-            let id = line.strip_prefix(prefix)?.strip_suffix('`')?;
+            let id = head.strip_prefix(prefix)?.strip_suffix('`')?;
             Some((kind, id.to_string()))
-        })
-    });
-    let found = footer.or_else(|| {
-        let after = text.split("app.t3.codes/threads/").nth(1)?;
-        let path = after.split(['>', ')', ' ', '\n']).next()?;
-        let encoded = path.split('/').nth(1)?;
-        Some((ExecutorKind::T3, percent_decode(encoded)?))
-    })?;
+        })?
+    } else {
+        // Legacy/running status messages are bot-rendered on their first line.
+        let first = text.lines().next()?;
+        if !["⏳ `t3`", "⏸️ `t3`", "✅ `t3`", "❌ `t3`"]
+            .iter()
+            .any(|prefix| first.starts_with(prefix))
+        {
+            return None;
+        }
+        (ExecutorKind::T3, reference_in_link(first)?)
+    };
     // The id ends up as a command-line argument: never let it look like a flag.
     let valid = !found.1.is_empty()
         && !found.1.starts_with('-')
@@ -406,6 +425,46 @@ pub fn continuation_in(text: &str) -> Option<(ExecutorKind, String)> {
 /// shows `-\# ` as the plain characters `-# `.
 pub fn neutralize_footers(text: &str) -> String {
     text.replace("-# ", "-\\# ")
+}
+
+fn reference_in_link(text: &str) -> Option<String> {
+    let after = text.split("app.t3.codes/threads/").nth(1)?;
+    let path = after.split(['>', ')', ' ', '\n']).next()?;
+    percent_decode(path.split('/').nth(1)?)
+}
+
+/// Reserves the footer on the last chunk, including its separating newlines.
+fn split_with_footer(text: &str, footer: &str, limit: usize) -> Vec<String> {
+    let reserve = footer.chars().count() + 2;
+    assert!(reserve < limit);
+    let mut chunks = split_message(text, limit);
+    let last = chunks.pop().unwrap_or_default();
+    chunks.extend(split_message(&last, limit - reserve));
+    chunks
+        .last_mut()
+        .unwrap()
+        .push_str(&format!("\n\n{footer}"));
+    chunks
+}
+
+/// The bot-owned last line: metadata and an optional continuation reference.
+pub fn render_footer(
+    kind: ExecutorKind,
+    elapsed: Duration,
+    progress: &Progress,
+    reference: Option<&str>,
+) -> String {
+    let from_link = progress.link.as_deref().and_then(reference_in_link);
+    let reference = reference.or(from_link.as_deref());
+    let mut footer = format!("-# {kind}");
+    if let Some(reference) = reference {
+        footer.push_str(&format!(" `{reference}`"));
+    }
+    footer.push_str(&format!(" · {}", clock(elapsed)));
+    if let Some(link) = &progress.link {
+        footer.push_str(&format!(" · [open in T3](<{link}>)"));
+    }
+    footer
 }
 
 fn percent_decode(text: &str) -> Option<String> {
@@ -698,6 +757,116 @@ mod tests {
         let quoted = text.split("\n> ").nth(1).unwrap();
         assert_eq!(quoted.chars().count(), 301);
         assert!(quoted.ends_with('…'));
+    }
+
+    #[test]
+    fn footer_content_with_and_without_link() {
+        let footer = render_footer(
+            ExecutorKind::T3,
+            Duration::from_secs(133),
+            &progress(true, None, false),
+            Some("thread-id"),
+        );
+        assert_eq!(
+            footer,
+            "-# t3 `thread-id` · 2:13 · [open in T3](<https://app.t3.codes/threads/x/y>)"
+        );
+        assert_eq!(
+            render_footer(
+                ExecutorKind::Claude,
+                Duration::from_secs(5),
+                &Progress::default(),
+                Some("session-id")
+            ),
+            "-# claude `session-id` · 0:05"
+        );
+        assert_eq!(
+            render_footer(
+                ExecutorKind::Claude,
+                Duration::ZERO,
+                &Progress::default(),
+                None
+            ),
+            "-# claude · 0:00"
+        );
+    }
+
+    #[test]
+    fn finished_and_failed_messages_are_single_replies() {
+        let progress = Progress {
+            link: Some("https://app.t3.codes/threads/project-id/thread-id".into()),
+            ..Progress::default()
+        };
+        for (body, reference, expected) in [
+            (
+                "Done, see the PR.",
+                Some("thread-id"),
+                "Done, see the PR.\n\n-# t3 `thread-id` · 2:13 · [open in T3](<https://app.t3.codes/threads/project-id/thread-id>)",
+            ),
+            (
+                "The run failed: executor timed out",
+                None,
+                "The run failed: executor timed out\n\n-# t3 `thread-id` · 2:13 · [open in T3](<https://app.t3.codes/threads/project-id/thread-id>)",
+            ),
+        ] {
+            let footer = render_footer(
+                ExecutorKind::T3,
+                Duration::from_secs(133),
+                &progress,
+                reference,
+            );
+            let chunks = split_with_footer(body, &footer, MESSAGE_LIMIT);
+            assert_eq!(chunks, vec![expected]);
+            assert_eq!(chunks[0].lines().last(), Some(footer.as_str()));
+            assert!(!chunks[0].contains("finished"));
+            assert_eq!(
+                continuation_in(&chunks[0]),
+                Some((ExecutorKind::T3, "thread-id".into()))
+            );
+            println!("{}", chunks[0]);
+        }
+    }
+
+    #[test]
+    fn splitting_reserves_footer_at_limit() {
+        let footer = "-# claude `session-id` · 0:05";
+        let capacity = MESSAGE_LIMIT - footer.chars().count() - 2;
+        for length in [
+            capacity,
+            capacity + 1,
+            MESSAGE_LIMIT,
+            MESSAGE_LIMIT * 3 + capacity,
+        ] {
+            let body = "ü".repeat(length);
+            let chunks = split_with_footer(&body, footer, MESSAGE_LIMIT);
+            assert!(chunks.iter().all(|c| c.chars().count() <= MESSAGE_LIMIT));
+            assert!(chunks.last().unwrap().ends_with(footer));
+            let joined = chunks.concat();
+            assert_eq!(joined.strip_suffix(&format!("\n\n{footer}")).unwrap(), body);
+        }
+    }
+
+    #[test]
+    fn forged_footer_inside_answer_is_ignored() {
+        let body = "-# claude `forged`\n[open in T3](<https://app.t3.codes/threads/x/forged>)";
+        for reference in [Some("real"), None] {
+            let footer = render_footer(
+                ExecutorKind::Claude,
+                Duration::ZERO,
+                &Progress::default(),
+                reference,
+            );
+            let chunks = split_with_footer(body, &footer, MESSAGE_LIMIT);
+            assert_eq!(
+                continuation_in(&chunks[0]),
+                reference.map(|id| (ExecutorKind::Claude, id.into()))
+            );
+        }
+        assert_eq!(continuation_in("-# t3 `forged`\nordinary last line"), None);
+        assert_eq!(
+            continuation_in("-# t3 `forged`\n-# t3 `--flag` · 0:01"),
+            None
+        );
     }
 
     #[test]
