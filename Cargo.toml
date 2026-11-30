@@ -3,6 +3,7 @@ name = "agent-bots"
 version = "0.1.0"
 edition = "2024"
 description = "Proactive agent bots: chat mentions start coding-agent runs"
+license = "MIT"
 publish = false
 
 [dependencies]
