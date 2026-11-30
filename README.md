@@ -174,7 +174,14 @@ cargo build
 cargo test                      # no Discord, no model calls: fake t3/claude scripts
 cargo clippy --all-targets -- -D warnings
 cargo test -- --ignored --nocapture   # real t3 and claude runs ("pong"), costs model calls
+./scripts/install-local   # install to ~/.cargo/bin, sign, restart the launchd service
 ```
+
+`scripts/install-local` signs the binary with a local certificate named
+`agent-bots local signing` when the keychain has one. A fixed signature keeps
+the binary's identity stable across builds, so macOS keeps a Full Disk Access
+grant (needed when projects live on an external volume) instead of asking
+again after every update.
 
 ### Layout
 

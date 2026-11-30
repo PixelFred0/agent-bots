@@ -1,0 +1,27 @@
+#!/bin/zsh
+# Build, sign and (re)start agent-bots on this Mac.
+#
+# Signing with a fixed local certificate keeps the binary's identity stable
+# across builds, so macOS keeps the drive permission (Full Disk Access) you
+# granted once. Without the certificate the build is ad-hoc signed and macOS
+# may ask again after every update.
+set -euo pipefail
+
+identity="agent-bots local signing"
+label="local.agent-bots"
+binary="$HOME/.cargo/bin/agent-bots"
+
+cd "${0:A:h}/.."
+cargo install --path . --locked --quiet
+
+if security find-identity -p codesigning | grep -q "\"$identity\""; then
+  codesign --force --sign "$identity" --identifier "$label" "$binary"
+  echo "signed $binary as $label"
+else
+  echo "warning: no \"$identity\" certificate in the keychain; binary stays ad-hoc signed" >&2
+fi
+
+if launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1; then
+  launchctl kickstart -k "gui/$(id -u)/$label"
+  echo "restarted $label"
+fi
