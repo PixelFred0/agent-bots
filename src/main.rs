@@ -5,6 +5,7 @@
 mod config;
 mod discord;
 mod executor;
+mod github;
 mod schedule;
 mod source;
 mod store;
@@ -17,13 +18,15 @@ use tokio::task::JoinSet;
 
 use crate::config::Config;
 use crate::discord::DiscordSource;
+use crate::github::GithubSource;
 use crate::schedule::ScheduleSource;
 use crate::source::Source;
 
-const USAGE: &str = "usage: agent-bots [CONFIG] [--run-schedule NAME]
+const USAGE: &str = "usage: agent-bots [CONFIG] [--run-schedule NAME | --poll-github-once]
   CONFIG                the config file (default: agent-bots.toml)
   --run-schedule NAME   run that schedule's check-in once, now, and exit
-DISCORD_TOKEN must be set.";
+  --poll-github-once    poll every GitHub watch once (24h window), print matches, and exit
+DISCORD_TOKEN must be set (not needed for --poll-github-once).";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,17 +34,22 @@ enum Command {
     Help,
     Serve { config: PathBuf },
     RunSchedule { config: PathBuf, name: String },
+    PollGithubOnce { config: PathBuf },
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
     let mut args = args.into_iter();
     let mut config = None;
     let mut schedule = None;
+    let mut poll_github_once = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "--run-schedule" if schedule.is_none() => {
+            "--run-schedule" if schedule.is_none() && !poll_github_once => {
                 schedule = Some(args.next().context(USAGE)?);
+            }
+            "--poll-github-once" if !poll_github_once && schedule.is_none() => {
+                poll_github_once = true;
             }
             path if !path.starts_with('-') && config.is_none() => {
                 config = Some(PathBuf::from(path));
@@ -50,18 +58,26 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
         }
     }
     let config = config.unwrap_or_else(|| PathBuf::from("agent-bots.toml"));
-    Ok(match schedule {
-        Some(name) => Command::RunSchedule { config, name },
-        None => Command::Serve { config },
+    Ok(if poll_github_once {
+        Command::PollGithubOnce { config }
+    } else if let Some(name) = schedule {
+        Command::RunSchedule { config, name }
+    } else {
+        Command::Serve { config }
     })
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let (config_path, run_schedule) = match parse_args(std::env::args().skip(1))? {
+    let command = parse_args(std::env::args().skip(1))?;
+    let (config_path, run_schedule) = match command {
         Command::Help => {
             println!("{USAGE}");
             return Ok(());
+        }
+        Command::PollGithubOnce { config } => {
+            let config = Config::load(&config)?;
+            return github::poll_once(&config).await;
         }
         Command::Serve { config } => (config, None),
         Command::RunSchedule { config, name } => (config, Some(name)),
@@ -82,6 +98,13 @@ async fn main() -> anyhow::Result<()> {
     let mut sources: Vec<Box<dyn Source>> = Vec::new();
     if !config.schedules.is_empty() {
         sources.push(Box::new(ScheduleSource::new(
+            &token,
+            config.clone(),
+            executors.clone(),
+        )));
+    }
+    if !config.github.watch.is_empty() {
+        sources.push(Box::new(GithubSource::new(
             &token,
             config.clone(),
             executors.clone(),
@@ -156,9 +179,26 @@ mod tests {
     }
 
     #[test]
+    fn polls_github_once_with_the_flag_before_or_after_the_config() {
+        let expected = Command::PollGithubOnce {
+            config: "my.toml".into(),
+        };
+        assert_eq!(parse(&["my.toml", "--poll-github-once"]).unwrap(), expected);
+        assert_eq!(parse(&["--poll-github-once", "my.toml"]).unwrap(), expected);
+        assert_eq!(
+            parse(&["--poll-github-once"]).unwrap(),
+            Command::PollGithubOnce {
+                config: "agent-bots.toml".into(),
+            }
+        );
+    }
+
+    #[test]
     fn refuses_what_it_does_not_understand() {
         assert!(parse(&["a.toml", "b.toml"]).is_err());
         assert!(parse(&["--run-schedule"]).is_err());
+        assert!(parse(&["--run-schedule", "m", "--poll-github-once"]).is_err());
+        assert!(parse(&["--poll-github-once", "--poll-github-once"]).is_err());
         assert!(parse(&["--verbose"]).is_err());
     }
 }
