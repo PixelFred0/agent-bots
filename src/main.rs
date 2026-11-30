@@ -35,7 +35,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let config = Arc::new(Config::load(&config_path)?);
-    let token = std::env::var("DISCORD_TOKEN").context("DISCORD_TOKEN is not set")?;
+    let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
     let executors = Arc::new(executor::from_config(&config));
 
     if config.discord.allowed_user_ids.is_empty() {

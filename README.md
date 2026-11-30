@@ -34,6 +34,8 @@ as your user.
   `@everyone` or other users.
 - The token comes from the `DISCORD_TOKEN` environment variable. The config
   file rejects unknown keys, so a token pasted into it fails to load.
+  The token is removed from the environment of `t3` / `claude`, so the agent,
+  its tools and the project's scripts never see it.
 
 **What an allowed user can make the agent do:** anything the agent can do in
 that project with its permission settings. They can ask it to read any file
@@ -146,7 +148,11 @@ the project must be a T3 Code project. Then in a configured channel:
 
 Each mention starts its own run; several can run at once. Two runs in the same
 project folder can step on each other, so for busy channels give the `t3`
-route a `worktree`. A run is stopped after `timeout_secs`.
+route a `worktree`.
+
+After `timeout_secs` the bot gives up on a run. A `claude` run is killed. A
+`t3` run is not: the `t3` CLI has no cancel command, so the bot only stops
+waiting and says the thread may still be running; stop it in T3 Code.
 
 ## Development
 

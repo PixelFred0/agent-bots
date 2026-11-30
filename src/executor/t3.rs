@@ -6,7 +6,7 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use super::{Executor, Job, RunOutput, run_process, stderr_tail};
+use super::{Executor, Job, RunOutput, TimedOut, run_process, stderr_tail};
 use crate::config::T3Config;
 
 pub struct T3Executor {
@@ -53,7 +53,16 @@ impl Executor for T3Executor {
             &job.prompt,
             self.config.timeout(),
         )
-        .await?;
+        .await
+        .map_err(|err| match err.downcast_ref::<TimedOut>() {
+            // Killing `t3 --wait` stops only the wait; the t3 CLI has no cancel command.
+            Some(timed_out) => anyhow!(
+                "Stopped waiting for T3 after {}s. The thread may still be running in T3 Code; \
+                 stop it there if needed.",
+                timed_out.secs
+            ),
+            None => err,
+        })?;
         interpret(&output)
     }
 }
@@ -234,7 +243,10 @@ exit 2"#,
             .await
             .unwrap_err()
             .to_string();
-        assert!(err.contains("did not finish"), "{err}");
+        assert!(
+            err.contains("Stopped waiting") && err.contains("may still be running"),
+            "{err}"
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

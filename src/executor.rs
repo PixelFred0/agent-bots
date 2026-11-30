@@ -11,7 +11,7 @@ use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use async_trait::async_trait;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -62,6 +62,9 @@ pub fn from_config(config: &Config) -> Executors {
     executors
 }
 
+/// The bot's token; read by `main`, removed from every child's environment.
+pub const DISCORD_TOKEN_VAR: &str = "DISCORD_TOKEN";
+
 /// Runs `program args...` in `cwd` with `stdin` piped in, killing it after `timeout`.
 async fn run_process(
     program: &str,
@@ -71,6 +74,9 @@ async fn run_process(
     timeout: Duration,
 ) -> anyhow::Result<Output> {
     let mut child = Command::new(program)
+        // The agent, its tools, hooks and the project's scripts all inherit this
+        // environment; the bot's own credential must not reach them.
+        .env_remove(DISCORD_TOKEN_VAR)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -93,15 +99,38 @@ async fn run_process(
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(output) => output.with_context(|| format!("waiting for `{program}`"))?,
         // Dropping the future drops the child, which kills it (kill_on_drop).
-        Err(_) => bail!(
-            "`{program}` did not finish within {}s and was stopped",
-            timeout.as_secs()
-        ),
+        Err(_) => {
+            return Err(TimedOut {
+                program: program.to_owned(),
+                secs: timeout.as_secs(),
+            }
+            .into());
+        }
     };
     // A child that exits without reading stdin closes the pipe; that is not our error.
     let _ = writer.await;
     Ok(output)
 }
+
+/// The child ran past its timeout and was killed. Only the local process is
+/// killed: work it started elsewhere (a T3 server run) may carry on.
+#[derive(Debug)]
+struct TimedOut {
+    program: String,
+    secs: u64,
+}
+
+impl std::fmt::Display for TimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` did not finish within {}s and was stopped",
+            self.program, self.secs
+        )
+    }
+}
+
+impl std::error::Error for TimedOut {}
 
 /// The last part of stderr, for error messages.
 fn stderr_tail(output: &Output) -> String {
@@ -137,6 +166,53 @@ pub(crate) mod test_support {
 
     /// A task full of shell metacharacters; if it ever reaches a shell, `pwned` appears.
     pub const HOSTILE_TASK: &str = "hi $(touch pwned) `touch pwned`; touch pwned && echo 'x' \"y\"";
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    /// Runs in a re-executed test binary that has `DISCORD_TOKEN` set (see below),
+    /// so this process never has to call the unsafe `set_var`.
+    #[tokio::test]
+    #[ignore = "run by child_processes_do_not_see_the_discord_token"]
+    async fn probe_child_env() {
+        assert_eq!(
+            std::env::var(DISCORD_TOKEN_VAR).as_deref(),
+            Ok("secret-token")
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let script = test_support::fake_command(
+            dir.path(),
+            "probe",
+            "printf '%s' \"${DISCORD_TOKEN-unset}\"",
+        );
+        let output = run_process(
+            &script.to_string_lossy(),
+            &[],
+            dir.path(),
+            "",
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset");
+    }
+
+    #[test]
+    fn child_processes_do_not_see_the_discord_token() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "executor::env_tests::probe_child_env",
+                "--ignored",
+                "--quiet",
+            ])
+            .env(DISCORD_TOKEN_VAR, "secret-token")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the token leaked to a child process");
+    }
 }
 
 /// Real runs against the installed `t3` and `claude` CLIs, in this repo.
