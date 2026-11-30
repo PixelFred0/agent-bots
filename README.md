@@ -14,15 +14,18 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord mentions start runs, live status message, follow-ups by reply |
+| Works today | Discord mentions start runs, live status message, follow-ups by reply, scheduled check-ins (the bot messages first) |
 | Tested on | macOS only, with T3 Code and Claude Code installed |
-| Planned | scheduled check-ins (the bot messages first), webhook sources (GitHub CI, Sentry) |
-| Not covered live yet | splitting long answers in a real channel, the `claude` executor through Discord follow-ups |
+| Planned | webhook sources (GitHub CI, Sentry) |
+| Not covered live yet | splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins |
 
-It has one source and two executors:
+It has two sources and two executors:
 
 - **Source: Discord.** Mention the bot in a configured channel; the message
   text (without the mention) becomes the task.
+- **Source: schedules.** On a clock, the bot runs a prompt from the config and
+  posts the result in a channel, but only when something needs you. See
+  [Scheduled check-ins](#scheduled-check-ins).
 - **Executor `t3`:** runs the task as a T3 Code thread with
   `t3 thread start <project> - --json`, then follows it with `t3 thread show`.
 - **Executor `claude`:** runs the task with Claude Code headless,
@@ -50,6 +53,44 @@ after a restart. A follow-up is sent as you wrote it, without the prompt
 template. If the T3 thread is still busy, T3 queues the message as its next turn
 and the bot says so. With the reply ping turned off, Discord doesn't deliver
 the text to the bot and it does nothing.
+
+## Scheduled check-ins
+
+A `[[schedules]]` entry makes the bot start a run by itself: daily at a local
+time (`at = "08:00"`) or every N minutes counted from midnight
+(`every_minutes = 30`), optionally on some `weekdays` only and never inside
+`quiet_hours`. The run happens in the project of the schedule's channel, with
+that channel's executor, and the result is posted there:
+
+> 🔔 Check-in **morning-check** in `my-app` · [open in T3](…)
+> CI is red on `main` since the last merge: …
+>
+> -# t3 `<thread id>`
+
+- **Silent unless needed.** The bot adds one rule to your prompt: answer
+  exactly `NOTHING_TO_REPORT` when nothing needs the owner. Then it posts
+  nothing. Code quotes, bold or a full stop around the word are forgiven;
+  anything else is posted, also an answer that only mentions the word.
+  There is no status message while a check-in runs.
+- **Answer it like any bot message.** Reply to the check-in (ping on) and your
+  text goes into the same T3 thread or Claude session.
+- **No catching up.** A run that was due while the Mac slept or the bot was
+  down is skipped (anything noticed more than 5 minutes late), and the next
+  one is the next regular time. The bot never starts a schedule's next run
+  while it still waits for the last one. Two limits: a `t3` thread the bot gave
+  up on after `timeout_secs` may still be running when the next one starts
+  (the bot cannot stop it), and `--run-schedule` does not wait for a run the
+  bot has going.
+- **Failures are reported once.** A failed check-in posts its error; if the
+  next runs fail too, they are only logged until one works again.
+- **Try it by hand:** `agent-bots agent-bots.toml --run-schedule morning-check`
+  runs that check-in once, now, whatever its clock and quiet hours say, posts
+  the result (or nothing) and exits. It needs `DISCORD_TOKEN` like the bot
+  itself, and it works while the bot is running.
+
+A check-in runs in the project folder itself, even where the channel gives
+mentions a fresh `worktree`. With the `t3` executor every check-in, silent or
+not, leaves a thread in T3 Code.
 
 ## Security: read this first
 
@@ -89,6 +130,29 @@ someone you would hand your keyboard to for that project.
   runtime and approval mode T3 Code uses for new threads in that project. If
   the agent stops to ask for approval, the bot reports that the thread is
   waiting and you answer in T3 Code.
+
+**Check-ins read text written by strangers.** The prompt of a schedule comes
+from your config and is trusted. What the agent reads while following it is
+not: CI logs, pull request and issue text, commit messages and web pages can
+be written by anyone, and any of it can carry instructions aimed at the agent
+(prompt injection). Nobody watches a check-in run, and what it reads stays in
+the thread, so a reply to a check-in continues a conversation that already
+contains that text. This bot cannot tell a planted instruction from an honest
+one. The executor's permission mode is the only real limit here too, so keep
+check-ins read-only:
+
+- Say in the prompt what to look at and that nothing is to be changed. That
+  guides an honest run; it does not stop an injected one.
+- With `claude`, use `permission_mode = "plan"` (reads files, runs no
+  commands), or `dontAsk` with only the read-only commands the check-in needs
+  (`gh run list`, `gh pr list`, …) allowed in the project's Claude Code
+  settings. The mode applies to every
+  `claude` route, mentions included.
+- With `t3`, the thread has whatever T3 Code gives new threads in that
+  project. If that includes shell access without approval, an injected
+  instruction can use it.
+- Give the tools the agent calls (`gh`) credentials that can only read, where
+  you can.
 
 Anyone who can read the Discord channel can read the answers, so use private
 channels.
@@ -153,6 +217,18 @@ project = "~/software-projects/agent-bots"
 executor = "t3"                                   # or "claude"
 # worktree = "main"                               # t3 only: fresh git worktree from this ref
 
+[[schedules]]                                     # optional, any number
+name = "morning-check"
+channel_id = 234567890123456789                   # a channel from above
+at = "08:00"                                      # or: every_minutes = 30
+weekdays = ["mon", "tue", "wed", "thu", "fri"]    # left out: every day
+# quiet_hours = "22:00-07:00"
+prompt = """
+Look at this project's GitHub repository with the gh CLI, read-only: is CI
+failing on the default branch, and are there open pull requests waiting for
+the owner's review or answer? Do not change anything.
+"""
+
 [executors.t3]
 command = "t3"
 # provider = "claudeAgent"                        # needs model
@@ -168,7 +244,9 @@ timeout_secs = 3600
 
 The config is checked at startup: `{task}` must appear in the template, each
 channel may appear once, every project must be an existing folder, and unknown
-keys are errors.
+keys are errors. A schedule needs a unique name, a configured channel, exactly
+one of `at` and `every_minutes`, and at least one time that is not inside its
+quiet hours. Times are local time.
 
 ### 4. Run it
 
@@ -215,10 +293,15 @@ again after every update.
   decision, mention stripping, message splitting).
 - `src/executor.rs`: the `Executor` trait (`Job` in, live `Progress` out, `RunOutput` or error
   out) and the shared child-process runner; `src/executor/{t3,claude}.rs`.
+- `src/schedule.rs`: the schedule source, plus the pure parts (when a schedule
+  is due, the no-catch-up rule, the silence sentinel, the check-in message).
+  It posts through its own Discord REST client, so it does not depend on the
+  gateway connection of the Discord source.
 - `src/config.rs`: the TOML config.
 
 A webhook source (Sentry, GitHub, PostHog) is a new `Source` implementation
-plus a config section for its routes; the executors don't change.
+plus a config section for its routes; the executors don't change. Its event
+text is written by strangers, so it needs its own safety design first.
 
 ## License
 

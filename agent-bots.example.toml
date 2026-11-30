@@ -27,6 +27,22 @@ channel_id = 345678901234567890
 project = "~/software-projects/agent-bots"
 executor = "claude"
 
+# Check-ins the bot starts by itself. Each runs its prompt on a clock and posts
+# in its channel only when the agent found something that needs you: the bot
+# tells the agent to answer NOTHING_TO_REPORT otherwise, and then stays silent.
+# Try one without waiting: agent-bots agent-bots.toml --run-schedule morning-check
+[[schedules]]
+name = "morning-check"             # letters, digits, - and _
+channel_id = 234567890123456789    # a channel from above: gives project and executor
+at = "08:00"                       # daily, local time; or: every_minutes = 30
+weekdays = ["mon", "tue", "wed", "thu", "fri"]   # left out: every day
+# quiet_hours = "22:00-07:00"      # ticks in this window are skipped
+prompt = """
+Look at this project's GitHub repository with the gh CLI, read-only: is CI
+failing on the default branch, and are there open pull requests waiting for
+the owner's review or answer? Do not change anything.
+"""
+
 [executors.t3]
 command = "t3"
 # provider = "claudeAgent"   # provider instance id; needs model

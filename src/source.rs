@@ -1,5 +1,6 @@
-//! Event sources turn something from the outside world (a chat mention, later a
-//! webhook) into executor jobs, and report the result back where it came from.
+//! Event sources turn something from the outside world (a chat mention, a
+//! clock, later a webhook) into executor jobs, and report the result back
+//! where it came from.
 
 use async_trait::async_trait;
 
