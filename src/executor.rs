@@ -31,6 +31,9 @@ pub struct Job {
     pub title: String,
     /// Base ref for a fresh git worktree, where the executor supports one.
     pub worktree: Option<String>,
+    /// Continue this earlier run (a T3 thread id or Claude session id, as
+    /// returned in `RunOutput::reference`) instead of starting a new one.
+    pub continue_from: Option<String>,
 }
 
 /// The agent's final answer.
@@ -248,6 +251,7 @@ mod live_tests {
             prompt: "Reply with the word pong and nothing else.".into(),
             title: "agent-bots live test: pong".into(),
             worktree: None,
+            continue_from: None,
         }
     }
 
@@ -272,6 +276,29 @@ mod live_tests {
             "pong"
         );
         assert!(out.reference.is_some_and(|id| !id.is_empty()));
+    }
+
+    #[tokio::test]
+    #[ignore = "runs the real t3 CLI"]
+    async fn real_t3_follow_up_continues_the_thread() {
+        let executor = T3Executor::new(T3Config::default());
+        let first = executor
+            .run(&pong_job(), &test_support::progress())
+            .await
+            .unwrap();
+        let mut follow_up = pong_job();
+        follow_up.prompt = "Now reply with the word ping and nothing else.".into();
+        follow_up.continue_from = first.reference.clone();
+        let second = executor
+            .run(&follow_up, &test_support::progress())
+            .await
+            .unwrap();
+        println!("t3 follow-up: {first:?} -> {second:?}");
+        assert_eq!(second.reference, first.reference);
+        assert_eq!(
+            second.reply.trim().trim_end_matches('.').to_lowercase(),
+            "ping"
+        );
     }
 
     #[tokio::test]

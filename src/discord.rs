@@ -109,21 +109,56 @@ impl EventHandler for Handler {
             .await;
             return;
         }
-        let Some(executor) = self.executors.get(&route.executor).cloned() else {
-            reply(
-                &ctx,
-                &msg,
-                &format!("No `{}` executor is available.", route.executor),
-            )
-            .await;
+        // A reply to one of the bot's messages continues that run, in the same
+        // T3 thread or Claude session; anything else starts a new one.
+        let follow_up = match msg.referenced_message.as_deref() {
+            Some(parent) if parent.author.id == bot_id => {
+                let content = if parent.content.is_empty() {
+                    // The gateway may leave the quoted message's content out.
+                    msg.channel_id
+                        .message(&ctx.http, parent.id)
+                        .await
+                        .map(|m| m.content)
+                        .unwrap_or_default()
+                } else {
+                    parent.content.clone()
+                };
+                let Some(found) = continuation_in(&content) else {
+                    reply(
+                        &ctx,
+                        &msg,
+                        "To continue a run, reply to my status message or to the end of my answer. To start something new, mention me.",
+                    )
+                    .await;
+                    return;
+                };
+                Some(found)
+            }
+            _ => None,
+        };
+        let kind = follow_up.as_ref().map_or(route.executor, |(kind, _)| *kind);
+
+        let Some(executor) = self.executors.get(&kind).cloned() else {
+            reply(&ctx, &msg, &format!("No `{}` executor is available.", kind)).await;
             return;
         };
 
-        let job = Job {
-            project: route.project.clone(),
-            prompt: self.config.render_prompt(&task),
-            title: title_for(&task),
-            worktree: route.worktree.clone(),
+        let job = match follow_up {
+            // The run already has its instructions; a follow-up goes in as written.
+            Some((_, reference)) => Job {
+                project: route.project.clone(),
+                prompt: task.clone(),
+                title: title_for(&task),
+                worktree: None,
+                continue_from: Some(reference),
+            },
+            None => Job {
+                project: route.project.clone(),
+                prompt: self.config.render_prompt(&task),
+                title: title_for(&task),
+                worktree: route.worktree.clone(),
+                continue_from: None,
+            },
         };
         let project_name = job
             .project
@@ -132,11 +167,15 @@ impl EventHandler for Handler {
             .unwrap_or_else(|| job.project.display().to_string());
 
         eprintln!(
-            "discord: user {} in channel {}: running {} in {}",
+            "discord: user {} in channel {}: running {} in {}{}",
             msg.author.id,
             msg.channel_id,
-            route.executor,
-            job.project.display()
+            kind,
+            job.project.display(),
+            job.continue_from
+                .as_deref()
+                .map(|r| format!(" (follow-up to {r})"))
+                .unwrap_or_default()
         );
         let started = Instant::now();
         let started_unix = SystemTime::now()
@@ -145,7 +184,7 @@ impl EventHandler for Handler {
             .unwrap_or_default();
         let status_line = |progress: &Progress, outcome: Option<bool>| {
             render_status(
-                route.executor,
+                kind,
                 &project_name,
                 started_unix,
                 started.elapsed(),
@@ -186,7 +225,7 @@ impl EventHandler for Handler {
                     out.reply
                 };
                 match out.reference {
-                    Some(reference) => format!("{reply}\n\n-# {} `{reference}`", route.executor),
+                    Some(reference) => format!("{reply}\n\n-# {} `{reference}`", kind),
                     None => reply,
                 }
             }
@@ -300,6 +339,54 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
         chunks.push(rest[..end].to_string());
         rest = &rest[next..];
     }
+}
+
+/// The run a bot message belongs to: the `-# t3 \`id\`` / `-# claude \`id\``
+/// footer at the end of an answer, or the T3 Code link in a status message.
+pub fn continuation_in(text: &str) -> Option<(ExecutorKind, String)> {
+    let footer = text.lines().rev().find_map(|line| {
+        let line = line.trim();
+        [
+            (ExecutorKind::T3, "-# t3 `"),
+            (ExecutorKind::Claude, "-# claude `"),
+        ]
+        .into_iter()
+        .find_map(|(kind, prefix)| {
+            let id = line.strip_prefix(prefix)?.strip_suffix('`')?;
+            Some((kind, id.to_string()))
+        })
+    });
+    let found = footer.or_else(|| {
+        let after = text.split("app.t3.codes/threads/").nth(1)?;
+        let path = after.split(['>', ')', ' ', '\n']).next()?;
+        let encoded = path.split('/').nth(1)?;
+        Some((ExecutorKind::T3, percent_decode(encoded)?))
+    })?;
+    // The id ends up as a command-line argument: never let it look like a flag.
+    let valid = !found.1.is_empty()
+        && !found.1.starts_with('-')
+        && found
+            .1
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ":-_.".contains(c));
+    valid.then_some(found)
+}
+
+fn percent_decode(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// The status message shown while a run is going and after it ends.
@@ -575,5 +662,42 @@ mod tests {
         let quoted = text.split("\n> ").nth(1).unwrap();
         assert_eq!(quoted.chars().count(), 301);
         assert!(quoted.ends_with('…'));
+    }
+
+    #[test]
+    fn finds_the_run_in_an_answer_footer() {
+        assert_eq!(
+            continuation_in("Done, see the PR.\n\n-# t3 `mcp:5dfe-cc0c`"),
+            Some((ExecutorKind::T3, "mcp:5dfe-cc0c".into()))
+        );
+        assert_eq!(
+            continuation_in("pong\n\n-# claude `07ba30fd-b914-4517`"),
+            Some((ExecutorKind::Claude, "07ba30fd-b914-4517".into()))
+        );
+    }
+
+    #[test]
+    fn finds_the_thread_in_a_status_link() {
+        let status = "✅ `t3` finished in `skills` after 3:05 · [open in T3](<https://app.t3.codes/threads/29bec5f8-ecfe/mcp%3A374d2b17-38a2>)";
+        assert_eq!(
+            continuation_in(status),
+            Some((ExecutorKind::T3, "mcp:374d2b17-38a2".into()))
+        );
+    }
+
+    #[test]
+    fn no_run_in_other_bot_messages() {
+        assert_eq!(
+            continuation_in("⏳ `claude` is working in `x` · started <t:1:R>"),
+            None
+        );
+        assert_eq!(continuation_in("The first half of a long answer"), None);
+    }
+
+    #[test]
+    fn run_ids_that_could_pass_as_flags_are_refused() {
+        assert_eq!(continuation_in("-# t3 `--base-dir`"), None);
+        assert_eq!(continuation_in("-# claude `a b`"), None);
+        assert_eq!(continuation_in("-# t3 ``"), None);
     }
 }

@@ -23,9 +23,17 @@ latest thing the agent said, and when the agent waits for an approval or an
 answer in T3 Code. `claude` runs show only the running time for now. When the
 run ends the status turns into ✅ or ❌ with the duration, and the agent's final
 answer arrives as a new reply (split into 2000-character Discord messages), or
-a plain error message. The answer ends with the T3 thread id or Claude session id, so
-you can follow up in T3 Code (`t3 thread send <id> ...`) or with
-`claude --resume <id>`.
+a plain error message. The answer ends with the T3 thread id or Claude session id.
+
+**Follow-ups:** reply to the bot's status message or to the end of its answer
+(Discord's *Reply*, with the ping left **on**), and your text goes into the same
+T3 thread (`t3 thread send`) or Claude session (`claude --resume`) instead of
+starting a new run. It gets its own live status message. The bot reads the
+thread or session id from the message you reply to, so follow-ups keep working
+after a restart. A follow-up is sent as you wrote it, without the prompt
+template. If the T3 thread is still busy, T3 queues the message as its next turn
+and the bot says so. With the reply ping turned off, Discord doesn't deliver
+the text to the bot and it does nothing.
 
 ## Security: read this first
 
