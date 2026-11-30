@@ -69,14 +69,18 @@ that channel's executor, and the result is posted there:
 
 - **Silent unless needed.** The bot adds one rule to your prompt: answer
   exactly `NOTHING_TO_REPORT` when nothing needs the owner. Then it posts
-  nothing. Anything else is posted, also an answer that only mentions the word.
+  nothing. Code quotes, bold or a full stop around the word are forgiven;
+  anything else is posted, also an answer that only mentions the word.
   There is no status message while a check-in runs.
 - **Answer it like any bot message.** Reply to the check-in (ping on) and your
   text goes into the same T3 thread or Claude session.
 - **No catching up.** A run that was due while the Mac slept or the bot was
   down is skipped (anything noticed more than 5 minutes late), and the next
-  one is the next regular time. A schedule never has two runs going: while one
-  runs, its next times pass unused.
+  one is the next regular time. The bot never starts a schedule's next run
+  while it still waits for the last one. Two limits: a `t3` thread the bot gave
+  up on after `timeout_secs` may still be running when the next one starts
+  (the bot cannot stop it), and `--run-schedule` does not wait for a run the
+  bot has going.
 - **Failures are reported once.** A failed check-in posts its error; if the
   next runs fail too, they are only logged until one works again.
 - **Try it by hand:** `agent-bots agent-bots.toml --run-schedule morning-check`
