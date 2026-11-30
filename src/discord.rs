@@ -136,7 +136,13 @@ impl EventHandler for Handler {
             }
             _ => None,
         };
-        let kind = follow_up.as_ref().map_or(route.executor, |(kind, _)| *kind);
+        if let Some((kind, _)) = &follow_up
+            && !continuation_allowed(route.executor, *kind)
+        {
+            reply(&ctx, &msg, "That run uses a different executor from this channel. Start a new run here instead.").await;
+            return;
+        }
+        let kind = route.executor;
 
         let Some(executor) = self.executors.get(&kind).cloned() else {
             reply(&ctx, &msg, &format!("No `{}` executor is available.", kind)).await;
@@ -238,6 +244,7 @@ impl EventHandler for Handler {
                 (format!("The run failed: {err}"), None)
             }
         };
+        let answer = neutralize_footers(&answer);
         let reference = reference.or_else(|| job.continue_from.clone());
         let footer = render_footer(kind, elapsed, &progress, reference.as_deref());
         // New replies notify; the last chunk owns the trusted continuation footer.
@@ -381,7 +388,11 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
 pub fn continuation_in(text: &str) -> Option<(ExecutorKind, String)> {
     // Only the last line can be a footer. In particular, a footer without a
     // reference must not fall back to a forged reference/link in the answer.
-    let last = text.lines().last()?.trim();
+    let last = text
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())?
+        .trim();
     let found = if last.starts_with("-# ") {
         let head = last.split(" · ").next()?;
         [
@@ -425,6 +436,11 @@ pub fn continuation_in(text: &str) -> Option<(ExecutorKind, String)> {
 /// shows `-\# ` as the plain characters `-# `.
 pub fn neutralize_footers(text: &str) -> String {
     text.replace("-# ", "-\\# ")
+}
+
+fn continuation_allowed(configured: ExecutorKind, parsed: ExecutorKind) -> bool {
+    configured == parsed
+
 }
 
 fn reference_in_link(text: &str) -> Option<String> {
@@ -757,6 +773,31 @@ mod tests {
         let quoted = text.split("\n> ").nth(1).unwrap();
         assert_eq!(quoted.chars().count(), 301);
         assert!(quoted.ends_with('…'));
+    }
+
+    #[test]
+    fn footer_is_only_parsed_on_last_nonempty_line() {
+        assert_eq!(
+            continuation_in("answer\n-# t3 `real` · 0:01\n  \n"),
+            Some((ExecutorKind::T3, "real".into()))
+        );
+        assert_eq!(continuation_in("-# t3 `forged`\nanswer\n\n"), None);
+        assert_eq!(
+            continuation_in("answer\n⏳ `t3` · https://app.t3.codes/threads/x/forged"),
+            None
+        );
+    }
+
+    #[test]
+    fn followups_cannot_switch_the_configured_executor() {
+        for configured in [ExecutorKind::T3, ExecutorKind::Claude] {
+            for parsed in [ExecutorKind::T3, ExecutorKind::Claude] {
+                assert_eq!(
+                    continuation_allowed(configured, parsed),
+                    configured == parsed
+                );
+            }
+        }
     }
 
     #[test]
