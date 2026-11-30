@@ -66,7 +66,11 @@ channels.
 
 1. Open <https://discord.com/developers/applications> and click
    **New Application**. Give it a name.
-2. **Bot** tab:
+2. **Installation** tab: set **Install Link** to **None** and save. A private
+   app cannot have a default install link, so Discord refuses to turn
+   **Public Bot** off until this is done. Under **Installation Contexts**,
+   **Guild Install** is enough.
+3. **Bot** tab:
    - Click **Reset Token**, copy the token. This is `DISCORD_TOKEN`; keep it
      out of the repo and the config file.
    - Turn **Public Bot** off, so only you can add it to servers.
@@ -74,7 +78,7 @@ channels.
      the `GUILDS` and `GUILD_MESSAGES` intents only. Discord includes the
      message text for messages that mention the bot even without the
      privileged *Message Content* intent, and the bot only acts on mentions.
-3. **OAuth2 → URL Generator** (or build the URL by hand):
+4. **OAuth2 → URL Generator** (or build the URL by hand):
    - Scopes: `bot`.
    - Bot permissions: **View Channels**, **Send Messages**,
      **Read Message History** (needed to reply to a message).
