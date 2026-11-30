@@ -1,0 +1,188 @@
+//! Executors run one task in a project with a coding agent and return its answer.
+//!
+//! The task always reaches the child process on stdin, never through a shell.
+
+mod claude;
+mod t3;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use async_trait::async_trait;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+pub use claude::ClaudeExecutor;
+pub use t3::T3Executor;
+
+use crate::config::{Config, ExecutorKind};
+
+/// One unit of work for an agent.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub project: PathBuf,
+    /// The full prompt, already wrapped in the config's template.
+    pub prompt: String,
+    /// Short human-readable title, used where the executor supports one.
+    pub title: String,
+    /// Base ref for a fresh git worktree, where the executor supports one.
+    pub worktree: Option<String>,
+}
+
+/// The agent's final answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    pub reply: String,
+    /// Where to follow up: a T3 thread id or a Claude session id.
+    pub reference: Option<String>,
+}
+
+#[async_trait]
+pub trait Executor: Send + Sync {
+    /// Runs the job to completion. An `Err` carries a message fit to show the user.
+    async fn run(&self, job: &Job) -> anyhow::Result<RunOutput>;
+}
+
+pub type Executors = HashMap<ExecutorKind, Arc<dyn Executor>>;
+
+pub fn from_config(config: &Config) -> Executors {
+    let mut executors: Executors = HashMap::new();
+    executors.insert(
+        ExecutorKind::T3,
+        Arc::new(T3Executor::new(config.executors.t3.clone())),
+    );
+    executors.insert(
+        ExecutorKind::Claude,
+        Arc::new(ClaudeExecutor::new(config.executors.claude.clone())),
+    );
+    executors
+}
+
+/// Runs `program args...` in `cwd` with `stdin` piped in, killing it after `timeout`.
+async fn run_process(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    stdin: &str,
+    timeout: Duration,
+) -> anyhow::Result<Output> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("could not start `{program}`"))?;
+
+    // Write stdin in its own task so a child that writes a lot before reading
+    // its input cannot deadlock against us.
+    let mut pipe = child.stdin.take().context("child stdin was not piped")?;
+    let input = stdin.to_owned();
+    let writer = tokio::spawn(async move {
+        let result = pipe.write_all(input.as_bytes()).await;
+        drop(pipe);
+        result
+    });
+
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(output) => output.with_context(|| format!("waiting for `{program}`"))?,
+        // Dropping the future drops the child, which kills it (kill_on_drop).
+        Err(_) => bail!(
+            "`{program}` did not finish within {}s and was stopped",
+            timeout.as_secs()
+        ),
+    };
+    // A child that exits without reading stdin closes the pipe; that is not our error.
+    let _ = writer.await;
+    Ok(output)
+}
+
+/// The last part of stderr, for error messages.
+fn stderr_tail(output: &Output) -> String {
+    const MAX: usize = 500;
+    let text = String::from_utf8_lossy(&output.stderr);
+    let text = text.trim();
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(MAX - 1)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let tail = &text[start..];
+    if tail.is_empty() {
+        "no error output".into()
+    } else {
+        tail.into()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    /// Writes an executable `/bin/sh` script standing in for a real CLI.
+    pub fn fake_command(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A task full of shell metacharacters; if it ever reaches a shell, `pwned` appears.
+    pub const HOSTILE_TASK: &str = "hi $(touch pwned) `touch pwned`; touch pwned && echo 'x' \"y\"";
+}
+
+/// Real runs against the installed `t3` and `claude` CLIs, in this repo.
+/// They cost a model call each: `cargo test -- --ignored --nocapture`.
+#[cfg(test)]
+mod live_tests {
+    use super::*;
+    use crate::config::{ClaudeConfig, PermissionMode, T3Config};
+
+    fn pong_job() -> Job {
+        Job {
+            project: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+            prompt: "Reply with the word pong and nothing else.".into(),
+            title: "agent-bots live test: pong".into(),
+            worktree: None,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "runs the real t3 CLI"]
+    async fn real_t3_replies_pong() {
+        let out = T3Executor::new(T3Config::default())
+            .run(&pong_job())
+            .await
+            .unwrap();
+        println!("t3 result: {out:?}");
+        assert_eq!(
+            out.reply.trim().trim_end_matches('.').to_lowercase(),
+            "pong"
+        );
+        assert!(out.reference.is_some_and(|id| !id.is_empty()));
+    }
+
+    #[tokio::test]
+    #[ignore = "runs the real claude CLI"]
+    async fn real_claude_replies_pong() {
+        let config = ClaudeConfig {
+            permission_mode: PermissionMode::Plan,
+            ..ClaudeConfig::default()
+        };
+        let out = ClaudeExecutor::new(config).run(&pong_job()).await.unwrap();
+        println!("claude result: {out:?}");
+        assert_eq!(
+            out.reply.trim().trim_end_matches('.').to_lowercase(),
+            "pong"
+        );
+        assert!(out.reference.is_some_and(|id| !id.is_empty()));
+    }
+}
