@@ -1,0 +1,385 @@
+//! The TOML config file, parsed and checked once at startup.
+//!
+//! Secrets never live here: the Discord token comes from `DISCORD_TOKEN`.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde::Deserialize;
+
+/// Placeholder in `prompt_template` that is replaced by the user's text.
+pub const TASK_PLACEHOLDER: &str = "{task}";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Wrapped around the user's text; must contain `{task}`.
+    pub prompt_template: String,
+    pub discord: DiscordConfig,
+    #[serde(default)]
+    pub executors: ExecutorsConfig,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordConfig {
+    /// Discord user IDs allowed to start runs. Empty means nobody.
+    #[serde(default)]
+    pub allowed_user_ids: Vec<u64>,
+    /// Channels the bot acts in. Messages anywhere else are ignored.
+    #[serde(default)]
+    pub channels: Vec<ChannelRoute>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelRoute {
+    pub channel_id: u64,
+    /// Project folder the agent works in. `~/` is expanded.
+    pub project: PathBuf,
+    pub executor: ExecutorKind,
+    /// t3 only: run in a new git worktree based on this branch, tag or commit.
+    #[serde(default)]
+    pub worktree: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutorKind {
+    T3,
+    Claude,
+}
+
+impl std::fmt::Display for ExecutorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ExecutorKind::T3 => "t3",
+            ExecutorKind::Claude => "claude",
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorsConfig {
+    #[serde(default)]
+    pub t3: T3Config,
+    #[serde(default)]
+    pub claude: ClaudeConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct T3Config {
+    #[serde(default = "default_t3_command")]
+    pub command: String,
+    /// Provider instance id; needs `model`.
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for T3Config {
+    fn default() -> Self {
+        Self {
+            command: default_t3_command(),
+            provider: None,
+            model: None,
+            timeout_secs: default_timeout_secs(),
+        }
+    }
+}
+
+impl T3Config {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeConfig {
+    #[serde(default = "default_claude_command")]
+    pub command: String,
+    /// Passed as `--permission-mode`. This is the real limit on what a run can do.
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            command: default_claude_command(),
+            permission_mode: PermissionMode::default(),
+            model: None,
+            timeout_secs: default_timeout_secs(),
+        }
+    }
+}
+
+impl ClaudeConfig {
+    pub fn timeout(&self) -> Duration {
+        Duration::from_secs(self.timeout_secs)
+    }
+}
+
+/// The values `claude --permission-mode` accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PermissionMode {
+    /// Edit files in the project; anything that would prompt (shell commands
+    /// not pre-allowed, for example) is denied.
+    #[default]
+    AcceptEdits,
+    Auto,
+    BypassPermissions,
+    Manual,
+    DontAsk,
+    Plan,
+}
+
+impl PermissionMode {
+    pub fn as_cli_arg(self) -> &'static str {
+        match self {
+            PermissionMode::AcceptEdits => "acceptEdits",
+            PermissionMode::Auto => "auto",
+            PermissionMode::BypassPermissions => "bypassPermissions",
+            PermissionMode::Manual => "manual",
+            PermissionMode::DontAsk => "dontAsk",
+            PermissionMode::Plan => "plan",
+        }
+    }
+}
+
+fn default_t3_command() -> String {
+    "t3".into()
+}
+
+fn default_claude_command() -> String {
+    "claude".into()
+}
+
+fn default_timeout_secs() -> u64 {
+    60 * 60
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("in config {}", path.display()))
+    }
+
+    /// Parses and validates. Project paths are expanded and must be existing folders.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let mut config: Config = toml::from_str(text)?;
+
+        if !config.prompt_template.contains(TASK_PLACEHOLDER) {
+            bail!("prompt_template must contain {TASK_PLACEHOLDER}");
+        }
+
+        let mut seen = HashSet::new();
+        for route in &mut config.discord.channels {
+            if !seen.insert(route.channel_id) {
+                bail!("channel {} is configured twice", route.channel_id);
+            }
+            if route.worktree.is_some() && route.executor != ExecutorKind::T3 {
+                bail!(
+                    "channel {}: `worktree` is only supported by the t3 executor",
+                    route.channel_id
+                );
+            }
+            route.project = expand_home(&route.project)?;
+            if !route.project.is_dir() {
+                bail!(
+                    "channel {}: project {} is not a folder",
+                    route.channel_id,
+                    route.project.display()
+                );
+            }
+        }
+
+        let t3 = &config.executors.t3;
+        if t3.provider.is_some() && t3.model.is_none() {
+            bail!("executors.t3.provider needs executors.t3.model");
+        }
+        if t3.timeout_secs == 0 || config.executors.claude.timeout_secs == 0 {
+            bail!("timeout_secs must be greater than 0");
+        }
+
+        Ok(config)
+    }
+
+    pub fn render_prompt(&self, task: &str) -> String {
+        self.prompt_template.replacen(TASK_PLACEHOLDER, task, 1)
+    }
+}
+
+fn expand_home(path: &Path) -> anyhow::Result<PathBuf> {
+    match path.strip_prefix("~") {
+        Ok(rest) => {
+            let home = std::env::var_os("HOME").context("HOME is not set, cannot expand ~")?;
+            Ok(PathBuf::from(home).join(rest))
+        }
+        Err(_) => Ok(path.to_path_buf()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_dir() -> &'static str {
+        env!("CARGO_MANIFEST_DIR")
+    }
+
+    fn sample() -> String {
+        format!(
+            r#"
+prompt_template = "From Discord:\n{{task}}"
+
+[discord]
+allowed_user_ids = [111, 222]
+
+[[discord.channels]]
+channel_id = 1001
+project = "{dir}"
+executor = "t3"
+worktree = "main"
+
+[[discord.channels]]
+channel_id = 1002
+project = "{dir}"
+executor = "claude"
+
+[executors.claude]
+permission_mode = "plan"
+model = "sonnet"
+"#,
+            dir = repo_dir()
+        )
+    }
+
+    #[test]
+    fn parses_full_example() {
+        let config = Config::parse(&sample()).unwrap();
+        assert_eq!(config.discord.allowed_user_ids, vec![111, 222]);
+        assert_eq!(config.discord.channels.len(), 2);
+        let t3 = &config.discord.channels[0];
+        assert_eq!(t3.executor, ExecutorKind::T3);
+        assert_eq!(t3.worktree.as_deref(), Some("main"));
+        assert_eq!(config.discord.channels[1].executor, ExecutorKind::Claude);
+        assert_eq!(
+            config.executors.claude.permission_mode,
+            PermissionMode::Plan
+        );
+        assert_eq!(config.executors.claude.model.as_deref(), Some("sonnet"));
+        assert_eq!(config.executors.t3.command, "t3");
+        assert_eq!(config.executors.t3.timeout_secs, 3600);
+        assert_eq!(config.render_prompt("fix it"), "From Discord:\nfix it");
+    }
+
+    #[test]
+    fn the_shipped_example_config_parses() {
+        let text = std::fs::read_to_string(format!("{}/agent-bots.example.toml", repo_dir()))
+            .unwrap()
+            .replace("~/software-projects/agent-bots", repo_dir());
+        let config = Config::parse(&text).unwrap();
+        assert!(!config.discord.channels.is_empty());
+    }
+
+    #[test]
+    fn missing_allowlist_means_nobody() {
+        let text = format!(
+            "prompt_template = \"{{task}}\"\n[discord]\n[[discord.channels]]\nchannel_id = 1\nproject = \"{}\"\nexecutor = \"t3\"\n",
+            repo_dir()
+        );
+        let config = Config::parse(&text).unwrap();
+        assert!(config.discord.allowed_user_ids.is_empty());
+    }
+
+    #[test]
+    fn rejects_template_without_placeholder() {
+        let text = sample().replace("{task}", "task");
+        let err = Config::parse(&text).unwrap_err().to_string();
+        assert!(err.contains("{task}"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_channel() {
+        let text = sample().replace("channel_id = 1002", "channel_id = 1001");
+        assert!(
+            Config::parse(&text)
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+    }
+
+    #[test]
+    fn rejects_missing_project_folder() {
+        let text = sample().replace(
+            &format!("project = \"{}\"\nexecutor = \"claude\"", repo_dir()),
+            "project = \"/definitely/not/here\"\nexecutor = \"claude\"",
+        );
+        assert!(
+            Config::parse(&text)
+                .unwrap_err()
+                .to_string()
+                .contains("not a folder")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_executor_and_unknown_keys() {
+        assert!(
+            Config::parse(&sample().replace("\"claude\"\n\n[executors", "\"codex\"\n\n[executors"))
+                .is_err()
+        );
+        assert!(
+            Config::parse(&sample().replace("model = \"sonnet\"", "modle = \"sonnet\"")).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_worktree_on_claude_route() {
+        let text = sample().replace(
+            "executor = \"claude\"",
+            "executor = \"claude\"\nworktree = \"main\"",
+        );
+        assert!(
+            Config::parse(&text)
+                .unwrap_err()
+                .to_string()
+                .contains("worktree")
+        );
+    }
+
+    #[test]
+    fn rejects_token_in_config() {
+        let text = sample().replace("[discord]\n", "[discord]\ntoken = \"abc\"\n");
+        assert!(Config::parse(&text).is_err());
+    }
+
+    #[test]
+    fn expands_home() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(
+            expand_home(Path::new("~/x/y")).unwrap(),
+            PathBuf::from(home).join("x/y")
+        );
+        assert_eq!(
+            expand_home(Path::new("/abs")).unwrap(),
+            PathBuf::from("/abs")
+        );
+    }
+}
