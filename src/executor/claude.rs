@@ -18,7 +18,7 @@ impl ClaudeExecutor {
         Self { config }
     }
 
-    fn args(&self) -> Vec<String> {
+    fn args(&self, job: &Job) -> Vec<String> {
         // No prompt argument: with -p, Claude reads the prompt from stdin.
         let mut args: Vec<String> = vec![
             "-p".into(),
@@ -33,6 +33,9 @@ impl ClaudeExecutor {
         if let Some(model) = &self.config.model {
             args.extend(["--model".into(), model.clone()]);
         }
+        if let Some(session) = &job.continue_from {
+            args.extend(["--resume".into(), session.clone()]);
+        }
         args
     }
 }
@@ -42,7 +45,7 @@ impl Executor for ClaudeExecutor {
     async fn run(&self, job: &Job, _progress: &ProgressSender) -> anyhow::Result<RunOutput> {
         let output = run_process(
             &self.config.command,
-            &self.args(),
+            &self.args(job),
             &job.project,
             &job.prompt,
             self.config.timeout(),
@@ -99,6 +102,7 @@ mod tests {
             prompt: HOSTILE_TASK.into(),
             title: "ignored".into(),
             worktree: None,
+            continue_from: None,
         }
     }
 
@@ -152,6 +156,27 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","se
             HOSTILE_TASK
         );
         assert!(!dir.path().join("pwned").exists(), "task reached a shell");
+    }
+
+    #[tokio::test]
+    async fn follow_up_resumes_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display();
+        let cmd = fake_command(
+            dir.path(),
+            "claude",
+            &format!(
+                r#"printf '%s\n' "$@" > {d}/args
+cat > /dev/null
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"again","session_id":"s-1"}}'"#
+            ),
+        );
+        let mut job = job(dir.path());
+        job.continue_from = Some("s-1".into());
+        let out = executor(cmd).run(&job, &progress()).await.unwrap();
+        assert_eq!(out.reply, "again");
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert!(args.ends_with("--model\nsonnet\n--resume\ns-1\n"), "{args}");
     }
 
     #[tokio::test]

@@ -57,19 +57,45 @@ impl T3Executor {
         args
     }
 
-    async fn start(&self, job: &Job) -> anyhow::Result<Started> {
+    fn send_args(thread_id: &str) -> Vec<String> {
+        vec![
+            "thread".into(),
+            "send".into(),
+            thread_id.into(),
+            // The message is read from stdin.
+            "-".into(),
+            "--json".into(),
+        ]
+    }
+
+    /// Starts a new thread, or sends a follow-up to an existing one, and
+    /// returns the thread and the run to follow.
+    async fn start(&self, job: &Job) -> anyhow::Result<(String, String)> {
+        let args = match &job.continue_from {
+            Some(thread_id) => Self::send_args(thread_id),
+            None => self.start_args(job),
+        };
         let output = run_process(
             &self.config.command,
-            &self.start_args(job),
+            &args,
             &job.project,
             &job.prompt,
             self.config.timeout(),
         )
         .await?;
-        serde_json::from_slice::<Started>(&output.stdout).map_err(|_| {
-            // Errors before a thread exists (unknown project, server down) are plain text.
+        let started = serde_json::from_slice::<Started>(&output.stdout).map_err(|_| {
+            // Errors before a run exists (unknown project or thread, server down) are plain text.
             anyhow!("t3 failed ({}): {}", output.status, stderr_tail(&output))
-        })
+        })?;
+        match started.run_id {
+            Some(run_id) => Ok((started.thread_id, run_id)),
+            // A busy thread takes the message as its next turn, with no run to follow yet.
+            None => Err(anyhow!(
+                "T3 thread {} is busy; your message was {} as its next turn. Follow it in T3 Code.",
+                started.thread_id,
+                started.delivery.as_deref().unwrap_or("queued")
+            )),
+        }
     }
 
     async fn show(&self, job: &Job, thread_id: &str, limit: Duration) -> anyhow::Result<Show> {
@@ -103,7 +129,7 @@ impl T3Executor {
 impl Executor for T3Executor {
     async fn run(&self, job: &Job, progress: &ProgressSender) -> anyhow::Result<RunOutput> {
         let deadline = Instant::now() + self.config.timeout();
-        let started = self.start(job).await?;
+        let (thread_id, run_id) = self.start(job).await?;
         let mut link = None;
         let mut failures = 0;
 
@@ -115,17 +141,17 @@ impl Executor for T3Executor {
                     "Stopped waiting for T3 after {}s. Thread {} may still be running in T3 Code; \
                      stop it there if needed.",
                     self.config.timeout_secs,
-                    started.thread_id
+                    thread_id
                 ));
             }
 
-            match self.show(job, &started.thread_id, remaining).await {
+            match self.show(job, &thread_id, remaining).await {
                 Ok(show) => {
                     failures = 0;
                     if show.thread.link.is_some() {
                         link.clone_from(&show.thread.link);
                     }
-                    match step(&show, &started.run_id) {
+                    match step(&show, &run_id) {
                         Step::Running { latest, waiting } => {
                             publish(
                                 progress,
@@ -146,7 +172,7 @@ impl Executor for T3Executor {
                             );
                             return Ok(RunOutput {
                                 reply,
-                                reference: Some(started.thread_id),
+                                reference: Some(thread_id),
                             });
                         }
                         Step::Failed { status, detail } => {
@@ -159,7 +185,7 @@ impl Executor for T3Executor {
                             );
                             return Err(anyhow!(
                                 "T3 thread {} ended `{status}`: {detail}",
-                                started.thread_id
+                                thread_id
                             ));
                         }
                     }
@@ -167,9 +193,8 @@ impl Executor for T3Executor {
                 Err(err) => {
                     failures += 1;
                     if failures >= MAX_READ_FAILURES {
-                        return Err(err).with_context(|| {
-                            format!("lost track of T3 thread {}", started.thread_id)
-                        });
+                        return Err(err)
+                            .with_context(|| format!("lost track of T3 thread {}", thread_id));
                     }
                 }
             }
@@ -188,13 +213,17 @@ fn publish(progress: &ProgressSender, next: Progress) {
     });
 }
 
-/// What `t3 thread start --json` prints without `--wait`, e.g.
-/// `{"threadId":"mcp:…","projectId":"mcp:…","runId":"run:…"}`.
+/// What `t3 thread start --json` (without `--wait`) and `t3 thread send --json`
+/// print, e.g. `{"threadId":"mcp:…","runId":"run:…"}`; `send` adds `"link"`,
+/// `"status":"starting"` and `"delivery":"started"`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Started {
     thread_id: String,
-    run_id: String,
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    delivery: Option<String>,
 }
 
 /// The fields used from `t3 thread show <id> --json`.
@@ -215,6 +244,8 @@ struct ShowThread {
     link: Option<String>,
     #[serde(default)]
     pending_request_count: u32,
+    #[serde(default)]
+    latest_run_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,6 +290,19 @@ fn step(show: &Show, run_id: &str) -> Step {
         .rev()
         .find(|m| m.role == "assistant" && m.run_id.as_deref() == Some(run_id))
         .map(|m| m.text.clone());
+    // Right after a follow-up is sent, the thread can still report the end of
+    // the previous run; only the state of our own run counts.
+    if show
+        .thread
+        .latest_run_id
+        .as_deref()
+        .is_some_and(|latest_run| latest_run != run_id)
+    {
+        return Step::Running {
+            latest,
+            waiting: false,
+        };
+    }
     let status = show.thread.status.as_str();
     if status == "completed" {
         return Step::Done(latest.unwrap_or_default());
@@ -288,6 +332,16 @@ mod tests {
     use crate::executor::test_support::{HOSTILE_TASK, fake_command, progress};
 
     const STARTED: &str = r#"{"threadId":"mcp:abc","projectId":"p","runId":"run:1"}"#;
+    const SENT: &str = r#"{"threadId":"mcp:abc","link":"https://app.t3.codes/threads/x/mcp%3Aabc","runId":"run:2","status":"starting","delivery":"started"}"#;
+
+    /// `show_json` for a thread whose latest run is `latest_run`.
+    fn show_for_run(status: &str, latest_run: &str, messages: &str) -> String {
+        show_json(status, 0, messages, "null").replacen(
+            r#""pendingRequestCount":0"#,
+            &format!(r#""pendingRequestCount":0,"latestRunId":"{latest_run}""#),
+            1,
+        )
+    }
 
     fn show_json(status: &str, pending: u32, messages: &str, error: &str) -> String {
         format!(
@@ -313,6 +367,7 @@ mod tests {
             &format!(
                 r#"case "$2" in
 start) printf '%s\n' "$@" > {d}/args; cat > {d}/stdin; echo '{STARTED}' ;;
+send) printf '%s\n' "$@" > {d}/args; cat > {d}/stdin; echo '{SENT}' ;;
 show) n=$(cat {d}/n 2>/dev/null || echo 0); n=$((n+1)); echo $n > {d}/n
   printf '%s\n' "$@" > {d}/show_args
   if [ -f {d}/show$n ]; then cat {d}/show$n; else cat {d}/show_last; fi ;;
@@ -327,6 +382,7 @@ esac"#
             prompt: HOSTILE_TASK.into(),
             title: "Discord: hi".into(),
             worktree: worktree.map(Into::into),
+            continue_from: None,
         }
     }
 
@@ -416,6 +472,69 @@ esac"#
             HOSTILE_TASK
         );
         assert!(!dir.path().join("pwned").exists(), "task reached a shell");
+    }
+
+    #[tokio::test]
+    async fn follow_up_is_sent_to_the_thread_and_waits_for_its_own_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = fake_t3(
+            dir.path(),
+            &[
+                // Just after sending, the thread still shows the previous run as completed.
+                show_for_run(
+                    "completed",
+                    "run:1",
+                    &msg("assistant", "run:1", "old answer"),
+                ),
+                show_for_run("running", "run:2", &msg("assistant", "run:1", "old answer")),
+                show_for_run(
+                    "completed",
+                    "run:2",
+                    &[
+                        msg("assistant", "run:1", "old answer"),
+                        msg("assistant", "run:2", "new answer"),
+                    ]
+                    .join(","),
+                ),
+            ],
+        );
+        let mut job = job(dir.path(), Some("main"));
+        job.continue_from = Some("mcp:abc".into());
+        let out = executor(cmd, 10).run(&job, &progress()).await.unwrap();
+        assert_eq!(
+            out,
+            RunOutput {
+                reply: "new answer".into(),
+                reference: Some("mcp:abc".into())
+            }
+        );
+        // `send` takes no title or worktree: the thread already has both.
+        let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert_eq!(args, "thread\nsend\nmcp:abc\n-\n--json\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("stdin")).unwrap(),
+            HOSTILE_TASK
+        );
+        assert!(!dir.path().join("pwned").exists(), "task reached a shell");
+    }
+
+    #[tokio::test]
+    async fn follow_up_to_a_busy_thread_says_it_was_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = fake_command(
+            dir.path(),
+            "t3",
+            r#"cat > /dev/null
+echo '{"threadId":"mcp:abc","delivery":"queued"}'"#,
+        );
+        let mut job = job(dir.path(), None);
+        job.continue_from = Some("mcp:abc".into());
+        let err = executor(cmd, 10)
+            .run(&job, &progress())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is busy") && err.contains("queued"), "{err}");
     }
 
     #[tokio::test]
