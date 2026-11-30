@@ -150,11 +150,17 @@ channel_id = 345678901234567890        # must be a claude channel with permissio
 events = ["ci_failure", "issue_opened"]
 # branches = ["main"]                  # optional for ci_failure; omitted = default branch only
 poll_secs = 120                        # default 120, minimum 60
+max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour run cap
 ```
 
 - **Only new events, once per run.** Only events created after the daemon
   started are acted on, tracked in an in-memory seen set (persistence across
-  restarts comes with a later item).
+  restarts comes with a later item). An issue that is opened and closed again
+  between two polls gets no triage (only currently open issues are polled).
+- **Bounded run rate.** Each watch starts at most `max_runs_per_hour` triage
+  runs (default `6`, minimum `1`) in any rolling hour. Events beyond the cap
+  are marked seen and skipped, and the bot posts one summary message per poll
+  with the count and up to ten GitHub links.
 - **Silent unless needed.** Just like scheduled check-ins, if the triage agent
   answers `NOTHING_TO_REPORT`, nothing is posted.
 - **Answer it like any bot message.** Reply to the message (ping on) to
@@ -242,8 +248,12 @@ startup refuses any `[[github.watch]]` whose channel does not use the `claude`
 executor with `executors.claude.permission_mode = "plan"`. Untrusted text from
 GitHub is also size-capped (issue bodies to 4,000 characters, failed log tails
 to 6,000), wrapped in a delimited data block marked as untrusted, and
-sanitized before it appears in a Discord header. `DISCORD_TOKEN` is removed
-from `gh`'s environment just as it is for `t3` and `claude`.
+sanitized before it appears in a Discord header. Because the last 6,000
+characters of a failed CI log go into the prompt and the agent's answer may
+repeat parts of them in Discord, only watch repositories whose CI logs you
+would be willing to see in that channel (a workflow that prints secrets into
+its logs could leak them there). `DISCORD_TOKEN` is removed from `gh`'s
+environment just as it is for `t3` and `claude`.
 
 Anyone who can read the Discord channel can read the answers, so use private
 channels.

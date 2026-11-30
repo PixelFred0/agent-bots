@@ -63,6 +63,7 @@ the owner's review or answer? Do not change anything.
 # events = ["ci_failure", "issue_opened"]
 # # branches = ["main"]              # optional; omitted means the default branch only
 # poll_secs = 120                    # default 120, minimum 60
+# max_runs_per_hour = 6              # default 6, minimum 1; caps runs in any rolling hour
 
 [executors.t3]
 command = "t3"

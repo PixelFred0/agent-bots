@@ -9,7 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
-use crate::github::{GithubConfig, MIN_POLL_SECS, validate_repo};
+use crate::github::{
+    GithubConfig, MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_branch, validate_repo,
+};
 use crate::schedule::Schedule;
 
 /// Placeholder in `prompt_template` that is replaced by the user's text.
@@ -276,6 +278,13 @@ impl Config {
                     watch.poll_secs
                 );
             }
+            if watch.max_runs_per_hour < MIN_MAX_RUNS_PER_HOUR {
+                bail!(
+                    "github.watch for `{}`: max_runs_per_hour = {} must be at least {MIN_MAX_RUNS_PER_HOUR}",
+                    watch.repo,
+                    watch.max_runs_per_hour
+                );
+            }
             if watch.events.is_empty() {
                 bail!(
                     "github.watch for `{}`: events must not be empty",
@@ -299,12 +308,8 @@ impl Config {
                     );
                 }
                 for branch in branches {
-                    if branch.trim().is_empty() || branch.chars().any(char::is_control) {
-                        bail!(
-                            "github.watch for `{}`: invalid branch name `{branch}`",
-                            watch.repo
-                        );
-                    }
+                    validate_branch(branch)
+                        .with_context(|| format!("github.watch for `{}`", watch.repo))?;
                 }
             }
             let Some(route) = config.discord.route(watch.channel_id) else {
@@ -607,6 +612,7 @@ events = ["ci_failure", "issue_opened"]
         assert_eq!(watch.repo, "owner/name");
         assert_eq!(watch.channel_id, 1002);
         assert_eq!(watch.poll_secs, 120);
+        assert_eq!(watch.max_runs_per_hour, 6);
         assert_eq!(watch.branches, None);
     }
 
@@ -666,8 +672,16 @@ events = ["ci_failure"]
                 "poll_secs below 60",
             ),
             (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nmax_runs_per_hour = 0",
+                "max_runs_per_hour below 1",
+            ),
+            (
                 "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nbranches = []",
                 "empty branches",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nbranches = [\"--evil\"]",
+                "branch starting with dash",
             ),
             (
                 "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"push\"]",

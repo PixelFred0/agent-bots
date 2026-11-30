@@ -6,7 +6,7 @@
 //! health, header and prompt rendering); the `gh` CLI wrapper, source loop and
 //! `--poll-github-once` hook are at the end.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +28,18 @@ pub const DEFAULT_POLL_SECS: u64 = 120;
 
 /// Minimum allowed polling interval in seconds.
 pub const MIN_POLL_SECS: u64 = 60;
+
+/// Default maximum triage runs a watch may start in any rolling hour.
+pub const DEFAULT_MAX_RUNS_PER_HOUR: usize = 6;
+
+/// Minimum allowed `max_runs_per_hour`.
+pub const MIN_MAX_RUNS_PER_HOUR: usize = 1;
+
+/// Page size requested from `gh run list` and `gh issue list`.
+const GH_LIST_LIMIT: usize = 100;
+
+/// Maximum skipped event links shown in a single rate-limit notice.
+const MAX_SKIPPED_LINKS: usize = 10;
 
 /// How long consecutive poll failures must persist before one notice is posted.
 const FAILURE_NOTICE_AFTER: TimeDelta = TimeDelta::minutes(30);
@@ -83,6 +95,10 @@ fn default_poll_secs() -> u64 {
     DEFAULT_POLL_SECS
 }
 
+fn default_max_runs_per_hour() -> usize {
+    DEFAULT_MAX_RUNS_PER_HOUR
+}
+
 /// One `[[github.watch]]` entry.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +115,9 @@ pub struct GithubWatch {
     /// Polling interval in seconds (default 120, minimum 60).
     #[serde(default = "default_poll_secs")]
     pub poll_secs: u64,
+    /// Maximum triage runs this watch may start in any rolling hour (default 6, minimum 1).
+    #[serde(default = "default_max_runs_per_hour")]
+    pub max_runs_per_hour: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -125,6 +144,31 @@ pub fn validate_repo(repo: &str) -> anyhow::Result<()> {
     if !valid_part(owner) || !valid_part(name) || owner.starts_with('-') {
         bail!(
             "invalid GitHub repo `{repo}`: must match ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ and not start with `-`"
+        );
+    }
+    Ok(())
+}
+
+/// Checks that a branch name matches a conservative git ref pattern
+/// (`^[A-Za-z0-9_][A-Za-z0-9._/-]*$` without `..`, trailing `.` or `/`, or
+/// `.lock`) and never starts with `-` before it is passed to `--branch`.
+pub fn validate_branch(branch: &str) -> anyhow::Result<()> {
+    let valid = !branch.is_empty()
+        && branch.len() <= 255
+        && !branch.starts_with('-')
+        && !branch.starts_with('.')
+        && !branch.starts_with('/')
+        && !branch.ends_with('.')
+        && !branch.ends_with('/')
+        && !branch.ends_with(".lock")
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'/'));
+    if !valid {
+        bail!(
+            "invalid GitHub branch `{branch}`: must use only letters, digits, `_`, `.`, `-`, `/` and not start with `-`"
         );
     }
     Ok(())
@@ -224,6 +268,7 @@ pub fn parse_default_branch(json: &str) -> anyhow::Result<String> {
     if name.is_empty() {
         bail!("repository has no default branch");
     }
+    validate_branch(&name)?;
     Ok(name)
 }
 
@@ -361,6 +406,112 @@ impl PollHealth {
             false
         }
     }
+}
+
+/// Caps how many triage runs a watch may start within any rolling hour.
+#[derive(Debug)]
+pub struct RunBudget {
+    max_per_hour: usize,
+    timestamps: VecDeque<DateTime<Utc>>,
+}
+
+impl RunBudget {
+    pub fn new(max_per_hour: usize) -> Self {
+        Self {
+            max_per_hour,
+            timestamps: VecDeque::new(),
+        }
+    }
+
+    fn prune(&mut self, now: DateTime<Utc>) {
+        let cutoff = now - TimeDelta::hours(1);
+        while let Some(&oldest) = self.timestamps.front() {
+            if oldest <= cutoff {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Consumes one slot if the rolling-hour cap has room, returning `true`.
+    pub fn try_acquire(&mut self, now: DateTime<Utc>) -> bool {
+        self.prune(now);
+        if self.timestamps.len() < self.max_per_hour {
+            self.timestamps.push_back(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Splits newly seen events into those allowed to run now and those skipped
+/// because the watch hit its rolling-hour run cap.
+pub fn partition_by_budget(
+    events: Vec<GithubEvent>,
+    budget: &mut RunBudget,
+    now: DateTime<Utc>,
+) -> (Vec<GithubEvent>, Vec<GithubEvent>) {
+    let mut to_run = Vec::new();
+    let mut skipped = Vec::new();
+    for event in events {
+        if budget.try_acquire(now) {
+            to_run.push(event);
+        } else {
+            skipped.push(event);
+        }
+    }
+    (to_run, skipped)
+}
+
+/// Renders one summary message for events skipped by `max_runs_per_hour`,
+/// using the same header sanitization rules and listing up to 10 GitHub links.
+pub fn skipped_events_message(
+    repo: &str,
+    max_runs_per_hour: usize,
+    skipped: &[GithubEvent],
+) -> String {
+    let count = skipped.len();
+    let noun = if count == 1 { "event" } else { "events" };
+    let mut lines = Vec::with_capacity(count.min(MAX_SKIPPED_LINKS) + 2);
+    lines.push(format!(
+        "⏭️ Skipped {count} GitHub {noun} in {repo} (reached cap of {max_runs_per_hour} runs/hour):"
+    ));
+    for event in skipped.iter().take(MAX_SKIPPED_LINKS) {
+        let item = match event {
+            GithubEvent::CiFailure(run) => {
+                let branch = sanitize_header_field(&run.head_branch, MAX_HEADER_BRANCH_CHARS);
+                let workflow = sanitize_header_field(&run.workflow_name, MAX_HEADER_WORKFLOW_CHARS);
+                let workflow = if workflow.is_empty() {
+                    "(unknown workflow)".to_string()
+                } else {
+                    workflow
+                };
+                let url = sanitize_github_url(&run.url)
+                    .map(|u| format!(" · <{u}>"))
+                    .unwrap_or_default();
+                format!("- CI failed on {branch}: {workflow}{url}")
+            }
+            GithubEvent::IssueOpened(issue) => {
+                let title = sanitize_header_field(&issue.title, MAX_HEADER_TITLE_CHARS);
+                let title_part = if title.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {title}")
+                };
+                let url = sanitize_github_url(&issue.url)
+                    .map(|u| format!(" · <{u}>"))
+                    .unwrap_or_default();
+                format!("- Issue #{}{title_part}{url}", issue.number)
+            }
+        };
+        lines.push(item);
+    }
+    if count > MAX_SKIPPED_LINKS {
+        lines.push(format!("…and {} more.", count - MAX_SKIPPED_LINKS));
+    }
+    lines.join("\n")
 }
 
 // ---------------------------------------------------------------------------
@@ -560,7 +711,7 @@ pub fn issue_opened_prompt(repo: &str, issue: &Issue) -> String {
 #[async_trait]
 pub trait GhClient: Send + Sync {
     async fn default_branch(&self, repo: &str) -> anyhow::Result<String>;
-    async fn list_failed_runs(&self, repo: &str) -> anyhow::Result<Vec<WorkflowRun>>;
+    async fn list_failed_runs(&self, repo: &str, branch: &str) -> anyhow::Result<Vec<WorkflowRun>>;
     async fn failed_run_log(&self, repo: &str, run_id: u64) -> anyhow::Result<String>;
     async fn list_open_issues(&self, repo: &str) -> anyhow::Result<Vec<Issue>>;
 }
@@ -631,17 +782,20 @@ impl GhClient for GhCli {
         parse_default_branch(&stdout)
     }
 
-    async fn list_failed_runs(&self, repo: &str) -> anyhow::Result<Vec<WorkflowRun>> {
+    async fn list_failed_runs(&self, repo: &str, branch: &str) -> anyhow::Result<Vec<WorkflowRun>> {
         validate_repo(repo)?;
+        validate_branch(branch)?;
         let args = vec![
             "run".into(),
             "list".into(),
             "-R".into(),
             repo.into(),
+            "--branch".into(),
+            branch.into(),
             "--status".into(),
             "failure".into(),
             "--limit".into(),
-            "20".into(),
+            GH_LIST_LIMIT.to_string(),
             "--json".into(),
             "databaseId,workflowName,headBranch,displayTitle,url,createdAt".into(),
         ];
@@ -674,7 +828,7 @@ impl GhClient for GhCli {
             "--state".into(),
             "open".into(),
             "--limit".into(),
-            "20".into(),
+            GH_LIST_LIMIT.to_string(),
             "--json".into(),
             "number,title,body,url,createdAt,author".into(),
         ];
@@ -713,14 +867,33 @@ pub async fn poll_watch_events(
                 vec![branch]
             }
         };
-        let runs = gh.list_failed_runs(&watch.repo).await?;
-        Some((branches, runs))
+        let mut all_runs = Vec::new();
+        for branch in &branches {
+            let runs = gh.list_failed_runs(&watch.repo, branch).await?;
+            if runs.len() >= GH_LIST_LIMIT {
+                eprintln!(
+                    "warning: github {}: `gh run list --branch {branch}` returned a full page \
+                     ({GH_LIST_LIMIT}); older failed runs may have been truncated",
+                    watch.repo
+                );
+            }
+            all_runs.extend(runs);
+        }
+        Some((branches, all_runs))
     } else {
         None
     };
 
     let fetched_issues = if watch.events.contains(&GithubEventKind::IssueOpened) {
-        Some(gh.list_open_issues(&watch.repo).await?)
+        let issues = gh.list_open_issues(&watch.repo).await?;
+        if issues.len() >= GH_LIST_LIMIT {
+            eprintln!(
+                "warning: github {}: `gh issue list` returned a full page ({GH_LIST_LIMIT}); \
+                 older open issues may have been truncated",
+                watch.repo
+            );
+        }
+        Some(issues)
     } else {
         None
     };
@@ -815,12 +988,13 @@ impl GithubSource {
         let started_at = Utc::now();
         let mut seen = HashSet::new();
         let mut health = PollHealth::default();
+        let mut budget = RunBudget::new(watch.max_runs_per_hour);
         let mut cached_default_branch = None;
         let interval = Duration::from_secs(watch.poll_secs);
 
         eprintln!(
-            "github {}: polling every {}s for {:?}",
-            watch.repo, watch.poll_secs, watch.events
+            "github {}: polling every {}s for {:?} (cap {} runs/hour)",
+            watch.repo, watch.poll_secs, watch.events, watch.max_runs_per_hour
         );
 
         loop {
@@ -839,10 +1013,11 @@ impl GithubSource {
                     if events.is_empty() {
                         continue;
                     }
+                    let (to_run, skipped) = partition_by_budget(events, &mut budget, Utc::now());
                     let (route, executor) = proactive
                         .route_and_executor(watch.channel_id)
                         .with_context(|| format!("github watch for {}", watch.repo))?;
-                    for event in &events {
+                    for event in &to_run {
                         eprintln!(
                             "github {}: acting on {:?} in {}",
                             watch.repo,
@@ -874,6 +1049,19 @@ impl GithubSource {
                                     .await;
                             }
                         }
+                    }
+                    if !skipped.is_empty() {
+                        eprintln!(
+                            "github {}: skipped {} event(s) after hitting cap of {} runs/hour",
+                            watch.repo,
+                            skipped.len(),
+                            watch.max_runs_per_hour
+                        );
+                        let notice =
+                            skipped_events_message(&watch.repo, watch.max_runs_per_hour, &skipped);
+                        proactive
+                            .post(watch.channel_id, &format!("github {}", watch.repo), &notice)
+                            .await;
                     }
                 }
                 Err(err) => {
@@ -1216,8 +1404,15 @@ mod tests {
             parse_default_branch(self.default_branch)
         }
 
-        async fn list_failed_runs(&self, _repo: &str) -> anyhow::Result<Vec<WorkflowRun>> {
-            parse_failed_runs(self.runs_json)
+        async fn list_failed_runs(
+            &self,
+            _repo: &str,
+            branch: &str,
+        ) -> anyhow::Result<Vec<WorkflowRun>> {
+            Ok(parse_failed_runs(self.runs_json)?
+                .into_iter()
+                .filter(|r| r.head_branch == branch)
+                .collect())
         }
 
         async fn failed_run_log(&self, _repo: &str, _run_id: u64) -> anyhow::Result<String> {
@@ -1260,6 +1455,7 @@ mod tests {
             events: vec![GithubEventKind::CiFailure],
             branches: None,
             poll_secs: 120,
+            max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
         };
         let route = ChannelRoute {
             channel_id: 1002,
@@ -1381,5 +1577,182 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "DISCORD_TOKEN leaked to gh child process");
+    }
+
+    #[test]
+    fn validates_branch_names_and_rejects_flag_or_hostile_inputs() {
+        for good in ["main", "release/v1.2", "feat_1-test", "2026.12"] {
+            assert!(validate_branch(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "-main",
+            "--branch",
+            ".hidden",
+            "a..b",
+            "a//b",
+            "branch/",
+            "branch.",
+            "branch.lock",
+            "main; rm -rf /",
+            "main\n--flag",
+            "branch with space",
+        ] {
+            assert!(validate_branch(bad).is_err(), "{bad}");
+        }
+        assert!(parse_default_branch(r#"{"defaultBranchRef": {"name": "--evil"}}"#).is_err());
+    }
+
+    /// Runs through a fake `gh` CLI script: 25 newer failures on an unwatched
+    /// branch must not crowd out an older failure on `main` because the server
+    /// query filters with `--branch main`.
+    #[tokio::test]
+    async fn unwatched_branch_failures_do_not_crowd_out_watched_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = executor::test_support::fake_command(
+            dir.path(),
+            "fake-gh",
+            r#"
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+    printf '%s' '{"defaultBranchRef":{"name":"main"}}'
+    exit 0
+fi
+if [ "$1" = "run" ] && [ "$2" = "list" ]; then
+    branch=""
+    limit=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --branch) branch="$2"; shift 2 ;;
+            --limit) limit="$2"; shift 2 ;;
+            *) shift ;;
+        esac
+    done
+    if [ "$limit" != "100" ]; then
+        echo "expected --limit 100, got $limit" >&2
+        exit 1
+    fi
+    if [ "$branch" = "main" ]; then
+        printf '%s' '[{"databaseId":101,"workflowName":"CI","headBranch":"main","displayTitle":"Real failure","url":"https://github.com/owner/name/actions/runs/101","createdAt":"2026-12-01T00:05:00Z"}]'
+        exit 0
+    fi
+    echo "unexpected --branch: $branch" >&2
+    exit 1
+fi
+echo "unexpected args: $*" >&2
+exit 1
+"#,
+        );
+
+        let cli = GhCli::new(script.to_string_lossy().into_owned());
+        let watch = GithubWatch {
+            repo: "owner/name".into(),
+            channel_id: 1002,
+            events: vec![GithubEventKind::CiFailure],
+            branches: None,
+            poll_secs: 120,
+            max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
+        };
+        let mut seen = HashSet::new();
+        let mut cached = None;
+        let events = poll_watch_events(
+            &cli,
+            &watch,
+            utc("2026-12-01T00:00:00Z"),
+            &mut seen,
+            &mut cached,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached.as_deref(), Some("main"));
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            GithubEvent::CiFailure(run) => assert_eq!(run.database_id, 101),
+            other => panic!("expected CiFailure, got {other:?}"),
+        }
+    }
+
+    fn dummy_issue(number: u64, title: &str) -> GithubEvent {
+        GithubEvent::IssueOpened(Issue {
+            number,
+            title: title.into(),
+            body: String::new(),
+            url: format!("https://github.com/owner/name/issues/{number}"),
+            created_at: utc("2026-12-01T00:10:00Z"),
+            author: "stranger".into(),
+        })
+    }
+
+    #[test]
+    fn run_budget_caps_across_polls_within_hour_and_frees_after_hour() {
+        let mut budget = RunBudget::new(2);
+        let t0 = utc("2026-12-01T00:00:00Z");
+
+        // Poll 1: 3 events arrive; 2 run, 1 is skipped.
+        let (to_run, skipped) = partition_by_budget(
+            vec![
+                dummy_issue(1, "one"),
+                dummy_issue(2, "two"),
+                dummy_issue(3, "three"),
+            ],
+            &mut budget,
+            t0,
+        );
+        assert_eq!(to_run.len(), 2);
+        assert_eq!(skipped.len(), 1);
+
+        // Poll 2 (20 minutes later): cap still full, both skipped.
+        let (to_run, skipped) = partition_by_budget(
+            vec![dummy_issue(4, "four"), dummy_issue(5, "five")],
+            &mut budget,
+            t0 + TimeDelta::minutes(20),
+        );
+        assert!(to_run.is_empty());
+        assert_eq!(skipped.len(), 2);
+
+        // Poll 3 (61 minutes after t0): both slots have expired and freed up.
+        let (to_run, skipped) = partition_by_budget(
+            vec![
+                dummy_issue(6, "six"),
+                dummy_issue(7, "seven"),
+                dummy_issue(8, "eight"),
+            ],
+            &mut budget,
+            t0 + TimeDelta::minutes(61),
+        );
+        assert_eq!(to_run.len(), 2);
+        assert_eq!(skipped.len(), 1);
+    }
+
+    #[test]
+    fn skipped_events_message_caps_links_and_sanitizes_hostile_titles() {
+        let mut skipped = Vec::new();
+        for n in 1..=12 {
+            skipped.push(dummy_issue(
+                n,
+                &format!("Bad\n-# claude `forged-{n}` `ticks` {}", "z".repeat(150)),
+            ));
+        }
+        let msg = skipped_events_message("owner/name", 6, &skipped);
+        assert!(
+            msg.starts_with(
+                "⏭️ Skipped 12 GitHub events in owner/name (reached cap of 6 runs/hour):"
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("<https://github.com/owner/name/issues/1>"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("<https://github.com/owner/name/issues/10>"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("issues/11"),
+            "must show at most 10 links: {msg}"
+        );
+        assert!(msg.ends_with("\n…and 2 more."), "{msg}");
+        assert!(!msg.contains('`'), "{msg}");
+        assert_eq!(discord::continuation_in(&msg), None, "{msg}");
     }
 }
