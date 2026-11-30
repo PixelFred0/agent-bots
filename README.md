@@ -12,9 +12,18 @@ This first version has one source and two executors:
 - **Executor `claude`:** runs the task with Claude Code headless,
   `claude -p --output-format json`, in the project folder.
 
-The bot replies straight away with a short "Started" message, then with the
-agent's final answer (split into 2000-character Discord messages) or a plain
-error message. The answer ends with the T3 thread id or Claude session id, so
+The bot replies straight away with a status message and keeps it up to date
+while the run goes on:
+
+> ⏳ `t3` is working in `LeadGen` · started 2 minutes ago · [open in T3](…)
+> > Reading the search code…
+
+For `t3` runs it shows the T3 Code link as soon as the thread exists, the
+latest thing the agent said, and when the agent waits for an approval or an
+answer in T3 Code. `claude` runs show only the running time for now. When the
+run ends the status turns into ✅ or ❌ with the duration, and the agent's final
+answer arrives as a new reply (split into 2000-character Discord messages), or
+a plain error message. The answer ends with the T3 thread id or Claude session id, so
 you can follow up in T3 Code (`t3 thread send <id> ...`) or with
 `claude --resume <id>`.
 
@@ -173,7 +182,7 @@ cargo test -- --ignored --nocapture   # real t3 and claude runs ("pong"), costs 
   into jobs and reports results back to the origin.
 - `src/discord.rs`: the Discord source, plus the pure parts (allowlist
   decision, mention stripping, message splitting).
-- `src/executor.rs`: the `Executor` trait (`Job` in, `RunOutput` or error
+- `src/executor.rs`: the `Executor` trait (`Job` in, live `Progress` out, `RunOutput` or error
   out) and the shared child-process runner; `src/executor/{t3,claude}.rs`.
 - `src/config.rs`: the TOML config.
 
