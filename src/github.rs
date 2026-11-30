@@ -688,6 +688,9 @@ impl GhClient for GhCli {
 // ---------------------------------------------------------------------------
 
 /// Polls one watch for new events created after `started_at`.
+///
+/// All `gh` queries run before `seen` is updated, so a partial poll failure
+/// never drops events that were fetched earlier in the same poll.
 pub async fn poll_watch_events(
     gh: &dyn GhClient,
     watch: &GithubWatch,
@@ -695,9 +698,7 @@ pub async fn poll_watch_events(
     seen: &mut HashSet<EventKey>,
     cached_default_branch: &mut Option<String>,
 ) -> anyhow::Result<Vec<GithubEvent>> {
-    let mut events = Vec::new();
-
-    if watch.events.contains(&GithubEventKind::CiFailure) {
+    let fetched_runs = if watch.events.contains(&GithubEventKind::CiFailure) {
         let branches: Vec<String> = match &watch.branches {
             Some(configured) => configured.clone(),
             None => {
@@ -713,13 +714,24 @@ pub async fn poll_watch_events(
             }
         };
         let runs = gh.list_failed_runs(&watch.repo).await?;
+        Some((branches, runs))
+    } else {
+        None
+    };
+
+    let fetched_issues = if watch.events.contains(&GithubEventKind::IssueOpened) {
+        Some(gh.list_open_issues(&watch.repo).await?)
+    } else {
+        None
+    };
+
+    let mut events = Vec::new();
+    if let Some((branches, runs)) = fetched_runs {
         for run in select_new_runs(&runs, started_at, &branches, seen) {
             events.push(GithubEvent::CiFailure(run));
         }
     }
-
-    if watch.events.contains(&GithubEventKind::IssueOpened) {
-        let issues = gh.list_open_issues(&watch.repo).await?;
+    if let Some(issues) = fetched_issues {
         for issue in select_new_issues(&issues, started_at, seen) {
             events.push(GithubEvent::IssueOpened(issue));
         }

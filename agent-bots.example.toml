@@ -46,6 +46,24 @@ failing on the default branch, and are there open pull requests waiting for
 the owner's review or answer? Do not change anything.
 """
 
+# GitHub event source: poll repositories through the signed-in `gh` CLI for
+# failed CI runs and newly opened issues, run a read-only triage agent, and
+# post the result in the watch's Discord channel.
+#
+# Event runs are enforced read-only at startup: the watched channel must use
+# `executor = "claude"` and `[executors.claude]` must set `permission_mode = "plan"`.
+# Try it without starting any runs: agent-bots agent-bots.toml --poll-github-once
+#
+# [github]
+# command = "gh"
+#
+# [[github.watch]]
+# repo = "owner/name"
+# channel_id = 345678901234567890    # a claude channel from above
+# events = ["ci_failure", "issue_opened"]
+# # branches = ["main"]              # optional; omitted means the default branch only
+# poll_secs = 120                    # default 120, minimum 60
+
 [executors.t3]
 command = "t3"
 # provider = "claudeAgent"   # provider instance id; needs model
