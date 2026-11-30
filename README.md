@@ -108,7 +108,10 @@ as your user.
 - The task reaches `t3` / `claude` on stdin. No shell is involved, so shell
   metacharacters in a message are just text.
 - Replies are sent with all pings disabled, so agent output cannot ping
-  `@everyone` or other users.
+  `@everyone` or other users. Agent output escapes subtext footer markers and
+  T3 thread URL markers (the slash after `threads`), including in errors, so
+  copied text cannot forge continuation metadata. The bot's own footer and
+  header links remain usable for follow-ups.
 - The token comes from the `DISCORD_TOKEN` environment variable. The config
   file rejects unknown keys, so a token pasted into it fails to load.
   The token is removed from the environment of `t3` / `claude`, so the agent,
