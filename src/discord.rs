@@ -273,7 +273,10 @@ async fn edit(ctx: &Ctx, sent: Option<&Message>, text: &str) {
 /// Posts `text` as replies to `msg`. Failures are logged, not fatal.
 async fn reply(ctx: &Ctx, msg: &Message, text: &str) {
     if let Err(err) = send_split(&ctx.http, msg.channel_id, Some(msg), text).await {
-        eprintln!("discord: could not send reply in {}: {err}", msg.channel_id);
+        eprintln!(
+            "discord: could not send reply in {}: {err:#}",
+            msg.channel_id
+        );
     }
 }
 
@@ -281,8 +284,7 @@ async fn reply(ctx: &Ctx, msg: &Message, text: &str) {
 /// starts the conversation itself (a scheduled check-in) reaches the owner.
 /// It needs only the REST client, not the gateway connection.
 pub async fn post(http: &Http, channel_id: u64, text: &str) -> anyhow::Result<()> {
-    send_split(http, ChannelId::new(channel_id), None, text).await?;
-    Ok(())
+    send_split(http, ChannelId::new(channel_id), None, text).await
 }
 
 /// Sends `text` split to Discord's length limit, with all pings disabled so
@@ -292,7 +294,7 @@ async fn send_split(
     channel_id: ChannelId,
     in_reply_to: Option<&Message>,
     text: &str,
-) -> serenity::Result<()> {
+) -> anyhow::Result<()> {
     for chunk in split_message(text, MESSAGE_LIMIT) {
         let mut message = CreateMessage::new()
             .content(chunk)
