@@ -219,3 +219,7 @@ again after every update.
 
 A webhook source (Sentry, GitHub, PostHog) is a new `Source` implementation
 plus a config section for its routes; the executors don't change.
+
+## License
+
+[MIT](LICENSE)
