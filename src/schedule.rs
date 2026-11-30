@@ -13,18 +13,14 @@ use anyhow::{Context, anyhow, bail};
 use async_trait::async_trait;
 use chrono::{Datelike, Days, NaiveDate, NaiveDateTime, TimeDelta, Weekday};
 use serde::Deserialize;
-use serenity::all::Http;
-use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::config::{ChannelRoute, Config, ExecutorKind};
+#[cfg(test)]
+use crate::config::ExecutorKind;
+use crate::config::{ChannelRoute, Config};
 use crate::discord;
-use crate::executor::{Executor, Executors, Job, Progress};
-use crate::source::Source;
-
-/// The agent answers with exactly this when nothing needs the owner; the bot
-/// then posts nothing.
-pub const SILENCE_SENTINEL: &str = "NOTHING_TO_REPORT";
+use crate::executor::{Executor, Executors, Job};
+use crate::source::{self, Outcome, ProactiveRunner, SILENCE_SENTINEL, Source};
 
 /// A tick noticed later than this (the Mac was asleep, the bot was down) is
 /// skipped instead of run late.
@@ -279,18 +275,10 @@ pub fn checkin_prompt(schedule: &Schedule) -> String {
     )
 }
 
-/// Whether the agent's answer is the silence sentinel. Only an answer that is
-/// nothing but the sentinel counts (code quotes, bold and a full stop around it
-/// are forgiven); when in doubt the answer is posted.
-pub fn is_silent(reply: &str) -> bool {
-    reply
-        .trim_matches(|c: char| c.is_whitespace() || "`*.\"'".contains(c))
-        .eq(SILENCE_SENTINEL)
-}
-
 /// The Discord message for a check-in that has something to say. It ends with
 /// the same footer as an answer to a mention, so a Discord reply to it
 /// continues the run (`discord::continuation_in`).
+#[cfg(test)]
 pub fn checkin_message(
     name: &str,
     project: &str,
@@ -298,40 +286,13 @@ pub fn checkin_message(
     link: Option<&str>,
     result: &anyhow::Result<crate::executor::RunOutput>,
 ) -> String {
-    let link = link
-        .map(|link| format!(" · [open in T3](<{link}>)"))
-        .unwrap_or_default();
-    match result {
-        Ok(out) => {
-            // The answer can repeat text the agent read; only the footer
-            // added below may name the run.
-            let reply = match out.reply.trim() {
-                "" => "(the agent gave no answer)".to_string(),
-                reply => discord::neutralize_footers(reply),
-            };
-            let footer = out
-                .reference
-                .as_deref()
-                .map(|reference| format!("\n\n-# {executor} `{reference}`"))
-                .unwrap_or_default();
-            format!("🔔 Check-in **{name}** in `{project}`{link}\n{reply}{footer}")
-        }
-        Err(err) => format!(
-            "⚠️ Check-in **{name}** in `{project}` failed{link}\n{}",
-            discord::neutralize_footers(&err.to_string())
-        ),
-    }
-}
-
-/// How one check-in ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Outcome {
-    /// Nothing needs the owner: post nothing.
-    Silent,
-    /// The message to post.
-    Report(String),
-    /// The run failed; the message says how.
-    Failed(String),
+    source::format_proactive_message(
+        &format!("🔔 Check-in **{name}** in `{project}`"),
+        &format!("⚠️ Check-in **{name}** in `{project}` failed"),
+        executor,
+        link,
+        result,
+    )
 }
 
 /// Runs one check-in to its end. Posting is the caller's job.
@@ -349,54 +310,34 @@ pub async fn check_in(
         worktree: None,
         continue_from: None,
     };
-    let (progress_tx, progress_rx) = watch::channel(Progress::default());
-    let result = executor.run(&job, &progress_tx).await;
-    if let Ok(out) = &result
-        && is_silent(&out.reply)
-    {
-        return Outcome::Silent;
-    }
-    let message = checkin_message(
-        &schedule.name,
-        &discord::project_name(&route.project),
+    let project = discord::project_name(&route.project);
+    source::run_proactive_job(
+        &job,
         route.executor,
-        progress_rx.borrow().link.as_deref(),
-        &result,
-    );
-    match result {
-        Ok(_) => Outcome::Report(message),
-        Err(_) => Outcome::Failed(message),
-    }
+        executor,
+        &format!("🔔 Check-in **{}** in `{project}`", schedule.name),
+        &format!("⚠️ Check-in **{}** in `{project}` failed", schedule.name),
+    )
+    .await
 }
 
 /// Everything needed to run a check-in and post its result.
 struct Runner {
-    http: Http,
-    config: Arc<Config>,
-    executors: Arc<Executors>,
+    proactive: ProactiveRunner,
 }
 
 impl Runner {
     fn new(token: &str, config: Arc<Config>, executors: Arc<Executors>) -> Self {
         Self {
-            // Posting needs only Discord's REST API, so the scheduler has its
-            // own client and does not depend on the gateway connection.
-            http: Http::new(token),
-            config,
-            executors,
+            proactive: ProactiveRunner::new(token, config, executors),
         }
     }
 
     async fn run(&self, schedule: &Schedule) -> anyhow::Result<Outcome> {
-        let route = self
-            .config
-            .discord
-            .route(schedule.channel_id)
+        let (route, executor) = self
+            .proactive
+            .route_and_executor(schedule.channel_id)
             .context("the schedule's channel is not configured")?;
-        let executor = self
-            .executors
-            .get(&route.executor)
-            .with_context(|| format!("no `{}` executor is available", route.executor))?;
         eprintln!(
             "schedule {}: running {} in {}",
             schedule.name,
@@ -417,12 +358,13 @@ impl Runner {
     }
 
     async fn post(&self, schedule: &Schedule, message: &str) {
-        if let Err(err) = discord::post(&self.http, schedule.channel_id, message).await {
-            eprintln!(
-                "schedule {}: could not post in {}: {err:#}",
-                schedule.name, schedule.channel_id
-            );
-        }
+        self.proactive
+            .post(
+                schedule.channel_id,
+                &format!("schedule {}", schedule.name),
+                message,
+            )
+            .await;
     }
 
     /// Follows one schedule forever. The run is awaited in the loop, so a
@@ -494,7 +436,7 @@ impl Source for ScheduleSource {
 
     async fn run(self: Box<Self>) -> anyhow::Result<()> {
         let mut loops = JoinSet::new();
-        for schedule in self.runner.config.schedules.clone() {
+        for schedule in self.runner.proactive.config.schedules.clone() {
             let runner = self.runner.clone();
             loops.spawn(async move { runner.follow(&schedule).await });
         }
@@ -529,11 +471,13 @@ pub async fn run_once(
         })?;
     match runner.run(schedule).await? {
         Outcome::Silent => Ok(()),
-        Outcome::Report(message) => discord::post(&runner.http, schedule.channel_id, &message)
-            .await
-            .context("could not post the check-in"),
+        Outcome::Report(message) => {
+            discord::post(&runner.proactive.http, schedule.channel_id, &message)
+                .await
+                .context("could not post the check-in")
+        }
         Outcome::Failed(message) => {
-            discord::post(&runner.http, schedule.channel_id, &message)
+            discord::post(&runner.proactive.http, schedule.channel_id, &message)
                 .await
                 .context("could not post the failure")?;
             bail!("{message}")
@@ -548,6 +492,7 @@ mod tests {
 
     use super::*;
     use crate::executor::{ProgressSender, RunOutput};
+    use crate::source::is_silent;
 
     fn schedule(body: &str) -> anyhow::Result<Schedule> {
         let text = format!("name = \"check\"\nchannel_id = 1\nprompt = \"look around\"\n{body}");
