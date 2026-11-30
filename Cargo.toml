@@ -1,0 +1,18 @@
+[package]
+name = "agent-bots"
+version = "0.1.0"
+edition = "2024"
+description = "Proactive agent bots: chat mentions start coding-agent runs"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time", "signal"] }
+serenity = { version = "0.12.5", default-features = false, features = ["builder", "cache", "chrono", "client", "gateway", "http", "model", "rustls_backend"] }
+
+[dev-dependencies]
+tempfile = "3"
