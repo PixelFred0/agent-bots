@@ -1,21 +1,23 @@
 //! Discord source: a gateway bot that turns an @mention from an allowed user in
 //! a configured channel into a job, and replies with the agent's answer.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serenity::Client;
 use serenity::all::{
-    ChannelId, Context as Ctx, CreateAllowedMentions, CreateMessage, EditMessage, EventHandler,
-    GatewayIntents, Http, Message, Ready, UserId,
+    ChannelId, ChannelType, Context as Ctx, CreateAllowedMentions, CreateMessage, EditMessage,
+    EventHandler, GatewayIntents, Http, Message, Ready, UserId,
 };
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
-use crate::config::{ChannelRoute, Config, DiscordConfig, ExecutorKind};
+use crate::config::{ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind};
 use crate::executor::{Executors, Job, Progress};
 use crate::source::Source;
+use crate::store::{Conversation, Store, valid_reference};
 
 /// Discord rejects messages longer than this many characters.
 pub const MESSAGE_LIMIT: usize = 2000;
@@ -34,14 +36,21 @@ pub struct DiscordSource {
     token: String,
     config: Arc<Config>,
     executors: Arc<Executors>,
+    store: Arc<Store>,
 }
 
 impl DiscordSource {
-    pub fn new(token: String, config: Arc<Config>, executors: Arc<Executors>) -> Self {
+    pub fn new(
+        token: String,
+        config: Arc<Config>,
+        executors: Arc<Executors>,
+        store: Arc<Store>,
+    ) -> Self {
         Self {
             token,
             config,
             executors,
+            store,
         }
     }
 }
@@ -57,6 +66,9 @@ impl Source for DiscordSource {
             config: self.config,
             executors: self.executors,
             bot_id: OnceLock::new(),
+            store: self.store,
+            conversations: ConversationLocks::default(),
+            parents: Mutex::new(HashMap::new()),
         };
         let mut client = Client::builder(&self.token, intents())
             .event_handler(handler)
@@ -69,7 +81,132 @@ impl Source for DiscordSource {
 struct Handler {
     config: Arc<Config>,
     executors: Arc<Executors>,
+    store: Arc<Store>,
     bot_id: OnceLock<UserId>,
+    conversations: ConversationLocks,
+    parents: Mutex<HashMap<u64, Option<u64>>>,
+}
+
+#[derive(Default)]
+struct ConversationLocks(Mutex<HashMap<u64, Weak<tokio::sync::Mutex<()>>>>);
+
+impl ConversationLocks {
+    fn for_key(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.0.lock().unwrap();
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+impl Handler {
+    async fn clear(&self, channel: u64) -> anyhow::Result<()> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.clear_conversation("discord", &channel.to_string())
+        })
+        .await?
+    }
+
+    async fn remember(&self, channel: u64, run: Conversation) -> anyhow::Result<()> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || {
+            store.set_conversation("discord", &channel.to_string(), &run)
+        })
+        .await?
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    Run {
+        task: String,
+        continuation: Option<Conversation>,
+        reset: bool,
+    },
+    Reset,
+    Refuse(&'static str),
+}
+
+fn is_reset(task: &str) -> bool {
+    task.split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("new"))
+}
+
+fn decide(
+    route: &ChannelRoute,
+    task: &str,
+    reply: Option<&Conversation>,
+    stored: Option<&Conversation>,
+) -> Decision {
+    let reset = is_reset(task);
+    let task = if reset {
+        task.trim_start()[3..].trim()
+    } else {
+        task.trim()
+    };
+    if task.is_empty() {
+        return if reset {
+            Decision::Reset
+        } else {
+            Decision::Refuse("Mention me together with a task.")
+        };
+    }
+    let continuation = if reset {
+        None
+    } else {
+        reply
+            .or_else(|| {
+                (route.conversation == ConversationMode::Continue)
+                    .then_some(stored)
+                    .flatten()
+            })
+            .cloned()
+    };
+    if let Some(run) = &continuation {
+        if !valid_reference(&run.reference) {
+            return Decision::Refuse("Invalid conversation reference. Send @bot new <task>.");
+        }
+        if !continuation_allowed(route.executor, run.executor) {
+            return Decision::Refuse(
+                "That run uses a different executor from this channel. Send @bot new <task>.",
+            );
+        }
+    }
+    Decision::Run {
+        task: task.to_string(),
+        continuation,
+        reset,
+    }
+}
+
+fn job_for(
+    config: &Config,
+    route: &ChannelRoute,
+    task: &str,
+    continuation: Option<Conversation>,
+) -> Job {
+    let continuing = continuation.is_some();
+    Job {
+        project: route.project.clone(),
+        prompt: if continuing {
+            task.to_string()
+        } else {
+            config.render_prompt(task)
+        },
+        title: title_for(task),
+        worktree: if continuing {
+            None
+        } else {
+            route.worktree.clone()
+        },
+        continue_from: continuation.map(|run| run.reference),
+    }
 }
 
 #[async_trait]
@@ -88,6 +225,40 @@ impl EventHandler for Handler {
         let Some(bot_id) = self.bot_id.get().copied() else {
             return;
         };
+        if msg.author.bot
+            || !self
+                .config
+                .discord
+                .allowed_user_ids
+                .contains(&msg.author.id.get())
+        {
+            return;
+        }
+        let channel = msg.channel_id.get();
+        let cached = self.parents.lock().unwrap().get(&channel).copied();
+        let parent = if self.config.discord.route(channel).is_some() {
+            None
+        } else if let Some(parent) = cached {
+            parent
+        } else {
+            let Ok(found) = msg.channel_id.to_channel(&ctx).await else {
+                return;
+            };
+            let parent = found
+                .guild()
+                .filter(|c| {
+                    matches!(
+                        c.kind,
+                        ChannelType::PublicThread
+                            | ChannelType::PrivateThread
+                            | ChannelType::NewsThread
+                    )
+                })
+                .and_then(|c| c.parent_id)
+                .map(|id| id.get());
+            self.parents.lock().unwrap().insert(channel, parent);
+            parent
+        };
         let mentions_bot = msg.mentions.iter().any(|user| user.id == bot_id);
         let Some(route) = route_for(
             &self.config.discord,
@@ -95,24 +266,16 @@ impl EventHandler for Handler {
             msg.author.bot,
             msg.channel_id.get(),
             mentions_bot,
+            parent,
         ) else {
             return;
         };
 
+        let lock = self.conversations.for_key(channel);
+        let _guard = lock.lock().await;
         let task = strip_mention(&msg.content, bot_id.get());
-        if task.is_empty() {
-            reply(
-                &ctx,
-                &msg,
-                "Mention me together with a task, for example: `@bot fix the failing test`.",
-            )
-            .await;
-            return;
-        }
-        // A reply to one of the bot's messages continues that run, in the same
-        // T3 thread or Claude session; anything else starts a new one.
         let follow_up = match msg.referenced_message.as_deref() {
-            Some(parent) if parent.author.id == bot_id => {
+            Some(parent) if parent.author.id == bot_id && !is_reset(&task) => {
                 let content = if parent.content.is_empty() {
                     // The gateway may leave the quoted message's content out.
                     msg.channel_id
@@ -132,14 +295,66 @@ impl EventHandler for Handler {
                     .await;
                     return;
                 };
-                Some(found)
+                Some(Conversation {
+                    executor: found.0,
+                    reference: found.1,
+                })
             }
             _ => None,
         };
-        if let Some((kind, _)) = &follow_up
-            && !continuation_allowed(route.executor, *kind)
+
+        // Reset must work even when the stored row is invalid.
+        let reset = is_reset(&task);
+        let store = self.store.clone();
+        let stored = if reset
+            || follow_up.is_some()
+            || route.conversation == ConversationMode::Fresh
         {
-            reply(&ctx, &msg, "That run uses a different executor from this channel. Start a new run here instead.").await;
+            Ok(None)
+        } else {
+            tokio::task::spawn_blocking(move || store.conversation("discord", &channel.to_string()))
+                .await
+                .unwrap()
+        };
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(err) => {
+                reply(
+                    &ctx,
+                    &msg,
+                    &format!("Cannot read conversation: {err}. Send @bot new <task>."),
+                )
+                .await;
+                return;
+            }
+        };
+        let decision = decide(route, &task, follow_up.as_ref(), stored.as_ref());
+        let (task, follow_up, clear) = match decision {
+            Decision::Run {
+                task,
+                continuation,
+                reset,
+            } => (task, continuation, reset),
+            Decision::Reset => {
+                if let Err(err) = self.clear(channel).await {
+                    reply(&ctx, &msg, &format!("Cannot reset conversation: {err}")).await;
+                } else {
+                    reply(
+                        &ctx,
+                        &msg,
+                        "Conversation forgotten. Mention me with a task to start a new run.",
+                    )
+                    .await;
+                }
+                return;
+            }
+            Decision::Refuse(reason) => {
+                reply(&ctx, &msg, reason).await;
+                return;
+            }
+        };
+        if clear && let Err(err) = self.clear(channel).await {
+            reply(&ctx, &msg, &format!("Cannot reset conversation: {err}")).await;
             return;
         }
         let kind = route.executor;
@@ -149,23 +364,21 @@ impl EventHandler for Handler {
             return;
         };
 
-        let job = match follow_up {
-            // The run already has its instructions; a follow-up goes in as written.
-            Some((_, reference)) => Job {
-                project: route.project.clone(),
-                prompt: task.clone(),
-                title: title_for(&task),
-                worktree: None,
-                continue_from: Some(reference),
-            },
-            None => Job {
-                project: route.project.clone(),
-                prompt: self.config.render_prompt(&task),
-                title: title_for(&task),
-                worktree: route.worktree.clone(),
-                continue_from: None,
-            },
-        };
+        let job = job_for(&self.config, route, &task, follow_up);
+        if let Some(reference) = job.continue_from.as_ref()
+            && let Err(err) = self
+                .remember(
+                    channel,
+                    Conversation {
+                        executor: kind,
+                        reference: reference.clone(),
+                    },
+                )
+                .await
+        {
+            reply(&ctx, &msg, &format!("Could not save conversation: {err}")).await;
+            return;
+        }
         let project_name = project_name(&job.project);
 
         eprintln!(
@@ -231,17 +444,38 @@ impl EventHandler for Handler {
         }
 
         let (answer, reference) = match result {
-            Ok(out) => (
-                if out.reply.trim().is_empty() {
-                    "(the agent gave no answer)".into()
-                } else {
-                    out.reply
-                },
-                out.reference,
-            ),
+            Ok(out) => {
+                if let Some(reference) = out.reference.as_ref().filter(|r| valid_reference(r)) {
+                    let run = Conversation {
+                        executor: kind,
+                        reference: reference.clone(),
+                    };
+                    if let Err(err) = self.remember(channel, run).await {
+                        reply(&ctx, &msg, &format!("Could not save conversation: {err}")).await;
+                    }
+                }
+                (
+                    if out.reply.trim().is_empty() {
+                        "(the agent gave no answer)".into()
+                    } else {
+                        out.reply
+                    },
+                    out.reference.filter(|r| valid_reference(r)),
+                )
+            }
             Err(err) => {
                 eprintln!("discord: run failed: {err:#}");
-                (format!("The run failed: {err}"), None)
+                (
+                    format!(
+                        "The run failed: {err}{}",
+                        if job.continue_from.is_some() {
+                            ". Send @bot new <task> to start a fresh run."
+                        } else {
+                            ""
+                        }
+                    ),
+                    None,
+                )
             }
         };
         let answer = neutralize_footers(&answer);
@@ -249,7 +483,7 @@ impl EventHandler for Handler {
         let footer = render_footer(kind, elapsed, &progress, reference.as_deref());
         // New replies notify; the last chunk owns the trusted continuation footer.
         for chunk in split_with_footer(&answer, &footer, MESSAGE_LIMIT) {
-            reply(&ctx, &msg, &chunk).await;
+            send_one(&ctx, &msg, &chunk).await;
         }
     }
 }
@@ -344,11 +578,15 @@ pub fn route_for(
     author_is_bot: bool,
     channel_id: u64,
     mentions_bot: bool,
+    parent_id: Option<u64>,
 ) -> Option<&ChannelRoute> {
     if author_is_bot || !mentions_bot || !config.allowed_user_ids.contains(&author_id) {
         return None;
     }
-    config.route(channel_id)
+    let route = config
+        .route(channel_id)
+        .or_else(|| parent_id.and_then(|id| config.route(id)))?;
+    Some(route)
 }
 
 /// Removes every mention of the bot (`<@id>` and the older `<@!id>`) and trims.
@@ -426,13 +664,7 @@ pub fn continuation_in(text: &str) -> Option<(ExecutorKind, String)> {
         (ExecutorKind::T3, reference_in_link(link)?)
     };
     // The id ends up as a command-line argument: never let it look like a flag.
-    let valid = !found.1.is_empty()
-        && !found.1.starts_with('-')
-        && found
-            .1
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || ":-_.".contains(c));
-    valid.then_some(found)
+    valid_reference(&found.1).then_some(found)
 }
 
 /// Makes text that did not come from the bot unable to pose as the bot's
@@ -600,6 +832,7 @@ mod tests {
             allowed_user_ids: allowed,
             channels: vec![ChannelRoute {
                 channel_id: 10,
+                conversation: ConversationMode::Continue,
                 project: PathBuf::from("/p"),
                 executor: ExecutorKind::T3,
                 worktree: None,
@@ -607,10 +840,258 @@ mod tests {
         }
     }
 
+    fn test_config() -> Config {
+        toml::from_str(
+            r#"
+            prompt_template = "Template: {task}"
+            [discord]
+            allowed_user_ids = [1]
+            [[discord.channels]]
+            channel_id = 10
+            project = "/example"
+            executor = "t3"
+            worktree = "main"
+        "#,
+        )
+        .unwrap()
+    }
+
+    // Drives the production decision and job builder with a local store, no Discord.
+    fn planned(
+        config: &Config,
+        store: &Store,
+        id: u64,
+        text: &str,
+        reply: Option<&Conversation>,
+    ) -> Option<Job> {
+        let route = &config.discord.channels[0];
+        let stored = store.conversation("discord", &id.to_string()).unwrap();
+        match decide(route, text, reply, stored.as_ref()) {
+            Decision::Run {
+                task,
+                continuation,
+                reset,
+            } => {
+                if reset {
+                    store
+                        .clear_conversation("discord", &id.to_string())
+                        .unwrap();
+                }
+                let job = job_for(config, route, &task, continuation.clone());
+                if let Some(run) = continuation {
+                    store
+                        .set_conversation("discord", &id.to_string(), &run)
+                        .unwrap();
+                }
+                Some(job)
+            }
+            Decision::Reset => {
+                store
+                    .clear_conversation("discord", &id.to_string())
+                    .unwrap();
+                None
+            }
+            Decision::Refuse(reason) => panic!("{reason}"),
+        }
+    }
+
+    #[test]
+    fn channel_continues_thread_starts_and_new_resets() {
+        let config = test_config();
+        let store = Store::open_in_memory().unwrap();
+        let first = planned(&config, &store, 10, "first", None).unwrap();
+        assert_eq!(first.continue_from, None);
+        assert_eq!(first.prompt, "Template: first");
+        assert_eq!(first.worktree.as_deref(), Some("main"));
+        let output = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "returned-by-executor".into(),
+        };
+        store.set_conversation("discord", "10", &output).unwrap();
+        let second = planned(&config, &store, 10, "second", None).unwrap();
+        assert_eq!(
+            second.continue_from.as_deref(),
+            Some(output.reference.as_str())
+        );
+        assert_eq!(second.prompt, "second");
+        assert_eq!(second.worktree, None);
+        assert_eq!(
+            planned(&config, &store, 11, "thread task", None)
+                .unwrap()
+                .continue_from,
+            None
+        );
+        let reset = planned(&config, &store, 10, "NeW next task", None).unwrap();
+        assert_eq!(reset.continue_from, None);
+        assert_eq!(reset.prompt, "Template: next task");
+        assert_eq!(store.conversation("discord", "10").unwrap(), None);
+        store.set_conversation("discord", "10", &output).unwrap();
+        assert!(planned(&config, &store, 10, "new", None).is_none());
+        assert_eq!(store.conversation("discord", "10").unwrap(), None);
+        assert!(
+            matches!(decide(&config.discord.channels[0], "newspaper", None, None),
+            Decision::Run { task, reset: false, .. } if task == "newspaper")
+        );
+    }
+
+    #[test]
+    fn fresh_starts_each_mention_but_reply_overrides_and_updates_current() {
+        let mut config = test_config();
+        let store = Store::open_in_memory().unwrap();
+        let old = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "old".into(),
+        };
+        let reply = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "check-in-output".into(),
+        };
+        store.set_conversation("discord", "10", &old).unwrap();
+        for mode in [ConversationMode::Continue, ConversationMode::Fresh] {
+            config.discord.channels[0].conversation = mode;
+            assert_eq!(
+                planned(&config, &store, 10, "answer", Some(&reply))
+                    .unwrap()
+                    .continue_from
+                    .as_deref(),
+                Some("check-in-output")
+            );
+            assert_eq!(
+                store.conversation("discord", "10").unwrap(),
+                Some(reply.clone())
+            );
+        }
+        assert_eq!(
+            planned(&config, &store, 10, "another", None)
+                .unwrap()
+                .continue_from,
+            None
+        );
+    }
+
+    #[test]
+    fn decision_refuses_mismatched_executor_and_invalid_stored_reference() {
+        let config = test_config();
+        let route = &config.discord.channels[0];
+        for kind in [ExecutorKind::T3, ExecutorKind::Claude] {
+            let run = Conversation {
+                executor: kind,
+                reference: "valid".into(),
+            };
+            for (reply, stored) in [(Some(&run), None), (None, Some(&run))] {
+                assert_eq!(
+                    matches!(decide(route, "task", reply, stored), Decision::Run { .. }),
+                    kind == route.executor
+                );
+            }
+        }
+        let invalid = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "--flag".into(),
+        };
+        assert!(matches!(
+            decide(route, "task", None, Some(&invalid)),
+            Decision::Refuse(_)
+        ));
+        assert!(matches!(
+            decide(route, "new task", Some(&invalid), Some(&invalid)),
+            Decision::Run {
+                continuation: None,
+                reset: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn threads_inherit_only_a_configured_parent_and_keep_filters() {
+        let config = discord(vec![1]);
+        assert_eq!(
+            route_for(&config, 1, false, 11, true, Some(10))
+                .unwrap()
+                .channel_id,
+            10
+        );
+        assert!(route_for(&config, 1, false, 11, true, Some(12)).is_none());
+        assert!(route_for(&config, 1, false, 11, false, Some(10)).is_none());
+        assert!(route_for(&config, 2, false, 11, true, Some(10)).is_none());
+        assert!(route_for(&config, 1, true, 11, true, Some(10)).is_none());
+    }
+
+    #[tokio::test]
+    async fn different_conversations_execute_concurrently() {
+        let locks = ConversationLocks::default();
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let mut tasks = tokio::task::JoinSet::new();
+        for key in [10, 11] {
+            let lock = locks.for_key(key);
+            let barrier = barrier.clone();
+            tasks.spawn(async move {
+                let _guard = lock.lock().await;
+                // Both critical sections must be entered before either can finish.
+                barrier.wait().await;
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(result) = tasks.join_next().await {
+                result.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn same_conversation_waits_for_reference_while_other_keys_run_in_parallel() {
+        let locks = ConversationLocks::default();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let first_lock = locks.for_key(10);
+        let first = first_lock.lock().await;
+        let second_lock = locks.for_key(10);
+        let other_lock = locks.for_key(11);
+        // A different conversation can acquire its lock while A is held.
+        let other = tokio::time::timeout(Duration::from_secs(1), other_lock.lock())
+            .await
+            .unwrap();
+        drop(other);
+        let store2 = store.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let second = tokio::spawn(async move {
+            let _guard = second_lock.lock().await;
+            entered_tx.send(()).unwrap();
+            let config = test_config();
+            planned(&config, &store2, 10, "second", None)
+                .unwrap()
+                .continue_from
+        });
+        let mut entered_rx = entered_rx;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut entered_rx)
+                .await
+                .is_err()
+        );
+        store
+            .set_conversation(
+                "discord",
+                "10",
+                &Conversation {
+                    executor: ExecutorKind::T3,
+                    reference: "first-result".into(),
+                },
+            )
+            .unwrap();
+        drop(first);
+        entered_rx.await.unwrap();
+        assert_eq!(second.await.unwrap().as_deref(), Some("first-result"));
+        drop(first_lock);
+        // Weak entries do not keep an idle conversation's mutex alive forever.
+        assert_eq!(Arc::strong_count(&locks.for_key(10)), 1);
+    }
+
     #[test]
     fn allowed_user_mentioning_bot_in_configured_channel_is_routed() {
         let config = discord(vec![1]);
-        let route = route_for(&config, 1, false, 10, true).unwrap();
+        let route = route_for(&config, 1, false, 10, true, None).unwrap();
         assert_eq!(route.channel_id, 10);
     }
 
@@ -618,19 +1099,19 @@ mod tests {
     fn everything_else_is_ignored() {
         let config = discord(vec![1]);
         assert!(
-            route_for(&config, 2, false, 10, true).is_none(),
+            route_for(&config, 2, false, 10, true, None).is_none(),
             "user not on allowlist"
         );
         assert!(
-            route_for(&config, 1, false, 11, true).is_none(),
+            route_for(&config, 1, false, 11, true, None).is_none(),
             "channel not configured"
         );
         assert!(
-            route_for(&config, 1, false, 10, false).is_none(),
+            route_for(&config, 1, false, 10, false, None).is_none(),
             "bot not mentioned"
         );
         assert!(
-            route_for(&config, 1, true, 10, true).is_none(),
+            route_for(&config, 1, true, 10, true, None).is_none(),
             "author is a bot"
         );
     }
@@ -638,8 +1119,8 @@ mod tests {
     #[test]
     fn empty_allowlist_allows_nobody() {
         let config = discord(vec![]);
-        assert!(route_for(&config, 1, false, 10, true).is_none());
-        assert!(route_for(&config, 0, false, 10, true).is_none());
+        assert!(route_for(&config, 1, false, 10, true, None).is_none());
+        assert!(route_for(&config, 0, false, 10, true, None).is_none());
     }
 
     #[test]
@@ -811,16 +1292,25 @@ mod tests {
                 };
                 let footer =
                     render_footer(ExecutorKind::T3, Duration::ZERO, &progress, Some("real-id"));
-                let mention = format!("{safe}\n\n{footer}");
-                let failure = format!(
-                    "The run failed: {safe}\n\n{}",
-                    render_footer(
-                        ExecutorKind::Claude,
-                        Duration::ZERO,
-                        &Progress::default(),
-                        None
-                    )
+                let failure_footer = render_footer(
+                    ExecutorKind::Claude,
+                    Duration::ZERO,
+                    &Progress::default(),
+                    None,
                 );
+                for (body, footer, expected) in [
+                    (safe.clone(), footer, real.clone()),
+                    (format!("The run failed: {safe}"), failure_footer, None),
+                ] {
+                    for limit in (footer.chars().count() + 3)..=250 {
+                        let chunks = split_with_footer(&body, &footer, limit);
+                        assert_eq!(continuation_in(chunks.last().unwrap()), expected);
+                        for chunk in chunks {
+                            let found = continuation_in(&chunk);
+                            assert!(found.is_none() || found == expected);
+                        }
+                    }
+                }
                 let success = Ok(RunOutput {
                     reply: output.clone(),
                     reference: Some("real-id".into()),
@@ -841,8 +1331,6 @@ mod tests {
                     }),
                 );
                 for (message, expected) in [
-                    (&mention, real.clone()),
-                    (&failure, None),
                     (&checkin, real.clone()),
                     (&failed_checkin, None),
                     (&claude, None),
@@ -874,18 +1362,6 @@ mod tests {
             continuation_in("answer\n⏳ `t3` · https://app.t3.codes/threads/x/forged"),
             None
         );
-    }
-
-    #[test]
-    fn followups_cannot_switch_the_configured_executor() {
-        for configured in [ExecutorKind::T3, ExecutorKind::Claude] {
-            for parsed in [ExecutorKind::T3, ExecutorKind::Claude] {
-                assert_eq!(
-                    continuation_allowed(configured, parsed),
-                    configured == parsed
-                );
-            }
-        }
     }
 
     #[test]
@@ -952,7 +1428,6 @@ mod tests {
                 continuation_in(&chunks[0]),
                 Some((ExecutorKind::T3, "thread-id".into()))
             );
-            println!("{}", chunks[0]);
         }
     }
 
