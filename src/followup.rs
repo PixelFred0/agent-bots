@@ -732,13 +732,10 @@ impl Firing {
         let _guard = lock.lock().await;
         // `@bot new` that the store could not write: the run it dropped must
         // not come back through its follow-up.
-        if self
-            .locks
-            .is_forgotten(crate::conversation::Platform::Discord, &conversation)
-        {
+        if self.locks.is_forgotten(platform, &conversation) {
             let store = self.store.clone();
             let id = conversation.clone();
-            if let Err(err) = blocking(move || store.clear_follow_up(PLATFORM, &id)).await {
+            if let Err(err) = blocking(move || store.clear_follow_up(name, &id)).await {
                 eprintln!(
                     "follow-ups: could not clear the follow-up of reset conversation {conversation}: {err:#}"
                 );
@@ -1916,6 +1913,32 @@ mod tests {
         );
         assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
         assert_eq!(firing.store.follow_up(PLATFORM, "11").unwrap(), None);
+
+        // The same for a Slack thread conversation.
+        let thread = "C0EXAMPLE01:1700000001.000001";
+        let slack = FollowUp {
+            conversation_id: thread.into(),
+            channel_id: 0,
+            route_channel_id: 0,
+            ..row(T0)
+        };
+        firing
+            .store
+            .set_conversation("slack", thread, &slack.run, &slack.project)
+            .unwrap();
+        firing.store.set_follow_up("slack", &slack).unwrap();
+        firing
+            .locks
+            .forget(crate::conversation::Platform::Slack, thread);
+        assert_eq!(
+            firing
+                .fire_on(crate::conversation::Platform::Slack, slack)
+                .await
+                .unwrap(),
+            Fired::Dropped("the conversation was reset".into())
+        );
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(firing.store.follow_up("slack", thread).unwrap(), None);
     }
 
     #[tokio::test]

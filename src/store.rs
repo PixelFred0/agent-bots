@@ -259,6 +259,31 @@ impl Store {
         Ok(())
     }
 
+    /// Stores the conversation's run only when the conversation has none
+    /// yet; returns whether it was stored. A conversation that a user's run
+    /// claimed first is never replaced.
+    pub fn insert_conversation_if_absent(
+        &self,
+        platform: &str,
+        id: &str,
+        run: &Conversation,
+        project: &Path,
+    ) -> anyhow::Result<bool> {
+        if !valid_reference(&run.reference) {
+            bail!("invalid executor reference");
+        }
+        let project = project
+            .to_str()
+            .context("project path is not valid UTF-8")?;
+        let inserted = self.lock()?.execute(
+            "INSERT INTO conversations (platform, conversation_id, executor, reference, updated_at, project)
+             VALUES (?1, ?2, ?3, ?4, unixepoch(), ?5)
+             ON CONFLICT(platform, conversation_id) DO NOTHING",
+            params![platform, id, run.executor.to_string(), run.reference, project],
+        )?;
+        Ok(inserted > 0)
+    }
+
     /// The projects the conversations of `platform` that point at `reference`
     /// were started under (rows from schema version 1 carry none).
     pub fn run_projects(&self, platform: &str, reference: &str) -> anyhow::Result<Vec<PathBuf>> {

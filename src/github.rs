@@ -1343,11 +1343,11 @@ mod tests {
         let headers = [
             (
                 ci_failure_header("owner/name", &run),
-                ci_failure_failed_header("owner/name", &run),
+                ci_failure_line("⚠️ Triage failed for CI failure", "owner/name", &run).discord(),
             ),
             (
                 issue_opened_header("owner/name", &issue),
-                issue_opened_failed_header("owner/name", &issue),
+                issue_line("⚠️ Triage failed for issue", "owner/name", &issue).discord(),
             ),
         ];
         for (header, failed_header) in headers {

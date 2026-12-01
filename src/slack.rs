@@ -2741,7 +2741,7 @@ mod tests {
         bot.handle(at("New tests fail in CI", "1.2")).await;
         let jobs = executor.jobs.lock().unwrap().clone();
         assert_eq!(jobs[1].continue_from, None);
-        assert_eq!(jobs[1].prompt, "Template: tests fail in CI");
+        assert!(jobs[1].prompt.starts_with("Template: tests fail in CI\n"));
         let answer = texts(&api).last().unwrap().clone();
         println!("answer after `new`: {answer}");
         assert!(
@@ -3101,6 +3101,101 @@ mod tests {
         )
         .unwrap();
         assert!(again.is_empty(), "nothing fires again");
+    }
+
+    /// Issue #26's probe: a reply in the thread of a proactive message whose
+    /// later parts are still being posted continues the proactive run, and
+    /// finishing the post leaves the reply's run alone.
+    #[tokio::test]
+    async fn a_reply_while_a_split_proactive_post_is_still_posting_continues_its_run() {
+        #[derive(Default)]
+        struct HoldSecond {
+            posts: Mutex<Vec<Value>>,
+            release: Notify,
+        }
+        #[async_trait]
+        impl SlackApi for HoldSecond {
+            async fn open_connection(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn bot_user_id(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn post(&self, body: Value) -> anyhow::Result<String> {
+                let n = {
+                    let mut posts = self.posts.lock().unwrap();
+                    posts.push(body);
+                    posts.len()
+                };
+                if n == 2 {
+                    self.release.notified().await;
+                }
+                Ok(format!("1700000100.{n:06}"))
+            }
+            async fn update(&self, _body: Value) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn delete(&self, _c: &str, _t: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let held = Arc::new(HoldSecond::default());
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(FakeExecutor::default());
+        let bot = Arc::new(bot_with(api.clone(), executor.clone()));
+        let runner = proactive(
+            bot.config.clone(),
+            executor.clone(),
+            held.clone(),
+            bot.store.clone(),
+        );
+        let message = crate::source::Message {
+            discord: String::new(),
+            slack: vec!["part 1".into(), "part 2".into()],
+            run: Some((
+                Conversation {
+                    executor: ExecutorKind::T3,
+                    reference: "proactive-ref".into(),
+                },
+                "/example".into(),
+            )),
+        };
+        let posting = tokio::spawn({
+            let runner = runner.clone();
+            async move {
+                let destination = crate::config::Destination::Slack(CHANNEL.into());
+                runner.post(&destination, "test", &message).await;
+            }
+        });
+        let thread = "1700000100.000001";
+        let key = format!("{CHANNEL}:{thread}");
+        let stored = || {
+            bot.store
+                .conversation("slack", &key, std::path::Path::new("/example"))
+                .unwrap()
+                .map(|c| c.reference)
+        };
+        until("the thread's conversation", || {
+            stored().as_deref() == Some("proactive-ref")
+        })
+        .await;
+        // The second part is held while posting.
+        until("the second part", || held.posts.lock().unwrap().len() == 2).await;
+
+        let mut event = mention_event("and now?", "1700000101.000001");
+        event["thread_ts"] = json!(thread);
+        let config = slack_config(Some(TEAM), ConversationMode::Continue);
+        let mention = filter(&envelope("e", "EvT", event), &config).unwrap();
+        bot.handle(mention).await;
+        assert_eq!(
+            executor.jobs.lock().unwrap()[0].continue_from.as_deref(),
+            Some("proactive-ref")
+        );
+        assert_eq!(stored().as_deref(), Some("ref-1"));
+
+        held.release.notify_one();
+        posting.await.unwrap();
+        assert_eq!(stored().as_deref(), Some("ref-1"), "the reply's run stays");
     }
 
     #[tokio::test]

@@ -470,6 +470,7 @@ const KEYS: &[&str] = &[
     "environment",
     "min_level",
     "team_id",
+    "slack_channel_id",
 ];
 
 /// The values a key with a fixed set of choices accepts.
@@ -485,6 +486,22 @@ fn allowed_values(key: &str) -> Option<&'static str> {
         "weekdays" => "`mon` … `sun`",
         "at" => "a time of day as HH:MM",
         "quiet_hours" => "a time range as HH:MM-HH:MM",
+        _ => return None,
+    })
+}
+
+/// What an entry of a table with its own checks must satisfy.
+fn table_rule(table: &str) -> Option<&'static str> {
+    Some(match table {
+        "schedules" => {
+            "an entry needs a plain `name`, exactly one of `channel_id` (Discord) and \
+             `slack_channel_id` (Slack), exactly one of `at` (HH:MM) and `every_minutes`, \
+             weekdays `mon` … `sun`, `quiet_hours` as HH:MM-HH:MM and a `prompt`"
+        }
+        "follow_ups" => {
+            "`max_per_day` 1-24, `min_delay_minutes` at least 1, `max_delay_hours` 1-168 and \
+             not shorter than `min_delay_minutes`, `quiet_hours` as HH:MM-HH:MM"
+        }
         _ => return None,
     })
 }
@@ -547,6 +564,12 @@ fn toml_error(text: &str, err: &toml::de::Error) -> anyhow::Error {
     let allowed = key
         .and_then(allowed_values)
         .map(|values| format!("; accepted: {values}"))
+        .or_else(|| {
+            (key.is_none() && kind == "value or syntax not accepted")
+                .then(|| table.and_then(table_rule))
+                .flatten()
+                .map(|rule| format!("; {rule}"))
+        })
         .unwrap_or_default();
     anyhow::anyhow!("line {line}, {place}: {kind}{allowed}")
 }
@@ -973,6 +996,12 @@ channel_id = 1001
 at = "08:00"
 weekdays = ["mon", "tue"]
 quiet_hours = "22:00-06:00"
+prompt = "check"
+
+[[schedules]]
+name = "evening"
+slack_channel_id = "C012ABCDEF"
+every_minutes = 60
 prompt = "check"
 
 [executors.t3]
@@ -1823,15 +1852,12 @@ events = ["ci_failure"]
         );
 
         for (text, entry) in [
-            (schedule(""), "schedule `m`"),
-            (schedule(&both), "schedule `m`"),
-            (github(""), "github.watch for `owner/name`"),
-            (github(&both), "github.watch for `owner/name`"),
-            (sentry(""), "sentry.watch for `example-org/example-project`"),
-            (
-                sentry(&both),
-                "sentry.watch for `example-org/example-project`",
-            ),
+            (schedule(""), "[schedules]"),
+            (schedule(&both), "[schedules]"),
+            (github(""), "github.watch[0]"),
+            (github(&both), "github.watch[0]"),
+            (sentry(""), "sentry.watch[0]"),
+            (sentry(&both), "sentry.watch[0]"),
         ] {
             let err = format!("{:#}", Config::parse(&text).unwrap_err());
             assert!(err.contains(entry), "{err}");
@@ -1855,8 +1881,9 @@ events = ["ci_failure"]
         );
         let err = Config::parse(&(with_slack_channel("claude") + entry)).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("schedule `m`: its slack_channel_id is not listed under slack.channels"),
+            err.to_string().contains(
+                "schedules[0] (line 27): its slack_channel_id is not listed under slack.channels"
+            ),
             "{err}"
         );
         let bad = entry.replace("C0EXAMPLE99", "general");
@@ -1874,8 +1901,9 @@ events = ["ci_failure"]
         );
         let err = Config::parse(&(with_slack_channel("t3") + &watch)).unwrap_err();
         assert!(
-            err.to_string()
-                .contains("github.watch for `owner/name`: its Slack channel: event runs must use the `claude` executor"),
+            err.to_string().contains(
+                "github.watch[0] (line 27): its Slack channel must use the `claude` executor"
+            ),
             "{err}"
         );
         let sentry = format!(
@@ -1895,7 +1923,7 @@ events = ["ci_failure"]
             let err = Config::parse(&format!("{}\n{entry}", sample())).unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("channel 9999 is not listed under discord.channels"),
+                    .contains("its channel_id is not listed under discord.channels"),
                 "{err}"
             );
             let config =
