@@ -30,6 +30,18 @@ channel_id = 345678901234567890
 project = "~/software-projects/agent-bots"
 executor = "claude"
 
+# Optional: a new text channel named like a folder directly under projects_root
+# registers itself the first time an allowed user mentions the bot in it.
+# Otherwise the bot asks: answer `@bot use <folder>` or `@bot create`.
+# `@bot unregister` removes a registration. Anyone on the allowlist can point a
+# channel at any folder under the root, so keep only bot-safe projects there.
+# [discord.auto_register]
+# guild_id = 123456789012345678
+# projects_root = "~/software-projects"
+# executor = "t3"                    # "t3" or "claude"
+# worktree = "main"                  # t3 only
+# category_id = 234567890123456789   # only channels in this category
+
 # Check-ins the bot starts by itself. Each runs its prompt on a clock and posts
 # in its channel only when the agent found something that needs you: the bot
 # tells the agent to answer NOTHING_TO_REPORT otherwise, and then stays silent.
