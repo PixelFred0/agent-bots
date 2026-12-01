@@ -475,21 +475,12 @@ pub fn plan(
     clock: &Clock,
 ) -> Action {
     let route = route.map(|route| route as &dyn Route);
-    plan_on(
-        Platform::Discord,
-        config,
-        follow_up,
-        route,
-        fired_last_day,
-        now,
-        clock,
-    )
+    plan_on(config, follow_up, route, fired_last_day, now, clock)
 }
 
-/// [`plan`] for a conversation on `platform`, under the route it runs under
-/// now (a Discord channel's route, or a Slack channel's).
+/// [`plan`] under the route the conversation runs under now (a Discord
+/// channel's route, or a Slack channel's).
 pub fn plan_on(
-    platform: Platform,
     config: &Config,
     follow_up: &FollowUp,
     route: Option<&dyn Route>,
@@ -516,7 +507,6 @@ pub fn plan_on(
     }
     // A continued run, as `conversation::job_for` builds it: the bare
     // prompt, no worktree.
-    let _ = (config, platform);
     Action::Fire(Job {
         project: route.project().to_path_buf(),
         prompt: fired_prompt(&follow_up.note),
@@ -777,7 +767,6 @@ impl Firing {
         let id = conversation.clone();
         let fired = blocking(move || store.fired_since(name, &id, now - DAY_SECS)).await?;
         let action = plan_on(
-            platform,
             &self.config,
             &chosen,
             route.as_ref().map(|route| route as &dyn Route),
