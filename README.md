@@ -661,7 +661,19 @@ In a channel that exists only to talk to the bot, typing `@bot` every time is
 friction. Set `require_mention = false` on the channel, and every ordinary
 message from an allowed user there, and in its threads and forum posts, is a
 task, exactly as if it had mentioned the bot: the same conversation, `fresh`,
-queueing and one run at a time per conversation.
+and one run at a time per conversation.
+
+**Several messages in a row become one task.** Messages that arrive while a
+run is going in the conversation (mentions included) are collected, and when
+the run ends they go to the agent together as one follow-up: one run, the
+messages in order, each as written, separated by blank lines. They get one
+queued note, which counts how many are waiting (it never repeats what you
+wrote) and goes away when the batch starts. A bare `new` in the batch resets
+the conversation at that point: the messages before it are dropped (one short
+notice says how many) and the ones after it start the fresh conversation. A
+batch holds at most 10 messages; a further one is not queued and gets a short
+reply saying so. In channels that need a mention nothing changes: each mention
+is its own run and queues behind the one before.
 
 ```toml
 [[discord.channels]]
@@ -698,8 +710,8 @@ token carries that user's id and no app marker the bot can rely on; such a
 message is treated as the user's.
 
 **Queue limit.** At most 10 messages wait behind a running run in one
-conversation (with or without a mention); a further one is not queued and gets
-a short reply saying so.
+conversation (with or without a mention, batched or not); a further one is not
+queued and gets a short reply saying so.
 
 **Command words.** A sentence that merely begins with a command word does not
 trigger it. Without a mention, `new` resets only when it is the whole message,

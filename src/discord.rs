@@ -17,7 +17,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::config::{ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind};
 use crate::conversation::{
-    self, Decision, Incoming, Notes, Platform, clock, is_reset_for, one_line,
+    self, Batched, Decision, Incoming, Notes, Platform, clock, is_reset_for, one_line,
 };
 pub use crate::conversation::{ConversationLocks, project_name};
 use crate::executor::{Executors, Job, Progress};
@@ -514,53 +514,49 @@ impl EventHandler for Handler {
         if conversation::intake(incoming, Some(false)).is_err() {
             return;
         }
-        if !mentions_bot {
-            if !self.mention_free {
-                return;
-            }
-            // A plain message counts only under a mention-free route; look
-            // it up before taking the lock, so nothing is posted elsewhere.
-            let found = self.lookup(&ctx, &msg).await;
-            let routed = routed_task(
+        if !mentions_bot && !self.mention_free {
+            return;
+        }
+        // The route is looked up before the lock: a plain message counts
+        // only under a mention-free route, and nothing (not even "not
+        // queued") is posted in a channel without one.
+        let found = self.lookup(&ctx, &msg).await;
+        if !mentions_bot
+            && routed_task(
                 &self.config.discord,
                 &found.registered,
                 incoming,
                 msg.author.id.get(),
                 msg.channel_id.get(),
                 found.parent,
-            );
-            if routed.is_err() {
-                return;
-            }
+            )
+            .is_err()
+        {
+            return;
         }
+        let early_route = route_for(
+            &self.config.discord,
+            &found.registered,
+            msg.author.id.get(),
+            msg.author.bot,
+            msg.channel_id.get(),
+            mentions_bot,
+            found.parent,
+        );
         let channel = msg.channel_id.get();
-        // Serializes registering a channel too, not only its runs.
-        let lock = self.conversations.for_key(channel);
-        let Some((_guard, queued)) =
-            conversation::lock_or_queue(&lock, || send_one(&ctx, &msg, conversation::QUEUED_NOTE))
-                .await
+        let task = strip_mention(&msg.content, bot_id.get());
+        let Some(Turn {
+            guard: _guard,
+            msg,
+            task,
+            mentions_bot,
+            single,
+        }) = self
+            .take_turn(&ctx, msg, task, mentions_bot, early_route.as_ref())
+            .await
         else {
-            send_one(&ctx, &msg, conversation::QUEUE_FULL_NOTE).await;
             return;
         };
-        if let Some(note) = queued {
-            conversation::remove_queued_note(
-                Platform::Discord,
-                async { note.delete(&ctx.http).await.map_err(anyhow::Error::from) },
-                || async {
-                    let builder = EditMessage::new()
-                        .content(conversation::QUEUED_NOTE_STARTED)
-                        .allowed_mentions(CreateAllowedMentions::new());
-                    note.channel_id
-                        .edit_message(&ctx.http, note.id, builder)
-                        .await
-                        .map(|_| ())
-                        .map_err(anyhow::Error::from)
-                },
-            )
-            .await;
-        }
-        let task = strip_mention(&msg.content, bot_id.get());
         let Lookup {
             registered,
             parent,
@@ -618,7 +614,7 @@ impl EventHandler for Handler {
                 return;
             }
         }
-        let follow_up = match msg.referenced_message.as_deref() {
+        let follow_up = match msg.referenced_message.as_deref().filter(|_| single) {
             Some(parent) if parent.author.id == bot_id && !is_reset_for(&task, mentions_bot) => {
                 let content = if parent.content.is_empty() {
                     // The gateway may leave the quoted message's content out.
@@ -925,6 +921,149 @@ impl EventHandler for Handler {
             send_one(&ctx, &msg, &chunk).await;
         }
     }
+}
+
+/// A message's turn in its conversation: see [`Handler::take_turn`].
+struct Turn {
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    /// The message to answer: the batch's last.
+    msg: Message,
+    task: String,
+    /// Whether the task counts as a mention for the decision.
+    mentions_bot: bool,
+    /// One message, not a batch: a reply to an answer may continue its run.
+    single: bool,
+}
+
+impl Handler {
+    /// Waits for the conversation's turn. Under a mention-free route the
+    /// messages that arrive during a run are batched into one task
+    /// ([`ConversationLocks::lock_or_batch`]); elsewhere each mention queues
+    /// on its own. `None` when nothing more is to be done for this message.
+    async fn take_turn(
+        &self,
+        ctx: &Ctx,
+        msg: Message,
+        task: String,
+        mentions_bot: bool,
+        route: Option<&ChannelRoute>,
+    ) -> Option<Turn> {
+        let channel = msg.channel_id.get();
+        if !batches(route) {
+            // Serializes registering a channel too, not only its runs.
+            let lock = self.conversations.for_key(channel);
+            let Some((guard, queued)) = conversation::lock_or_queue(&lock, || {
+                send_one(ctx, &msg, conversation::QUEUED_NOTE)
+            })
+            .await
+            else {
+                if let Some(text) = queue_full_reply(route) {
+                    send_one(ctx, &msg, text).await;
+                }
+                return None;
+            };
+            if let Some(note) = queued {
+                remove_note(ctx, &note).await;
+            }
+            return Some(Turn {
+                guard,
+                msg,
+                task,
+                mentions_bot,
+                single: true,
+            });
+        }
+        let place = msg.clone();
+        let batched = self
+            .conversations
+            .lock_or_batch(
+                Platform::Discord,
+                &channel.to_string(),
+                (msg, task, mentions_bot),
+                |count| {
+                    let place = &place;
+                    async move { send_one(ctx, place, &conversation::batch_note(count)).await }
+                },
+                |note: Message, count| async move {
+                    edit(ctx, Some(&note), &conversation::batch_note(count)).await
+                },
+            )
+            .await;
+        let (guard, mut items, note) = match batched {
+            Batched::Run { guard, items, note } => (guard, items, note),
+            Batched::Joined => return None,
+            Batched::Full => {
+                send_one(ctx, &place, conversation::QUEUE_FULL_NOTE).await;
+                return None;
+            }
+        };
+        if let Some(note) = note {
+            remove_note(ctx, &note).await;
+        }
+        if items.len() == 1 {
+            let (msg, task, mentions_bot) = items.pop()?;
+            return Some(Turn {
+                guard,
+                msg,
+                task,
+                mentions_bot,
+                single: true,
+            });
+        }
+        let combined = conversation::combine(
+            items
+                .iter()
+                .map(|(_, task, mentions)| (task.as_str(), *mentions)),
+        );
+        let (msg, _, _) = items.pop()?;
+        if combined.dropped > 0 {
+            send_one(
+                ctx,
+                &msg,
+                &conversation::dropped_by_new_note(combined.dropped),
+            )
+            .await;
+        }
+        let (task, mentions_bot) = combined.as_message();
+        Some(Turn {
+            guard,
+            msg,
+            task,
+            mentions_bot,
+            single: false,
+        })
+    }
+}
+
+/// Whether messages under this route are batched while a run goes: only
+/// under a mention-free route (mentions there included).
+fn batches(route: Option<&ChannelRoute>) -> bool {
+    route.is_some_and(|route| !route.require_mention)
+}
+
+/// What a message that found the queue full is told: nothing in a channel
+/// without a route.
+fn queue_full_reply(route: Option<&ChannelRoute>) -> Option<&'static str> {
+    route.map(|_| conversation::QUEUE_FULL_NOTE)
+}
+
+/// Removes a queued note once its run starts.
+async fn remove_note(ctx: &Ctx, note: &Message) {
+    conversation::remove_queued_note(
+        Platform::Discord,
+        async { note.delete(&ctx.http).await.map_err(anyhow::Error::from) },
+        || async {
+            let builder = EditMessage::new()
+                .content(conversation::QUEUED_NOTE_STARTED)
+                .allowed_mentions(CreateAllowedMentions::new());
+            note.channel_id
+                .edit_message(&ctx.http, note.id, builder)
+                .await
+                .map(|_| ())
+                .map_err(anyhow::Error::from)
+        },
+    )
+    .await;
 }
 
 /// Sends one reply (cut to the length limit) and returns it, for later edits.
@@ -1640,6 +1779,27 @@ mod tests {
             store.conversation("discord", "20", &a.project).unwrap(),
             Some(run_in_a)
         );
+    }
+
+    #[test]
+    fn only_a_mention_free_route_batches_and_no_route_gets_no_not_queued_note() {
+        let mut config = test_config();
+        let route = config.discord.channels[0].clone();
+        assert!(route.require_mention);
+        assert!(!batches(Some(&route)), "a mention stays its own run");
+        assert!(!batches(None));
+        config.discord.channels[0].require_mention = false;
+        // A mention in a mention-free channel batches like a plain message.
+        let free = route_for(&config.discord, &HashMap::new(), 1, false, 10, true, None);
+        assert!(batches(free.as_ref()));
+        assert_eq!(
+            queue_full_reply(Some(&route)),
+            Some(conversation::QUEUE_FULL_NOTE)
+        );
+        // A mention in a channel without a route: silent when full.
+        let none = route_for(&config.discord, &HashMap::new(), 1, false, 99, true, None);
+        assert!(none.is_none());
+        assert_eq!(queue_full_reply(none.as_ref()), None);
     }
 
     #[tokio::test]
