@@ -16,7 +16,7 @@ right project, and the answer goes back to where the event came from.
 |---|---|
 | Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), follow-ups the agent schedules for itself (off by default) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
-| Planned | more external event sources (PostHog), persistent seen-event state across restarts |
+| Planned | more external event sources (PostHog) |
 | Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision |
 | Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent |
 
@@ -287,18 +287,20 @@ channel_id = 345678901234567890        # must be a claude channel with permissio
 events = ["ci_failure", "issue_opened"]
 # branches = ["main"]                  # optional for ci_failure; omitted = default branch only
 poll_secs = 120                        # default 120, minimum 60
-max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour cap since daemon start; forgotten on restart
+max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour cap, kept across restarts
 ```
 
-- **Only new events, once per run.** Only events created after the daemon
-  started are acted on, tracked in an in-memory seen set (persistence across
-  restarts comes with a later item). An issue that is opened and closed again
-  between two polls gets no triage (only currently open issues are polled).
+- **Only new events, once each.** A watch seen for the first time acts only on
+  events created after the daemon started. Every event it acts on (or skips)
+  is recorded in the state store, so it is not acted on again after a restart.
+  See [Event sources across restarts](#event-sources-across-restarts) for the
+  catch-up after downtime. An issue that is opened and closed again between
+  two polls gets no triage (only currently open issues are polled).
 - **Bounded run rate.** Each watch starts at most `max_runs_per_hour` triage
-  runs (default `6`, minimum `1`) in any rolling hour; the counter tracks runs
-  started since the daemon started and is forgotten on restart. Events beyond
-  the cap are marked seen and skipped, and the bot posts one summary message
-  per poll with the count and up to ten GitHub links.
+  runs (default `6`, minimum `1`) in any rolling hour. Each run is recorded in
+  the state store when it starts, so a restart does not reset the count. Events
+  beyond the cap are marked seen and skipped, and the bot posts one summary
+  message per poll with the count and up to ten GitHub links.
 - **Silent unless needed.** Just like scheduled check-ins, if the triage agent
   answers `NOTHING_TO_REPORT`, nothing is posted.
 - **Answer it like any bot message.** Reply to the message (ping on) to
@@ -310,7 +312,7 @@ max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour cap 
 - **Try it by hand:** `agent-bots agent-bots.toml --poll-github-once` polls
   every watch once (treating daemon start as 24 hours ago), prints what it
   would act on, starts no agent run and posts nothing. It does not need
-  `DISCORD_TOKEN`.
+  `DISCORD_TOKEN` and neither reads nor writes the state store.
 
 ## Sentry event source
 
@@ -350,13 +352,17 @@ used. The token is removed from the environment of every child process (`t3`,
 error or a Discord message: failed requests are reported by status and path
 only.
 
-- **Only new issues, once each.** Only issues first seen after the daemon
-  started are acted on, tracked in an in-memory seen set that is forgotten on
-  restart (an issue first seen while the bot was down is not triaged). Issues
-  below `min_level` (and `info`/`debug` issues) are ignored.
+- **Only new issues, once each.** As for GitHub: a new watch acts only on
+  issues first seen after the daemon started, every issue acted on or skipped
+  is recorded in the state store, and after a restart the watch catches up on
+  issues first seen while the bot was down (see
+  [Event sources across restarts](#event-sources-across-restarts)). Issues
+  below `min_level` (and `info`/`debug` issues) are ignored. A watch is keyed
+  by its org, project and environment: changing any of them starts a new watch.
 - **Bounded run rate.** As for GitHub: at most `max_runs_per_hour` runs per
-  watch in any rolling hour, charged when each run starts; issues beyond the
-  cap are marked seen and listed in one message per poll (up to ten links).
+  watch in any rolling hour, charged when each run starts and kept across
+  restarts; issues beyond the cap are marked seen and listed in one message per
+  poll (up to ten links).
 - **Silent unless needed.** If the agent answers `NOTHING_TO_REPORT`, nothing
   is posted.
 - **Gentle with the API.** Up to five pages of 100 issues per poll (a warning
@@ -370,7 +376,46 @@ only.
 - **Try it by hand:** `agent-bots agent-bots.toml --poll-sentry-once` polls
   every watch once (treating daemon start as 24 hours ago), prints what it
   would act on, starts no agent run and posts nothing. It needs
-  `SENTRY_AUTH_TOKEN` but not `DISCORD_TOKEN`.
+  `SENTRY_AUTH_TOKEN` but not `DISCORD_TOKEN`. Like `--poll-github-once`, it
+  neither reads nor writes the state store.
+
+## Event sources across restarts
+
+The GitHub and Sentry watches keep their state in the same SQLite file as the
+conversations (`state_path`): the events they have acted on or skipped, the
+runs they started in the last hour, and for each watch the time up to which it
+has looked (its cutoff, the start of its last successful poll).
+
+- **Restart.** At startup a watch loads its seen events and the last hour's
+  runs, so nothing is triaged twice and `max_runs_per_hour` still counts the
+  runs from before the restart.
+- **Catch-up, at most 24 hours.** A watch with a stored cutoff resumes from it,
+  so events from a restart or a short outage are picked up at the first poll.
+  The cutoff reaches back at most 24 hours: after a longer outage only the last
+  day is looked at, so old events are not replayed in bulk. The run cap
+  applies to the catch-up like to any poll, with the same skipped-events
+  message. A watch seen for the first time starts from now. While running, a
+  watch also ignores events created more than 24 hours ago.
+- **Cleanup.** Seen events are kept 25 hours (the 24-hour window plus an hour
+  of margin for clock skew) and run records one hour; older rows are deleted
+  at startup and then at most once an hour, from the file and from memory.
+- **A store that fails** (a full disk, a locked file) is logged and does not
+  stop the watch: the event still runs once in this process, it is just not
+  remembered across the next restart.
+- **Clocks.** The cutoff is this Mac's clock, compared with the creation times
+  in GitHub's and Sentry's responses. If this Mac's clock runs ahead of the
+  provider's by *d*, events created in the last *d* before a stored cutoff
+  (and, for a new watch, in the first *d* after startup) are missed; if it runs
+  behind by *d*, a new watch triages events from up to *d* before startup
+  (after that the seen events prevent repeats). With the system clock synced
+  (macOS does this by default) *d* is well under a second, so in practice
+  nothing is missed or repeated. Taking the cutoff from the providers'
+  timestamps instead was not simpler: `gh` reports no response time, and the
+  newest creation time seen would move past a CI run that started earlier
+  but failed later, or stand still when Sentry returns no issues.
+- **Known gap.** A CI run is listed once it has failed, but compared by the
+  time it started: a run that started before a cutoff and failed after it is
+  not triaged, just as a run that started before a watch's first start is not.
 
 ## Security: read this first
 
