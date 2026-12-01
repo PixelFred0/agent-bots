@@ -14,13 +14,13 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), follow-ups the agent schedules for itself (off by default), Slack mentions over Socket Mode (channel and thread conversations, live status); check-ins, GitHub and Sentry events and follow-ups post to a Discord channel from the config, a channel that registered itself, or a Slack channel (see [Where proactive messages go](#where-proactive-messages-go)) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), PostHog event source (error-tracking issues that became big), follow-ups the agent schedules for itself (off by default), Slack mentions over Socket Mode (channel and thread conversations, live status); check-ins, GitHub, Sentry and PostHog events and follow-ups post to a Discord channel from the config, a channel that registered itself, or a Slack channel (see [Where proactive messages go](#where-proactive-messages-go)) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
-| Planned | more external event sources (PostHog) |
+| Planned | more external event sources |
 | Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision. Channel auto-registration on Slack |
-| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent, the Slack source against a real Slack workspace (tested against a local WebSocket server and payloads from Slack's documentation only), proactive posts and follow-ups in a real Slack workspace (tested against a fake Web API only) |
+| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), the PostHog source against a real PostHog (tested with fixture responses written from PostHog's API reference only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent, the Slack source against a real Slack workspace (tested against a local WebSocket server and payloads from Slack's documentation only), proactive posts and follow-ups in a real Slack workspace (tested against a fake Web API only) |
 
-It has six sources and two executors:
+It has seven sources and two executors:
 
 - **Source: Discord.** Mention the bot in a configured channel; the message
   text (without the mention) becomes the task.
@@ -36,6 +36,10 @@ It has six sources and two executors:
 - **Source: Sentry.** Polls watched Sentry projects through Sentry's REST API
   for new unresolved issues, runs a read-only triage agent, and posts the
   result in the watch's channel. See [Sentry event source](#sentry-event-source).
+- **Source: PostHog.** Polls watched PostHog projects for error-tracking
+  issues that have become big (many occurrences or several affected users in
+  a window), runs a read-only triage agent once per issue, and posts the
+  result in the watch's channel. See [PostHog event source](#posthog-event-source).
 - **Source: follow-ups.** When the agent ends an answer with
   `FOLLOW_UP_IN: 2h | <what to check>`, the bot continues that run later on
   its own and posts only if there is news. Off by default. See
@@ -473,6 +477,103 @@ only.
   `SENTRY_AUTH_TOKEN` but not `DISCORD_TOKEN`. Like `--poll-github-once`, it
   neither reads nor writes the state store.
 
+## PostHog event source
+
+A `[[posthog.watch]]` entry makes the bot poll a PostHog project's error
+tracking (no public IP needed) and speak up about the **bigger** errors only:
+an issue is reported once it has become big inside a window, not every
+exception. When one crosses the line, the bot starts a read-only triage run in
+the watch channel's project with the issue's name, message, library, its
+occurrences, users and sessions in the window, and its first and last seen
+times, and posts the result there:
+
+> 📈 PostHog error in project 12345: TypeError · <https://eu.posthog.com/project/12345/error_tracking/01890000-0000-7000-8000-00000000000a>
+> `getUser` reads `user.id` before the null check …
+>
+> -# claude `<session id>`
+
+```toml
+[posthog]
+base_url = "https://eu.posthog.com"     # required: https://us.posthog.com (US cloud), https://eu.posthog.com (EU cloud),
+                                        # or your self-hosted https:// host (no path)
+
+[[posthog.watch]]
+project_id = 12345                      # the number in your project's URL (/project/12345)
+channel_id = 345678901234567890         # must be a claude channel with permission_mode = "plan"
+# slack_channel_id = "C0EXAMPLE01"      # instead of channel_id: a claude Slack channel
+min_occurrences = 25                    # default 25: this many occurrences in the window ...
+min_users = 3                           # default 3: ... or this many distinct affected users
+window_hours = 24                       # default 24, 1 to 168
+poll_secs = 300                         # default 300, minimum 120
+max_runs_per_hour = 3                   # default 3, minimum 1
+```
+
+**What "bigger" means, and tuning it.** An issue qualifies when, within the
+last `window_hours`, its occurrences reach `min_occurrences` **or** its
+distinct affected users reach `min_users` (both as PostHog counts them for the
+issue list, with test accounts filtered out, active issues only). Raise
+`min_occurrences` (and `min_users`) if a noisy but harmless error keeps
+qualifying; set `min_occurrences` high and `min_users` low to care about how
+many people an error reaches rather than how often it fires. A longer window
+also catches slow burners; a shorter one only bursts.
+
+**The key.** The key is never in the config (a key there fails to load).
+Create a **personal API key** in PostHog under *Settings → Personal API keys*
+(account settings), limit it to the organization or project you watch, and
+give it only the **`error_tracking:read`** scope: that is the scope PostHog's
+API reference lists for the one endpoint used. Export it as `POSTHOG_API_KEY`
+for the bot; startup refuses a `[[posthog.watch]]` without it. The key is
+removed from the environment of every child process (`t3`, `claude`, `gh`),
+like the other tokens, and never appears in a log line, an error or a message:
+failed requests are reported by status and path only.
+
+- **The API used.** Each poll calls PostHog's documented
+  `POST /api/projects/<project_id>/error_tracking/query/issues/` ("List error
+  tracking issues with typed filters and compact aggregate counts") twice:
+  ordered by occurrences and by users, both descending, over
+  `dateRange.date_from = -<window_hours>h`. The list has no "at least N"
+  filter, so the bot reads pages (50 rows) only while the last row still
+  reaches the threshold; everything after it is smaller. At most five pages per
+  ordering (a warning is logged when there are more). The request body holds
+  fixed text and validated numbers only.
+- **First poll.** On a watch's very first poll, every issue that is already
+  big is recorded as seen **without a run**, and one line with the count is
+  logged; the watch does not report a backlog in bulk. After that, an issue is
+  reported when it crosses a threshold. A restart before the first poll
+  finishes still counts as a first poll.
+- **Once per issue.** Each reported issue is recorded in the state store
+  (when its run starts, with its charge), and kept **35 days**, like CI
+  attempts, so a long-lived issue that stays big is not reported again every
+  day. After 35 days an issue that is still big is reported once more. The
+  watch is keyed by its `project_id`: two entries with the same project fail
+  to load.
+- **Bounded run rate.** At most `max_runs_per_hour` runs per watch in any
+  rolling hour, biggest issues first; issues beyond the cap are marked seen and
+  listed in one message per poll (up to ten links).
+- **Silent unless needed.** If the agent answers `NOTHING_TO_REPORT`, nothing
+  is posted.
+- **Gentle with the API.** A 30-second timeout, responses capped at 4 MB, no
+  redirects at all, and after HTTP 429 the client waits for `Retry-After`
+  (a minute without it, at most an hour). With the default 300 seconds a watch
+  makes about 24 requests an hour.
+- **Quiet on transient poll errors.** As for Sentry: one notice after polling
+  has failed for more than 30 minutes.
+- **Try it by hand:** `POSTHOG_API_KEY=... agent-bots agent-bots.toml
+  --poll-posthog-once` polls every watch once and prints the issues that are
+  big right now, starts no agent run, posts nothing and neither reads nor
+  writes the state store (so it cannot tell which of them a running watch has
+  already reported). It does not need `DISCORD_TOKEN`.
+
+**PostHog event runs are enforced read-only,** like GitHub and Sentry: startup
+refuses a watch whose channel is not `claude` with `permission_mode = "plan"`,
+and a registered channel is checked before each run. Exception types and
+messages contain text chosen by whoever triggers the error. That text is
+capped per field and to 6,000 characters in total, its delimiters are escaped,
+and it sits in a block the prompt marks as data. **Exception data can carry
+user data and secrets** (e-mail addresses, URLs with tokens, values a program
+put in a message) into the prompt, and through the agent's answer into the
+channel: only watch projects whose errors you would be willing to see there.
+
 ## Event sources across restarts
 
 The GitHub and Sentry watches keep their state in the same SQLite file as the
@@ -909,8 +1010,8 @@ again after every update.
   decision, mention stripping, reply continuation, message splitting).
 - `src/slack.rs`: the Slack source over Socket Mode (envelopes, the mention
   filter, escaping, splitting, the socket loop and the Web API calls).
-- `src/http.rs`: the HTTPS client settings shared by the Sentry and Slack
-  clients.
+- `src/http.rs`: the HTTPS client settings shared by the Sentry, PostHog and
+  Slack clients.
 - `src/executor.rs`: the `Executor` trait (`Job` in, live `Progress` out, `RunOutput` or error
   out) and the shared child-process runner; `src/executor/{t3,claude}.rs`.
 - `src/schedule.rs`: the schedule source, plus the pure parts (when a schedule
@@ -925,13 +1026,16 @@ again after every update.
   the folder-name and path checks, and the folder list.
 - `src/sentry.rs`: the Sentry polling source (REST client with rate-limit
   backoff, JSON parsing, prompt/header rendering, and `--poll-sentry-once`).
+- `src/posthog.rs`: the PostHog polling source (error-tracking issues list
+  with rate-limit backoff, the "big enough" rule, the first-poll baseline,
+  prompt/header rendering, and `--poll-posthog-once`).
 - `src/poll.rs`: what the polling sources share (seen-once selection, run
   budget, poll-failure notice, header cleaning, the untrusted block, and
   starting runs and posting results).
 - `src/config.rs`: the TOML config.
 - `src/store.rs`: SQLite state and versioned migrations.
 
-Additional event sources (PostHog) follow the same `Source` +
+Additional event sources follow the same `Source` +
 `ProactiveRunner` + `src/poll.rs` pattern as `src/github.rs` and `src/sentry.rs`, with their own safety boundaries
 for untrusted external input.
 

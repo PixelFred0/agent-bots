@@ -100,6 +100,26 @@ the owner's review or answer? Do not change anything.
 # poll_secs = 120                    # default 120, minimum 60
 # max_runs_per_hour = 6              # default 6, minimum 1
 
+# PostHog event source: report error-tracking issues once they become big
+# (min_occurrences OR min_users inside window_hours), with a read-only triage
+# run. The key is NOT set here: export POSTHOG_API_KEY (a personal API key with
+# only the error_tracking:read scope). The same read-only rule applies. The
+# first poll records issues that are already big without a run.
+# Try it without starting any runs: agent-bots agent-bots.toml --poll-posthog-once
+#
+# [posthog]
+# base_url = "https://eu.posthog.com" # required; or https://us.posthog.com, or your self-hosted host
+#
+# [[posthog.watch]]
+# project_id = 12345
+# channel_id = 345678901234567890    # a claude channel from above
+# # slack_channel_id = "C0EXAMPLE01" # instead of channel_id: a claude Slack channel
+# min_occurrences = 25               # default 25
+# min_users = 3                      # default 3
+# window_hours = 24                  # default 24, 1 to 168
+# poll_secs = 300                    # default 300, minimum 120
+# max_runs_per_hour = 3              # default 3, minimum 1
+
 # Slack over Socket Mode (see README "Slack"). The tokens are NOT set here:
 # export SLACK_APP_TOKEN (xapp-…, connections:write) and SLACK_BOT_TOKEN
 # (xoxb-…, app_mentions:read and chat:write). Without [slack], no connection.
