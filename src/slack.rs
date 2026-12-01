@@ -1038,9 +1038,12 @@ impl SlackBot {
         let result = self
             .store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &key))
             .await;
-        if let Err(err) = &result {
-            eprintln!("slack: could not reset conversation {id}: {err:#}");
-            self.locks.forget(PLATFORM, id);
+        match &result {
+            Ok(_) => self.locks.saved(PLATFORM, id),
+            Err(err) => {
+                eprintln!("slack: could not reset conversation {id}: {err:#}");
+                self.locks.forget(PLATFORM, id);
+            }
         }
         result
     }
@@ -2800,6 +2803,14 @@ mod tests {
             answer.ends_with(" · started a new conversation · ⚠️ could not save this conversation"),
             "{answer}"
         );
+        assert!(bot.locks.is_forgotten(PLATFORM, CHANNEL));
+
+        // The disk has room again: a reset that is saved drops the marker.
+        bot.store
+            .raw_batch("DROP TRIGGER no_insert; DROP TRIGGER no_update; DROP TRIGGER no_delete;");
+        bot.handle(at("new", "1.6")).await;
+        assert_eq!(stored_reference(&bot), None);
+        assert!(!bot.locks.is_forgotten(PLATFORM, CHANNEL));
     }
 
     /// Waits for `release` before answering.

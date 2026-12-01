@@ -113,10 +113,15 @@ impl Handler {
         .await
         .map_err(anyhow::Error::from)
         .and_then(|cleared| cleared);
-        if let Err(err) = &result {
-            eprintln!("discord: could not reset conversation {channel}: {err:#}");
-            self.conversations
-                .forget(Platform::Discord, &channel.to_string());
+        match &result {
+            Ok(_) => self
+                .conversations
+                .saved(Platform::Discord, &channel.to_string()),
+            Err(err) => {
+                eprintln!("discord: could not reset conversation {channel}: {err:#}");
+                self.conversations
+                    .forget(Platform::Discord, &channel.to_string());
+            }
         }
         result
     }

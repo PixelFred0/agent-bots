@@ -2,7 +2,7 @@
 //! run, continue one, reset the conversation, or refuse. Discord and Slack
 //! adapters both call this; they own only how messages arrive and are shown.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -183,12 +183,18 @@ type LockMap = HashMap<(Platform, String), Weak<tokio::sync::Mutex<()>>>;
 /// source, so a conversation never has two runs at once.
 ///
 /// It also holds the conversations reset with `@bot new` whose stored run
-/// could not be deleted: for this process's lifetime they start fresh anyway.
+/// could not be deleted: they start fresh anyway until a run is saved for
+/// them or a later reset succeeds, at most [`MAX_FORGOTTEN`] of them.
 #[derive(Default)]
 pub struct ConversationLocks {
     locks: Mutex<LockMap>,
-    forgotten: Mutex<HashSet<(Platform, String)>>,
+    /// Oldest first.
+    forgotten: Mutex<VecDeque<(Platform, String)>>,
 }
+
+/// How many reset conversations [`ConversationLocks`] keeps in memory; past
+/// that the oldest is dropped (and may continue its stored run again).
+pub const MAX_FORGOTTEN: usize = 1000;
 
 impl ConversationLocks {
     pub fn for_conversation(&self, platform: Platform, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -210,10 +216,21 @@ impl ConversationLocks {
 
     /// The store could not forget this conversation's run: ignore it anyway.
     pub fn forget(&self, platform: Platform, id: &str) {
-        self.forgotten
-            .lock()
-            .unwrap()
-            .insert((platform, id.to_string()));
+        let key = (platform, id.to_string());
+        let mut forgotten = self.forgotten.lock().unwrap();
+        if forgotten.contains(&key) {
+            return;
+        }
+        forgotten.push_back(key);
+        if forgotten.len() > MAX_FORGOTTEN
+            && let Some((platform, id)) = forgotten.pop_front()
+        {
+            eprintln!(
+                "{}: more than {MAX_FORGOTTEN} resets could not be saved; conversation {id}, \
+                 the oldest, may continue its stored run again",
+                platform.store_name()
+            );
+        }
     }
 
     /// Whether the stored run must be ignored (see [`Self::forget`]).
@@ -224,12 +241,13 @@ impl ConversationLocks {
             .contains(&(platform, id.to_string()))
     }
 
-    /// A run was saved for the conversation: the store is right again.
+    /// A run was saved for the conversation, or a later reset deleted its
+    /// stored run: the store is right again.
     pub fn saved(&self, platform: Platform, id: &str) {
         self.forgotten
             .lock()
             .unwrap()
-            .remove(&(platform, id.to_string()));
+            .retain(|(p, i)| !(*p == platform && i == id));
     }
 }
 
@@ -358,6 +376,27 @@ pub fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_markers_are_bounded_and_dropped_when_the_store_is_right_again() {
+        let locks = ConversationLocks::default();
+        locks.forget(Platform::Discord, "1");
+        locks.forget(Platform::Discord, "1");
+        assert!(locks.is_forgotten(Platform::Discord, "1"));
+        assert!(!locks.is_forgotten(Platform::Slack, "1"));
+        // A later reset that the store saved drops the marker.
+        locks.saved(Platform::Discord, "1");
+        assert!(!locks.is_forgotten(Platform::Discord, "1"));
+
+        for id in 0..=MAX_FORGOTTEN {
+            locks.forget(Platform::Slack, &id.to_string());
+        }
+        // The oldest is dropped first.
+        assert!(!locks.is_forgotten(Platform::Slack, "0"));
+        assert!(locks.is_forgotten(Platform::Slack, "1"));
+        assert!(locks.is_forgotten(Platform::Slack, &MAX_FORGOTTEN.to_string()));
+        assert_eq!(locks.forgotten.lock().unwrap().len(), MAX_FORGOTTEN);
+    }
 
     #[test]
     fn locks_of_different_platforms_with_the_same_id_are_separate() {
