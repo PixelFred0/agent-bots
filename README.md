@@ -211,7 +211,9 @@ When it is due the bot continues the run with a prompt of its own: this is the
 follow-up you scheduled; the note, in a delimited block marked as the agent's
 own earlier words and not new instructions; report briefly or answer
 `NOTHING_TO_REPORT`; and that it may schedule one more. The answer is posted
-as one message, and a reply to it continues the run like any bot message:
+as one message (split like any answer past Discord's length limit, with the
+run footer on the last part), and a reply to it continues the run like any bot
+message:
 
 > ⏰ Follow-up in `my-app` · [open in T3](…)
 > The deploy finished and the health check is green.
@@ -246,6 +248,10 @@ posts one short error and is not retried.
 - A follow-up takes the same per-conversation lock as your messages, so it
   never runs beside your run in that conversation, and it reads its row again
   after the lock: one replaced or cleared while it waited does not fire.
+- Before it runs, the conversation must still hold the same run (reference,
+  executor, project) and the follow-up must post in that conversation itself;
+  otherwise it is dropped with a log line. Clock changes cannot fire it early:
+  due and late are measured in real time, local time only places quiet hours.
 - Before it runs, the stored reference and project are checked like a stored
   conversation's, and the channel's current route (from the config, or a
   registration that still passes the folder checks) must still have that

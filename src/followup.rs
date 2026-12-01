@@ -375,24 +375,28 @@ pub enum Timing {
     Overdue,
 }
 
-/// A follow-up due inside quiet hours is deferred to their end; lateness is
-/// counted from then.
-pub fn timing(due: NaiveDateTime, now: NaiveDateTime, quiet: Option<QuietHours>) -> Timing {
-    if now < due || quiet.is_some_and(|q| q.contains_time(now.time())) {
+/// Whether a follow-up due at `due` stands at `now` (both unix seconds). Due
+/// and late are decided on instants, so a clock change cannot fire one early;
+/// local time only says whether an instant is inside quiet hours and when that
+/// quiet period ends. A follow-up due inside quiet hours is deferred to their
+/// end, and lateness is counted from then.
+pub fn timing(due: i64, now: i64, quiet: Option<QuietHours>, clock: &Clock) -> Timing {
+    let in_quiet = |unix: i64| quiet.is_some_and(|q| q.contains_time((clock.local)(unix).time()));
+    if now < due || in_quiet(now) {
         return Timing::Wait;
     }
     let effective = match quiet {
-        Some(q) if q.contains_time(due.time()) => {
-            let end = due.date().and_time(q.ends_at());
-            if end <= due {
-                end + TimeDelta::days(1)
-            } else {
-                end
+        Some(q) if in_quiet(due) => {
+            let local_due = (clock.local)(due);
+            let mut end = local_due.date().and_time(q.ends_at());
+            if end <= local_due {
+                end += TimeDelta::days(1);
             }
+            clock.instant(end).max(due)
         }
         _ => due,
     };
-    if now - effective > TimeDelta::seconds(DAY_SECS) {
+    if now - effective > DAY_SECS {
         Timing::Overdue
     } else {
         Timing::Due
@@ -416,10 +420,10 @@ pub fn plan(
     follow_up: &FollowUp,
     route: Option<&ChannelRoute>,
     fired_last_day: u32,
-    due: NaiveDateTime,
-    now: NaiveDateTime,
+    now: i64,
+    clock: &Clock,
 ) -> Action {
-    match timing(due, now, config.follow_ups.quiet_hours) {
+    match timing(follow_up.due_at, now, config.follow_ups.quiet_hours, clock) {
         Timing::Wait => return Action::Wait,
         Timing::Overdue => return Action::Drop("more than 24 hours overdue".into()),
         Timing::Due => {}
@@ -502,21 +506,39 @@ pub struct Clock {
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
     /// Unix seconds as local wall-clock time.
     pub local: fn(i64) -> NaiveDateTime,
+    /// Local wall-clock time as unix seconds: the earlier instant when the
+    /// time occurs twice (autumn), none when it does not occur (spring).
+    pub from_local: fn(NaiveDateTime) -> Option<i64>,
 }
 
 impl Clock {
     pub fn system() -> Self {
+        use chrono::TimeZone;
         Self {
             now: Arc::new(|| chrono::Utc::now().timestamp()),
             local: |unix| {
-                use chrono::TimeZone;
                 chrono::Local
                     .timestamp_opt(unix, 0)
                     .earliest()
                     .map(|time| time.naive_local())
                     .unwrap_or_default()
             },
+            from_local: |local| {
+                chrono::Local
+                    .from_local_datetime(&local)
+                    .earliest()
+                    .map(|time| time.timestamp())
+            },
         }
+    }
+
+    /// The instant of a local time. A time skipped by the spring change is
+    /// read with the offset from before the change, as clocks show it after:
+    /// 02:30 that never happened is the instant shown as 03:30.
+    fn instant(&self, local: NaiveDateTime) -> i64 {
+        (self.from_local)(local)
+            .or_else(|| (self.from_local)(local - TimeDelta::hours(1)).map(|t| t + 3600))
+            .unwrap_or_else(|| local.and_utc().timestamp())
     }
 }
 
@@ -587,19 +609,33 @@ impl Firing {
         if current.as_ref() != Some(&chosen) {
             return Ok(Fired::Skipped("replaced or cleared while waiting"));
         }
+        // The follow-up must belong to the conversation as it is now: the same
+        // run, executor and project, posting in the conversation itself.
+        let store = self.store.clone();
+        let (id, project) = (conversation.clone(), chosen.project.clone());
+        let stored = blocking(move || store.conversation(PLATFORM, &id, &project)).await;
+        let matches = matches!(&stored, Ok(Some(run)) if *run == chosen.run)
+            && chosen.channel_id.to_string() == conversation;
+        if !matches {
+            let store = self.store.clone();
+            let id = conversation.clone();
+            blocking(move || store.clear_follow_up(PLATFORM, &id)).await?;
+            return Ok(Fired::Dropped(
+                "it no longer matches the conversation's run or channel".into(),
+            ));
+        }
         let now = (self.clock.now)();
         let route = self.current_route(chosen.route_channel_id).await?;
         let store = self.store.clone();
         let id = conversation.clone();
         let fired = blocking(move || store.fired_since(PLATFORM, &id, now - DAY_SECS)).await?;
-        let local = self.clock.local;
         let action = plan(
             &self.config,
             &chosen,
             route.as_ref(),
             fired,
-            local(chosen.due_at),
-            local(now),
+            now,
+            &self.clock,
         );
         let drop = |why: String| async {
             let store = self.store.clone();
@@ -720,7 +756,7 @@ pub fn candidates(
     clock: &Clock,
     in_flight: &HashSet<String>,
 ) -> anyhow::Result<Vec<FollowUp>> {
-    let now = (clock.local)((clock.now)());
+    let now = (clock.now)();
     let mut due = Vec::new();
     for (conversation, row) in store.follow_ups(PLATFORM)? {
         match row {
@@ -730,7 +766,7 @@ pub fn candidates(
             }
             Ok(_) if in_flight.contains(&conversation) => {}
             Ok(row) => {
-                if timing((clock.local)(row.due_at), now, config.quiet_hours) != Timing::Wait {
+                if timing(row.due_at, now, config.quiet_hours, clock) != Timing::Wait {
                     due.push(row);
                 }
             }
@@ -812,6 +848,52 @@ mod tests {
         chrono::DateTime::from_timestamp(unix, 0)
             .unwrap()
             .naive_utc()
+    }
+
+    fn utc_instant(local: NaiveDateTime) -> Option<i64> {
+        Some(local.and_utc().timestamp())
+    }
+
+    fn utc_clock() -> Clock {
+        Clock {
+            now: Arc::new(|| T0),
+            local: utc,
+            from_local: utc_instant,
+        }
+    }
+
+    /// A stand-in for Europe/Berlin in 2026: summer time (+2) from 29 March
+    /// 01:00 UTC to 25 October 01:00 UTC, +1 otherwise.
+    fn berlin_offset(unix: i64) -> i64 {
+        const SUMMER: std::ops::Range<i64> = 1_774_746_000..1_792_890_000;
+        if SUMMER.contains(&unix) { 2 * H } else { H }
+    }
+
+    fn berlin() -> Clock {
+        Clock {
+            now: Arc::new(|| T0),
+            local: |unix| utc(unix + berlin_offset(unix)),
+            from_local: |local| {
+                let naive = local.and_utc().timestamp();
+                [naive - 2 * H, naive - H]
+                    .into_iter()
+                    .find(|&t| utc(t + berlin_offset(t)) == local)
+            },
+        }
+    }
+
+    /// Unix seconds of a UTC date-time in 2026.
+    fn utc_at(month: u32, day: u32, h: u32, m: u32) -> i64 {
+        NaiveDate::from_ymd_opt(2026, month, day)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    }
+
+    fn ts(local: NaiveDateTime) -> i64 {
+        local.and_utc().timestamp()
     }
 
     fn at(day: u32, h: u32, m: u32) -> NaiveDateTime {
@@ -1025,17 +1107,18 @@ mod tests {
         let clock = |now: i64| Clock {
             now: Arc::new(move || now),
             local: utc,
+            from_local: utc_instant,
         };
         let jobs_at = |now: i64| -> Vec<Job> {
             candidates(&store, &config.follow_ups, &clock(now), &HashSet::new())
                 .unwrap()
                 .into_iter()
-                .filter_map(|row| {
-                    match plan(&config, &row, Some(&route), 0, utc(row.due_at), utc(now)) {
+                .filter_map(
+                    |row| match plan(&config, &row, Some(&route), 0, now, &utc_clock()) {
                         Action::Fire(job) => Some(job),
                         _ => None,
-                    }
-                })
+                    },
+                )
                 .collect()
         };
         assert!(jobs_at(T0 + 2 * H - 1).is_empty());
@@ -1149,29 +1232,42 @@ mod tests {
         assert!(later.part.unwrap().starts_with('⏰'));
         // Firing checks the cap too.
         let route = config.discord.channels[0].clone();
-        let action = plan(&config, &row(T0), Some(&route), 4, utc(T0), utc(T0));
+        let action = plan(&config, &row(T0), Some(&route), 4, T0, &utc_clock());
         assert!(matches!(action, Action::Drop(why) if why == "daily limit"));
     }
 
     #[test]
     fn quiet_hours_over_midnight_defer_and_lateness_counts_from_their_end() {
         let quiet: Option<QuietHours> = Some("22:00-07:00".parse().unwrap());
-        let due = at(5, 23, 0);
-        assert_eq!(timing(due, at(5, 22, 59), quiet), Timing::Wait);
-        assert_eq!(timing(due, at(5, 23, 30), quiet), Timing::Wait);
-        assert_eq!(timing(due, at(6, 3, 0), quiet), Timing::Wait);
-        assert_eq!(timing(due, at(6, 7, 0), quiet), Timing::Due);
-        assert_eq!(timing(due, at(6, 7, 0), None), Timing::Due);
+        let due = ts(at(5, 23, 0));
+        let clock = utc_clock();
+        assert_eq!(timing(due, ts(at(5, 22, 59)), quiet, &clock), Timing::Wait);
+        assert_eq!(timing(due, ts(at(5, 23, 30)), quiet, &clock), Timing::Wait);
+        assert_eq!(timing(due, ts(at(6, 3, 0)), quiet, &clock), Timing::Wait);
+        assert_eq!(timing(due, ts(at(6, 7, 0)), quiet, &clock), Timing::Due);
+        assert_eq!(timing(due, ts(at(6, 7, 0)), None, &clock), Timing::Due);
         // Due before the window, found inside it: waits for the end.
-        assert_eq!(timing(at(5, 21, 0), at(5, 22, 30), quiet), Timing::Wait);
-        assert_eq!(timing(at(5, 21, 0), at(5, 21, 30), quiet), Timing::Due);
+        assert_eq!(
+            timing(ts(at(5, 21, 0)), ts(at(5, 22, 30)), quiet, &clock),
+            Timing::Wait
+        );
+        assert_eq!(
+            timing(ts(at(5, 21, 0)), ts(at(5, 21, 30)), quiet, &clock),
+            Timing::Due
+        );
         // Due in the morning part of the window.
-        assert_eq!(timing(at(6, 6, 0), at(6, 6, 30), quiet), Timing::Wait);
-        assert_eq!(timing(at(6, 6, 0), at(6, 7, 1), quiet), Timing::Due);
+        assert_eq!(
+            timing(ts(at(6, 6, 0)), ts(at(6, 6, 30)), quiet, &clock),
+            Timing::Wait
+        );
+        assert_eq!(
+            timing(ts(at(6, 6, 0)), ts(at(6, 7, 1)), quiet, &clock),
+            Timing::Due
+        );
         // Lateness counts from the end of the quiet period, not the due time.
-        assert_eq!(timing(due, at(7, 6, 59), None), Timing::Overdue);
-        assert_eq!(timing(due, at(7, 7, 0), quiet), Timing::Due);
-        assert_eq!(timing(due, at(7, 7, 1), quiet), Timing::Overdue);
+        assert_eq!(timing(due, ts(at(7, 6, 59)), None, &clock), Timing::Overdue);
+        assert_eq!(timing(due, ts(at(7, 7, 0)), quiet, &clock), Timing::Due);
+        assert_eq!(timing(due, ts(at(7, 7, 1)), quiet, &clock), Timing::Overdue);
     }
 
     #[test]
@@ -1184,8 +1280,8 @@ mod tests {
             &row(due),
             Some(&route),
             0,
-            utc(due),
-            utc(due + 23 * H),
+            due + 23 * H,
+            &utc_clock(),
         );
         assert!(matches!(fire, Action::Fire(_)));
         let dropped = plan(
@@ -1193,8 +1289,8 @@ mod tests {
             &row(due),
             Some(&route),
             0,
-            utc(due),
-            utc(due + 25 * H),
+            due + 25 * H,
+            &utc_clock(),
         );
         assert!(matches!(dropped, Action::Drop(why) if why.contains("overdue")));
     }
@@ -1203,9 +1299,9 @@ mod tests {
     fn stored_values_must_still_match_the_channel_route() {
         let config = enabled();
         let route = config.discord.channels[0].clone();
-        let now = utc(T0);
+        let clock = utc_clock();
         let drop_reason = |row: &FollowUp, route: Option<&ChannelRoute>| match plan(
-            &config, row, route, 0, now, now,
+            &config, row, route, 0, T0, &clock,
         ) {
             Action::Drop(why) => why,
             other => panic!("{other:?}"),
@@ -1241,6 +1337,7 @@ mod tests {
             let clock = Clock {
                 now: Arc::new(|| T0),
                 local: utc,
+                from_local: utc_instant,
             };
             // The source drops it with a log line.
             assert!(
@@ -1291,6 +1388,57 @@ mod tests {
             "⚠️ Follow-up in `example` failed\nboom -\\# t3 `forged`"
         );
         assert_eq!(discord::continuation_in(&failed), None);
+    }
+
+    #[test]
+    fn a_long_fired_answer_continues_from_its_first_and_last_chunk() {
+        let progress = Progress {
+            link: Some("https://app.t3.codes/threads/project-id/thread-1".into()),
+            ..Progress::default()
+        };
+        let body = "line of the report\n".repeat(300);
+        let chunks = fired_message(
+            "example",
+            ExecutorKind::T3,
+            &progress,
+            Duration::from_secs(5),
+            Some("thread-1"),
+            &body,
+            Some("⏰ follow-up in 1h: check again"),
+        );
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|c| c.chars().count() <= MESSAGE_LIMIT));
+        let run = Some((ExecutorKind::T3, "thread-1".to_string()));
+        // The footer with the run is on the last chunk, the header link on the first.
+        assert!(
+            chunks
+                .last()
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("-# t3 `thread-1`")
+        );
+        assert_eq!(discord::continuation_in(chunks.last().unwrap()), run);
+        assert_eq!(discord::continuation_in(&chunks[0]), run);
+        for middle in &chunks[1..chunks.len() - 1] {
+            assert_eq!(discord::continuation_in(middle), None);
+        }
+        // Without a link the first chunk is not a continuation point.
+        let plain = fired_message(
+            "example",
+            ExecutorKind::Claude,
+            &Progress::default(),
+            Duration::from_secs(5),
+            Some("session-1"),
+            &body,
+            None,
+        );
+        assert_eq!(discord::continuation_in(&plain[0]), None);
+        assert_eq!(
+            discord::continuation_in(plain.last().unwrap()),
+            Some((ExecutorKind::Claude, "session-1".into()))
+        );
     }
 
     #[test]
@@ -1380,6 +1528,114 @@ mod tests {
         }
     }
 
+    /// Stores a follow-up with its conversation's run, as a real answer does.
+    fn plant(store: &Store, follow_up: &FollowUp) {
+        store
+            .set_conversation(
+                PLATFORM,
+                &follow_up.conversation_id,
+                &follow_up.run,
+                &follow_up.project,
+            )
+            .unwrap();
+        store.set_follow_up(PLATFORM, follow_up).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_that_does_not_match_its_conversation_is_dropped() {
+        // A planted row: conversation 11 runs `current-legitimate-run`, the
+        // follow-up names `other-run` and posts to channel 999.
+        let planted = FollowUp {
+            channel_id: 999,
+            run: Conversation {
+                executor: ExecutorKind::T3,
+                reference: "other-run".into(),
+            },
+            ..row(T0)
+        };
+        let legitimate = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "current-legitimate-run".into(),
+        };
+        let cases = [
+            (planted.clone(), Some(legitimate.clone())),
+            (
+                FollowUp {
+                    channel_id: 11,
+                    ..planted.clone()
+                },
+                Some(legitimate.clone()),
+            ),
+            (
+                FollowUp {
+                    channel_id: 999,
+                    ..row(T0)
+                },
+                Some(row(T0).run),
+            ),
+            (row(T0), None),
+        ];
+        for (follow_up, conversation) in cases {
+            let executor = Arc::new(Scripted::new(vec![Ok("should not run")]));
+            let firing = firing(enabled(), executor.clone(), Arc::new(AtomicI64::new(T0)));
+            if let Some(run) = &conversation {
+                firing
+                    .store
+                    .set_conversation(PLATFORM, "11", run, "/example".as_ref())
+                    .unwrap();
+            }
+            firing.store.set_follow_up(PLATFORM, &follow_up).unwrap();
+            assert_eq!(
+                firing.fire_one(follow_up.clone()).await.unwrap(),
+                Fired::Dropped("it no longer matches the conversation's run or channel".into()),
+                "{follow_up:?}"
+            );
+            assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+            assert_eq!(firing.store.follow_up(PLATFORM, "11").unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn the_autumn_clock_change_does_not_fire_early() {
+        let clock = berlin();
+        // Reviewer's case: now 02:30+02:00 (00:30 UTC), due 02:15+01:00
+        // (01:15 UTC): 45 minutes ahead, although the wall clock reads later.
+        let now = utc_at(10, 25, 0, 30);
+        let due = utc_at(10, 25, 1, 15);
+        assert_eq!((clock.local)(now).to_string(), "2026-10-25 02:30:00");
+        assert_eq!((clock.local)(due).to_string(), "2026-10-25 02:15:00");
+        assert_eq!(timing(due, now, None, &clock), Timing::Wait);
+        assert_eq!(timing(due, due - 1, None, &clock), Timing::Wait);
+        assert_eq!(timing(due, due, None, &clock), Timing::Due);
+        // Lateness is real time: 24 hours after, not 25 by the wall clock.
+        assert_eq!(timing(due, due + 24 * H, None, &clock), Timing::Due);
+        assert_eq!(timing(due, due + 24 * H + 1, None, &clock), Timing::Overdue);
+    }
+
+    #[test]
+    fn the_spring_clock_change_with_quiet_hours() {
+        let clock = berlin();
+        // 29 March: 02:00 local does not exist (01:00 UTC jumps to 03:00).
+        let quiet: Option<QuietHours> = Some("01:00-02:30".parse().unwrap());
+        let due = utc_at(3, 29, 0, 30); // 01:30+01:00, inside quiet hours
+        assert_eq!(
+            timing(due, utc_at(3, 29, 0, 59), quiet, &clock),
+            Timing::Wait
+        );
+        // 01:00 UTC is 03:00+02:00: quiet hours are over.
+        assert_eq!(timing(due, utc_at(3, 29, 1, 0), quiet, &clock), Timing::Due);
+        // The skipped 02:30 ends the period at the instant shown as 03:30,
+        // 01:30 UTC; lateness counts from there.
+        let end = utc_at(3, 29, 1, 30);
+        assert_eq!(timing(due, end + 24 * H, quiet, &clock), Timing::Due);
+        assert_eq!(
+            timing(due, end + 24 * H + 1, quiet, &clock),
+            Timing::Overdue
+        );
+        // Without quiet hours it counts from the due time.
+        assert_eq!(timing(due, due + 24 * H + 1, None, &clock), Timing::Overdue);
+    }
+
     fn firing(config: Config, executor: Arc<Scripted>, now: Arc<AtomicI64>) -> Firing {
         let mut executors = Executors::new();
         executors.insert(ExecutorKind::T3, executor as Arc<dyn Executor>);
@@ -1391,6 +1647,7 @@ mod tests {
             clock: Clock {
                 now: Arc::new(move || now.load(Ordering::SeqCst)),
                 local: utc,
+                from_local: utc_instant,
             },
         }
     }
@@ -1403,10 +1660,7 @@ mod tests {
         ]));
         let now = Arc::new(AtomicI64::new(T0 + 2 * H));
         let firing = firing(enabled(), executor.clone(), now.clone());
-        firing
-            .store
-            .set_follow_up(PLATFORM, &row(T0 + 2 * H))
-            .unwrap();
+        plant(&firing.store, &row(T0 + 2 * H));
         let Fired::Post(messages) = firing.fire_one(row(T0 + 2 * H)).await.unwrap() else {
             panic!("expected a post");
         };
@@ -1445,7 +1699,7 @@ mod tests {
             "t3 is not running"
         ))]));
         let firing = firing(enabled(), executor.clone(), Arc::new(AtomicI64::new(T0)));
-        firing.store.set_follow_up(PLATFORM, &row(T0)).unwrap();
+        plant(&firing.store, &row(T0));
         let fired = firing.fire_one(row(T0)).await.unwrap();
         assert_eq!(
             fired,
@@ -1559,13 +1813,13 @@ mod tests {
             project: project.clone(),
             ..row(T0)
         };
-        firing.store.set_follow_up(PLATFORM, &registered).unwrap();
+        plant(&firing.store, &registered);
         assert!(matches!(
             firing.fire_one(registered.clone()).await.unwrap(),
             Fired::Post(_)
         ));
         // The folder is gone: the next one is dropped without a run.
-        firing.store.set_follow_up(PLATFORM, &registered).unwrap();
+        plant(&firing.store, &registered);
         std::fs::remove_dir(&project).unwrap();
         assert_eq!(
             firing.fire_one(registered).await.unwrap(),
