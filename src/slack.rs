@@ -27,15 +27,15 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Config, ConversationMode, ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, clock, decide_message,
-    is_reset_for, one_line, project_name,
+    self, Batched, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, clock,
+    decide_message, is_reset_for, one_line, project_name,
 };
 use crate::executor::{self, Executors, Progress};
 use crate::followup;
@@ -223,6 +223,30 @@ struct RawEvent {
     ts: Option<String>,
     channel: Option<String>,
     thread_ts: Option<String>,
+    /// The files of a `file_share` message; only counted, never read.
+    files: Option<Vec<Value>>,
+}
+
+/// Whether a `message` event's subtype makes it an ordinary message from a
+/// person: none; `file_share` (a message with a file or screenshot
+/// attached); or `thread_broadcast` (a thread reply also sent to the
+/// channel; it carries the reply's `user`, `text` and `thread_ts`), which is
+/// a message in its thread. Every other subtype is not.
+fn ordinary_subtype(event: &RawEvent) -> bool {
+    match event.subtype.as_deref() {
+        None | Some("file_share") => true,
+        Some("thread_broadcast") => event.thread_ts.is_some(),
+        Some(_) => false,
+    }
+}
+
+/// The line appended to a task that came with attached files: the bot does
+/// not download or read them, so the agent can ask for what it needs.
+pub fn files_note(count: usize) -> String {
+    let files = if count == 1 { "file was" } else { "files were" };
+    format!(
+        "({count} {files} attached to this message; the bot cannot see attached files, so ask if you need their content.)"
+    )
 }
 
 /// A Slack message timestamp: digits, a dot, digits.
@@ -305,6 +329,11 @@ pub fn mention_from(
     let (Some(event_id), Some(ts), Some(text)) = (callback.event_id, event.ts, event.text) else {
         return Err(Ignored::Malformed);
     };
+    let task = task_text(&text, bot_user);
+    // A `//` note stays a note when it mentions the bot, here too.
+    if conversation::Incoming::new(true, false, true, true, &task).note {
+        return Err(Ignored::Plain(conversation::Ignore::Note));
+    }
     if !valid_ts(&ts) || event.thread_ts.as_deref().is_some_and(|t| !valid_ts(t)) {
         return Err(Ignored::Malformed);
     }
@@ -312,7 +341,7 @@ pub fn mention_from(
         event_id,
         channel,
         user,
-        task: task_text(&text, bot_user),
+        task,
         ts,
         thread_ts: event.thread_ts,
         mentions_bot: true,
@@ -322,8 +351,9 @@ pub fn mention_from(
 /// A `message` event (`message.channels`, `message.groups`): a task only in a
 /// configured channel with `require_mention = false` (where it is the only
 /// event acted on, mention or not), from an allowlisted
-/// person, with no subtype (joins, edits, deletions, bot and thread-broadcast
-/// messages all carry one), not from a bot or an app, not edited, with text
+/// person, with no subtype or one of the two that mark a person's message
+/// ([`ordinary_subtype`]; joins, edits, deletions and bot messages carry
+/// others), not from a bot or an app, not edited, with text
 /// that is not empty and does not start with `//`. Anything else is dropped
 /// here, its text with it.
 fn plain_message(
@@ -339,6 +369,7 @@ fn plain_message(
     {
         return Err(Ignored::WrongTeam);
     }
+    let ordinary = ordinary_subtype(&event) && event.edited.is_none();
     let channel = event.channel.ok_or(Ignored::Malformed)?;
     let Some(route) = config.route(&channel) else {
         return Err(Ignored::UnconfiguredChannel);
@@ -358,11 +389,20 @@ fn plain_message(
     let incoming = Incoming::new(
         config.allowed_user_ids.contains(&user),
         from_bot,
-        event.subtype.is_none() && event.edited.is_none(),
+        ordinary,
         mentions_bot,
         &task,
     );
     intake(incoming, Some(route.require_mention)).map_err(Ignored::Plain)?;
+    let attached = event.files.as_ref().map_or(0, Vec::len);
+    // Counted whether or not the event says `file_share`: Slack's
+    // `file_share` page says that subtype is no longer served, while the
+    // `message` page still lists it; a `files` array is what counts.
+    let task = if attached > 0 {
+        format!("{task}\n\n{}", files_note(attached))
+    } else {
+        task
+    };
     let (Some(event_id), Some(ts)) = (event_id, event.ts) else {
         return Err(Ignored::Malformed);
     };
@@ -1106,6 +1146,106 @@ impl SlackBot {
         }
     }
 
+    /// Waits for the conversation's turn. In a mention-free channel the
+    /// messages that arrive during a run are batched into one task (see
+    /// [`ConversationLocks::lock_or_batch`]); elsewhere each mention queues
+    /// on its own. Returns the guard, the message to answer (the batch's
+    /// last), the task and whether it counts as a mention for the decision;
+    /// `None` when there is nothing more to do for this message.
+    async fn take_turn(
+        &self,
+        route: &SlackChannel,
+        id: &str,
+        mention: Mention,
+    ) -> Option<(OwnedMutexGuard<()>, Mention, String, bool)> {
+        if route.require_mention {
+            let lock = self.locks.for_conversation(PLATFORM, id);
+            let Some((guard, queued)) =
+                conversation::lock_or_queue(&lock, || self.say(&mention, QUEUED_NOTE)).await
+            else {
+                self.say(&mention, &escape(conversation::QUEUE_FULL_NOTE))
+                    .await;
+                return None;
+            };
+            if let Some(ts) = queued {
+                self.remove_note(&mention, &ts).await;
+            }
+            let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
+            return Some((guard, mention, task, mentions_bot));
+        }
+        let place = mention.clone();
+        let batched = self
+            .locks
+            .lock_or_batch(
+                PLATFORM,
+                id,
+                mention,
+                |count| {
+                    let place = &place;
+                    async move {
+                        self.say(place, &escape(&conversation::batch_note(count)))
+                            .await
+                    }
+                },
+                |ts: String, count| {
+                    let place = &place;
+                    async move {
+                        self.update(place, &ts, &escape(&conversation::batch_note(count)))
+                            .await
+                    }
+                },
+            )
+            .await;
+        let (guard, mut items, note) = match batched {
+            Batched::Run { guard, items, note } => (guard, items, note),
+            Batched::Joined => return None,
+            Batched::Full => {
+                self.say(&place, &escape(conversation::QUEUE_FULL_NOTE))
+                    .await;
+                return None;
+            }
+        };
+        if let Some(ts) = note {
+            self.remove_note(&place, &ts).await;
+        }
+        if items.len() == 1 {
+            let mention = items.pop()?;
+            let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
+            return Some((guard, mention, task, mentions_bot));
+        }
+        let combined =
+            conversation::combine(items.iter().map(|m| (m.task.as_str(), m.mentions_bot)));
+        let last = items.pop()?;
+        if combined.dropped > 0 {
+            self.say(
+                &last,
+                &escape(&conversation::dropped_by_new_note(combined.dropped)),
+            )
+            .await;
+        }
+        let (task, mentions_bot) = combined.as_message();
+        Some((guard, last, task, mentions_bot))
+    }
+
+    /// Removes a queued note once its run starts (see
+    /// [`conversation::remove_queued_note`]).
+    async fn remove_note(&self, mention: &Mention, ts: &str) {
+        conversation::remove_queued_note(
+            PLATFORM,
+            self.api.delete(&mention.channel, ts),
+            || async {
+                let body = message_body(
+                    &mention.channel,
+                    conversation::QUEUED_NOTE_STARTED,
+                    None,
+                    Some(ts),
+                );
+                self.api.update(body).await
+            },
+        )
+        .await;
+    }
+
     async fn store_call<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Store) -> anyhow::Result<T> + Send + 'static,
@@ -1176,35 +1316,15 @@ impl MentionHandler for SlackBot {
             return;
         };
         let id = mention.conversation_id();
-        let lock = self.locks.for_conversation(PLATFORM, &id);
-        let Some((_guard, queued)) =
-            conversation::lock_or_queue(&lock, || self.say(&mention, QUEUED_NOTE)).await
+        let Some((_guard, mention, task, mentions_bot)) =
+            self.take_turn(&route, &id, mention).await
         else {
-            self.say(&mention, &escape(conversation::QUEUE_FULL_NOTE))
-                .await;
             return;
         };
-        if let Some(ts) = queued {
-            conversation::remove_queued_note(
-                PLATFORM,
-                self.api.delete(&mention.channel, &ts),
-                || async {
-                    let body = message_body(
-                        &mention.channel,
-                        conversation::QUEUED_NOTE_STARTED,
-                        None,
-                        Some(&ts),
-                    );
-                    self.api.update(body).await
-                },
-            )
-            .await;
-        }
-        let task = mention.task.clone();
 
         // Reset must work even when the stored row is invalid.
         let memory_off = !self.store.is_open();
-        let stored = if is_reset_for(&task, mention.mentions_bot)
+        let stored = if is_reset_for(&task, mentions_bot)
             || memory_off
             || route.conversation == ConversationMode::Fresh
             || self.locks.is_forgotten(PLATFORM, &id)
@@ -1227,7 +1347,7 @@ impl MentionHandler for SlackBot {
             }
         };
         let (task, continuation, reset) =
-            match decide_message(&route, &task, mention.mentions_bot, None, stored.as_ref()) {
+            match decide_message(&route, &task, mentions_bot, None, stored.as_ref()) {
                 Decision::Run {
                     task,
                     continuation,
@@ -1530,7 +1650,8 @@ mod tests {
 
     use super::*;
     use crate::conversation::{
-        FORGOTTEN_NOT_SAVED, MEMORY_OFF_NOTE, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE,
+        FORGOTTEN_NOT_SAVED, MEMORY_OFF_NOTE, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE, batch_note,
+        dropped_by_new_note,
     };
     use crate::executor::{Executor, Job, ProgressSender, RunOutput};
 
@@ -1747,6 +1868,10 @@ mod tests {
             ("subtype", json!("channel_join"), Ignore::NotOrdinary),
             ("subtype", json!("bot_message"), Ignore::NotOrdinary),
             ("subtype", json!("message_changed"), Ignore::NotOrdinary),
+            ("subtype", json!("message_deleted"), Ignore::NotOrdinary),
+            ("subtype", json!("me_message"), Ignore::NotOrdinary),
+            ("subtype", json!("file_comment"), Ignore::NotOrdinary),
+            // A broadcast without the thread it belongs to is not one.
             ("subtype", json!("thread_broadcast"), Ignore::NotOrdinary),
             (
                 "edited",
@@ -1775,6 +1900,145 @@ mod tests {
         let mut wrong = message_with(FREE, "text", json!("hi"));
         wrong["payload"]["team_id"] = json!("T0EXAMPLE09");
         assert_eq!(filter(&wrong, &other), Err(Ignored::WrongTeam));
+    }
+
+    /// Shaped like the example on Slack's `file_share` message subtype page
+    /// (docs.slack.dev/reference/events/message/file_share), in a channel
+    /// instead of a DM; ids and names replaced by placeholders.
+    fn file_share_event(text: &str) -> Value {
+        json!({
+            "type": "message",
+            "subtype": "file_share",
+            "text": text,
+            "files": [{
+                "id": "F0EXAMPLE01",
+                "name": "screenshot.png",
+                "mimetype": "image/png",
+                "filetype": "png",
+                "user": USER,
+                "url_private": "https://files.slack.com/files-pri/T0EXAMPLE01-F0EXAMPLE01/screenshot.png"
+            }],
+            "upload": true,
+            "user": USER,
+            "display_as_bot": false,
+            "ts": "1700000001.000200",
+            "event_ts": "1700000001.000200",
+            "channel": FREE,
+            "channel_type": "channel"
+        })
+    }
+
+    #[test]
+    fn a_message_with_a_file_is_a_task_that_says_the_file_cannot_be_seen() {
+        let config = mention_free_config();
+        let mention = filter(
+            &envelope("E1", "Ev1", file_share_event("why does this crash?")),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            mention.task,
+            format!("why does this crash?\n\n{}", files_note(1))
+        );
+        assert!(files_note(1).contains("cannot see"));
+        assert!(files_note(3).starts_with("(3 files"));
+        // A file and no text: ignored like an empty message.
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", file_share_event("")), &config),
+            Err(Ignored::Plain(conversation::Ignore::Empty))
+        );
+        // Shared by an app or a bot: still refused.
+        for (key, value) in [
+            ("bot_id", json!("B0EXAMPLE01")),
+            ("bot_profile", json!({"id": "B0EXAMPLE01"})),
+            ("app_id", json!("A0EXAMPLE01")),
+        ] {
+            let mut event = file_share_event("look");
+            event[key] = value;
+            assert_eq!(
+                filter(&envelope("E1", "Ev1", event), &config),
+                Err(Ignored::Plain(conversation::Ignore::FromABot)),
+                "{key}"
+            );
+        }
+        // In a channel that needs a mention, still only `app_mention` counts.
+        let mut event = file_share_event("look");
+        event["channel"] = json!(CHANNEL);
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", event), &config),
+            Err(Ignored::Plain(conversation::Ignore::NoMention))
+        );
+    }
+
+    /// Shaped like the example on Slack's `thread_broadcast` message subtype
+    /// page (docs.slack.dev/reference/events/message/thread_broadcast).
+    #[test]
+    fn a_thread_reply_also_sent_to_the_channel_is_a_message_in_its_thread_once() {
+        let config = mention_free_config();
+        let event = json!({
+            "type": "message",
+            "subtype": "thread_broadcast",
+            "text": "broadcasting this reply",
+            "user": USER,
+            "ts": "1700000001.000300",
+            "thread_ts": "1700000000.000100",
+            "root": {"text": "the thread", "user": USER, "ts": "1700000000.000100"},
+            "channel": FREE,
+            "event_ts": "1700000001.000300",
+            "channel_type": "channel"
+        });
+        let mention = filter(&envelope("E1", "Ev1", event), &config).unwrap();
+        assert_eq!(mention.task, "broadcasting this reply");
+        assert_eq!(mention.thread_ts.as_deref(), Some("1700000000.000100"));
+        assert_eq!(
+            mention.conversation_id(),
+            format!("{FREE}:1700000000.000100")
+        );
+        // Delivered again (a retry, or under another event id): handled once.
+        let mut seen = SeenEvents::default();
+        assert!(first_delivery(&mut seen, &mention));
+        let again = Mention {
+            event_id: "Ev2".into(),
+            ..mention.clone()
+        };
+        assert!(!first_delivery(&mut seen, &again));
+    }
+
+    #[test]
+    fn a_note_in_an_app_mention_is_a_note_where_a_mention_is_required() {
+        let config = slack_config(Some(TEAM), ConversationMode::Continue);
+        let note = envelope("E1", "Ev1", mention_event("// only for people", "1.1"));
+        assert_eq!(
+            filter(&note, &config),
+            Err(Ignored::Plain(conversation::Ignore::Note))
+        );
+        let task = envelope("E1", "Ev1", mention_event("fix it", "1.1"));
+        assert!(filter(&task, &config).is_ok());
+    }
+
+    #[test]
+    fn a_files_array_without_a_subtype_is_counted_too() {
+        let config = mention_free_config();
+        let mut event = file_share_event("what is this?");
+        event.as_object_mut().unwrap().remove("subtype");
+        let mention = filter(&envelope("E1", "Ev1", event), &config).unwrap();
+        assert_eq!(mention.task, format!("what is this?\n\n{}", files_note(1)));
+        let mut empty = file_share_event("");
+        empty.as_object_mut().unwrap().remove("subtype");
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", empty), &config),
+            Err(Ignored::Plain(conversation::Ignore::Empty))
+        );
+    }
+
+    #[test]
+    fn a_note_that_mentions_the_bot_is_still_a_note_on_slack() {
+        let config = mention_free_config();
+        let event = message_with(FREE, "text", json!(format!("// <@{BOT}> see this, people")));
+        assert_eq!(
+            filter(&event, &config),
+            Err(Ignored::Plain(conversation::Ignore::Note))
+        );
     }
 
     #[test]
@@ -3023,6 +3287,129 @@ mod tests {
         // The note went away when the second run started.
         let note_ts = format!("1700000000.{:06}", note + 1);
         assert!(api.deletes.lock().unwrap().contains(&note_ts));
+    }
+
+    /// A plain message in the mention-free channel, optionally in a thread.
+    fn free(text: &str, ts: &str, thread: Option<&str>) -> Mention {
+        let mut event = message_event(FREE, text, ts);
+        if let Some(thread) = thread {
+            event["thread_ts"] = json!(thread);
+        }
+        filter(
+            &envelope("e", &format!("Ev{ts}"), event),
+            &mention_free_config(),
+        )
+        .unwrap()
+    }
+
+    fn free_bot(api: Arc<FakeApi>, executor: Arc<dyn Executor>) -> SlackBot {
+        let mut bot = bot_with(api, executor);
+        let mut config = bot_config(ConversationMode::Continue);
+        config.slack = Some(mention_free_config());
+        bot.config = Arc::new(config);
+        bot
+    }
+
+    /// In a mention-free channel (and in a thread there), three messages
+    /// that arrive during a run get one queued note that counts to three and
+    /// become one follow-on run with the three texts in order; a mention in
+    /// the batch is batched like the rest.
+    #[tokio::test]
+    async fn messages_during_a_run_in_a_mention_free_channel_become_one_run() {
+        for thread in [None, Some("1700000000.000900")] {
+            let api = FakeApi::new(SOCKET_URL);
+            let executor = Arc::new(GateExecutor {
+                hold_first: true,
+                ..GateExecutor::default()
+            });
+            let bot = Arc::new(free_bot(api.clone(), executor.clone()));
+            let first = tokio::spawn({
+                let bot = bot.clone();
+                async move { bot.handle(free("first", "1.1", thread)).await }
+            });
+            executor.started.notified().await;
+            let leader = tokio::spawn({
+                let bot = bot.clone();
+                async move { bot.handle(free("one", "1.2", thread)).await }
+            });
+            until("the queued note", || {
+                texts(&api).iter().any(|t| t == QUEUED_NOTE)
+            })
+            .await;
+            bot.handle(free("two", "1.3", thread)).await;
+            bot.handle(free(&format!("<@{BOT}> three"), "1.4", thread))
+                .await;
+            let counts: Vec<String> = api
+                .updates
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|u| u["text"].as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(counts, [batch_note(2), batch_note(3)]);
+            assert_eq!(
+                texts(&api).iter().filter(|t| t.starts_with('⏳')).count(),
+                1,
+                "one note for the batch"
+            );
+            executor.release.notify_one();
+            first.await.unwrap();
+            leader.await.unwrap();
+            let jobs = executor.jobs.lock().unwrap().clone();
+            assert_eq!(jobs.len(), 2, "exactly one follow-on run");
+            assert_eq!(jobs[1].prompt, "one\n\ntwo\n\nthree");
+            assert_eq!(jobs[1].continue_from.as_deref(), Some("ref-1"));
+            // The note went when the batch started; the answers stay in
+            // the thread.
+            let note = texts(&api).iter().position(|t| t == QUEUED_NOTE).unwrap();
+            assert!(
+                api.deletes
+                    .lock()
+                    .unwrap()
+                    .contains(&format!("1700000000.{:06}", note + 1))
+            );
+            for post in api.posts.lock().unwrap().iter() {
+                assert_eq!(post.get("thread_ts").and_then(Value::as_str), thread);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn new_in_a_slack_batch_drops_what_came_before_with_one_notice() {
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(GateExecutor {
+            hold_first: true,
+            ..GateExecutor::default()
+        });
+        let bot = Arc::new(free_bot(api.clone(), executor.clone()));
+        let first = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(free("first", "1.1", None)).await }
+        });
+        executor.started.notified().await;
+        let leader = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(free("old idea", "1.2", None)).await }
+        });
+        until("the queued note", || {
+            texts(&api).iter().any(|t| t == QUEUED_NOTE)
+        })
+        .await;
+        bot.handle(free("new", "1.3", None)).await;
+        bot.handle(free("fresh task", "1.4", None)).await;
+        executor.release.notify_one();
+        first.await.unwrap();
+        leader.await.unwrap();
+        let jobs = executor.jobs.lock().unwrap().clone();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].continue_from, None, "a fresh conversation");
+        assert!(jobs[1].prompt.starts_with("Template: fresh task"));
+        assert!(!jobs[1].prompt.contains("old idea"));
+        let notices: Vec<_> = texts(&api)
+            .into_iter()
+            .filter(|t| t == &escape(&dropped_by_new_note(1)))
+            .collect();
+        assert_eq!(notices.len(), 1);
     }
 
     #[tokio::test]

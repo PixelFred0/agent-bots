@@ -2,6 +2,7 @@
 //! run, continue one, reset the conversation, or refuse. Discord and Slack
 //! adapters both call this; they own only how messages arrive and are shown.
 
+use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -120,9 +121,10 @@ pub enum Ignore {
 /// route's setting, `None` when the channel (and its parent) has no route:
 /// there only a mention counts, for auto-registration.
 ///
-/// A mention counts as today. Without one, in a route with
-/// `require_mention = false`, every ordinary, non-empty message from an
-/// allowlisted human counts, except one starting with `//`.
+/// A message whose text (mention removed) starts with `//` is a note for
+/// people and never a task, mention or not. Otherwise a mention counts as
+/// today; without one, in a route with `require_mention = false`, every
+/// ordinary, non-empty message from an allowlisted human counts.
 pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ignore> {
     if message.from_bot {
         return Err(Ignore::FromABot);
@@ -133,6 +135,10 @@ pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ig
     if !message.ordinary {
         return Err(Ignore::NotOrdinary);
     }
+    // A note for people, also when it mentions the bot.
+    if message.note {
+        return Err(Ignore::Note);
+    }
     if message.mentions_bot {
         return Ok(());
     }
@@ -141,9 +147,6 @@ pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ig
     }
     if message.empty {
         return Err(Ignore::Empty);
-    }
-    if message.note {
-        return Err(Ignore::Note);
     }
     Ok(())
 }
@@ -302,6 +305,131 @@ pub struct ConversationLocks {
     locks: Mutex<LockMap>,
     /// Oldest first.
     forgotten: Mutex<VecDeque<(Platform, String)>>,
+    /// The batch waiting in each conversation of a mention-free channel (see
+    /// [`ConversationLocks::lock_or_batch`]); each holds a `Batch<T, N>` of
+    /// the platform's own types. An entry exists only while a batch waits.
+    batches: Mutex<HashMap<(Platform, String), Arc<dyn Any + Send + Sync>>>,
+}
+
+/// Messages that arrived in one conversation while a run was going, in
+/// order, and the one queued note that counts them.
+struct Batch<T, N> {
+    items: Mutex<Vec<T>>,
+    /// The note and the count it shows. Held while the note is posted or
+    /// edited, so edits land in order, each shows the number waiting when
+    /// it is made (one that would show the same number is skipped), and
+    /// the note is never edited after the batch took it.
+    note: tokio::sync::Mutex<(Option<N>, usize)>,
+}
+
+impl<T, N: Clone> Batch<T, N> {
+    /// Edits the note to the number waiting now, if that changed. The
+    /// count is read under the note lock, so the last edit shows the last
+    /// count; a batch that already started (count 0) is not edited.
+    async fn show_count<E, EF>(&self, note: &mut (Option<N>, usize), edit: &E)
+    where
+        E: Fn(N, usize) -> EF,
+        EF: Future<Output = ()>,
+    {
+        let count = self.items.lock().unwrap().len();
+        if count == 0 || count == note.1 {
+            return;
+        }
+        if let Some(handle) = note.0.clone() {
+            edit(handle, count).await;
+            note.1 = count;
+        }
+    }
+}
+
+/// What [`ConversationLocks::lock_or_batch`] made of a message.
+pub enum Batched<T, N> {
+    /// Run these messages (in order) as one task. `note` is the batch's
+    /// queued note, to remove now.
+    Run {
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        items: Vec<T>,
+        note: Option<N>,
+    },
+    /// Added to a batch that another message is waiting with; nothing more
+    /// to do for this one.
+    Joined,
+    /// [`MAX_WAITING`] messages already wait: say [`QUEUE_FULL_NOTE`].
+    Full,
+}
+
+/// The queued note of a batch of `count` messages. Echoes nothing.
+pub fn batch_note(count: usize) -> String {
+    if count == 1 {
+        QUEUED_NOTE.to_string()
+    } else {
+        format!(
+            "⏳ {count} messages queued behind the current run in this conversation; they start together as one task when that one ends."
+        )
+    }
+}
+
+/// The short notice when `new` in a batch dropped the messages before it.
+pub fn dropped_by_new_note(count: usize) -> String {
+    if count == 1 {
+        "1 earlier message was dropped: `new` came after it.".to_string()
+    } else {
+        format!("{count} earlier messages were dropped: `new` came after them.")
+    }
+}
+
+/// A batch made into one task by [`combine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Combined {
+    /// The messages after the last `new`, in order, joined by blank lines.
+    pub task: String,
+    /// A `new` in the batch: the conversation starts fresh with `task`
+    /// (or, when `task` is empty, is only reset).
+    pub reset: bool,
+    /// How many messages before that `new` were dropped.
+    pub dropped: usize,
+}
+
+/// Turns a batch into one task. Each message is kept as written (trimmed),
+/// separated by a blank line; an empty one is skipped. A message that is a
+/// reset ([`is_reset_for`]) drops everything before it; what follows `new`
+/// in a mention (`@bot new fix it`) starts the fresh task.
+pub fn combine<'a>(messages: impl IntoIterator<Item = (&'a str, bool)>) -> Combined {
+    let mut parts: Vec<String> = Vec::new();
+    let mut reset = false;
+    let mut dropped = 0;
+    for (text, mentions_bot) in messages {
+        let text = text.trim();
+        if is_reset_for(text, mentions_bot) {
+            dropped += parts.len();
+            parts.clear();
+            reset = true;
+            let rest = text[3..].trim();
+            if !rest.is_empty() {
+                parts.push(rest.to_string());
+            }
+        } else if !text.is_empty() {
+            parts.push(text.to_string());
+        }
+    }
+    Combined {
+        task: parts.join("\n\n"),
+        reset,
+        dropped,
+    }
+}
+
+impl Combined {
+    /// The text and mention flag to hand to [`decide_message`] so it decides
+    /// as for one message: `new <task>` with a mention resets, anything else
+    /// without one does not.
+    pub fn as_message(&self) -> (String, bool) {
+        if self.reset {
+            (format!("new {}", self.task), true)
+        } else {
+            (self.task.clone(), false)
+        }
+    }
 }
 
 /// How many reset conversations [`ConversationLocks`] keeps in memory; past
@@ -351,6 +479,91 @@ impl ConversationLocks {
             .lock()
             .unwrap()
             .contains(&(platform, id.to_string()))
+    }
+
+    /// Takes the conversation's lock for `item`, batching in a mention-free
+    /// channel: when a run holds the lock, the message joins the batch that
+    /// waits for it, or starts one. The first message of a batch posts the
+    /// note (`post(count)`), waits for the lock and then takes every message
+    /// that joined until it got the lock, so a batch is never split; a
+    /// message that joins edits the note to the new count (`edit`). At most
+    /// [`MAX_WAITING`] messages wait in one batch.
+    pub async fn lock_or_batch<T, N, P, PF, E, EF>(
+        &self,
+        platform: Platform,
+        id: &str,
+        item: T,
+        post: P,
+        edit: E,
+    ) -> Batched<T, N>
+    where
+        T: Send + 'static,
+        N: Clone + Send + 'static,
+        P: FnOnce(usize) -> PF,
+        PF: Future<Output = Option<N>>,
+        E: Fn(N, usize) -> EF,
+        EF: Future<Output = ()>,
+    {
+        let lock = self.for_conversation(platform, id);
+        if let Ok(guard) = lock.clone().try_lock_owned() {
+            return Batched::Run {
+                guard,
+                items: vec![item],
+                note: None,
+            };
+        }
+        let key = (platform, id.to_string());
+        let (batch, first) = {
+            let mut batches = self.batches.lock().unwrap();
+            match batches.get(&key).cloned() {
+                Some(open) => {
+                    let batch = open
+                        .downcast::<Batch<T, N>>()
+                        .expect("one batch type per platform");
+                    {
+                        let mut items = batch.items.lock().unwrap();
+                        if items.len() >= MAX_WAITING {
+                            return Batched::Full;
+                        }
+                        items.push(item);
+                    }
+                    (batch, false)
+                }
+                None => {
+                    let batch = Arc::new(Batch::<T, N> {
+                        items: Mutex::new(vec![item]),
+                        note: tokio::sync::Mutex::new((None, 0)),
+                    });
+                    batches.insert(key.clone(), batch.clone());
+                    (batch, true)
+                }
+            }
+        };
+        if !first {
+            let mut note = batch.note.lock().await;
+            batch.show_count(&mut note, &edit).await;
+            return Batched::Joined;
+        }
+        {
+            let mut note = batch.note.lock().await;
+            *note = (post(1).await, 1);
+            batch.show_count(&mut note, &edit).await;
+        }
+        let guard = lock.lock_owned().await;
+        let items = {
+            let mut batches = self.batches.lock().unwrap();
+            if batches.get(&key).is_some_and(|open| {
+                std::ptr::eq(
+                    Arc::as_ptr(open) as *const (),
+                    Arc::as_ptr(&batch) as *const (),
+                )
+            }) {
+                batches.remove(&key);
+            }
+            std::mem::take(&mut *batch.items.lock().unwrap())
+        };
+        let note = batch.note.lock().await.0.take();
+        Batched::Run { guard, items, note }
     }
 
     /// A run was saved for the conversation, or a later reset deleted its
@@ -693,6 +906,272 @@ mod tests {
         .await;
     }
 
+    /// What the fake chat saw: notes posted, note edits (count), in order.
+    #[derive(Default)]
+    struct Chat {
+        posted: Mutex<Vec<String>>,
+        edits: Mutex<Vec<usize>>,
+    }
+
+    fn batch_message(
+        locks: &Arc<ConversationLocks>,
+        chat: &Arc<Chat>,
+        id: &'static str,
+        text: &'static str,
+    ) -> tokio::task::JoinHandle<Option<(tokio::sync::OwnedMutexGuard<()>, Vec<&'static str>)>>
+    {
+        let (locks, chat) = (locks.clone(), chat.clone());
+        tokio::spawn(async move {
+            let chat2 = chat.clone();
+            match locks
+                .lock_or_batch(
+                    Platform::Slack,
+                    id,
+                    text,
+                    |count| async move {
+                        chat.posted.lock().unwrap().push(batch_note(count));
+                        Some("note-ts")
+                    },
+                    |_note: &str, count| {
+                        let chat = chat2.clone();
+                        async move { chat.edits.lock().unwrap().push(count) }
+                    },
+                )
+                .await
+            {
+                Batched::Run { guard, items, .. } => Some((guard, items)),
+                Batched::Joined => None,
+                Batched::Full => panic!("not full"),
+            }
+        })
+    }
+
+    async fn settle(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..100_000 {
+            if check() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    /// The end-to-end shape: one message runs, three arrive during it, the
+    /// run ends, and exactly one more job starts whose prompt is the three
+    /// messages in order.
+    #[tokio::test]
+    async fn three_messages_during_a_run_become_one_note_and_one_follow_on_job() {
+        let locks = Arc::new(ConversationLocks::default());
+        let chat = Arc::new(Chat::default());
+        let first = batch_message(&locks, &chat, "C1", "first").await.unwrap();
+        let (running, items) = first.unwrap();
+        assert_eq!(items, ["first"]);
+
+        let leader = batch_message(&locks, &chat, "C1", "one");
+        settle("the note", || chat.posted.lock().unwrap().len() == 1).await;
+        assert!(
+            batch_message(&locks, &chat, "C1", "two")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            batch_message(&locks, &chat, "C1", "three")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*chat.posted.lock().unwrap(), [QUEUED_NOTE]);
+        assert_eq!(*chat.edits.lock().unwrap(), [2, 3]);
+        assert!(batch_note(3).contains('3'));
+        assert!(!batch_note(3).contains("two"));
+
+        drop(running);
+        let (_guard, items) = leader.await.unwrap().unwrap();
+        assert_eq!(items, ["one", "two", "three"]);
+
+        let combined = combine(items.iter().map(|t| (*t, false)));
+        let route = TestRoute(PathBuf::from("/projects/example"));
+        let stored = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread-1".into(),
+        };
+        let (text, mentions) = combined.as_message();
+        let Decision::Run {
+            task, continuation, ..
+        } = decide_message(&route, &text, mentions, None, Some(&stored))
+        else {
+            panic!("a run");
+        };
+        let config: Config = toml::from_str(
+            "prompt_template = \"Template: {task}\"\n[discord]\nallowed_user_ids = [1]\n",
+        )
+        .unwrap();
+        let job = job_for(&config, &route, &task, continuation, Platform::Slack);
+        assert_eq!(job.prompt, "one\n\ntwo\n\nthree");
+        assert_eq!(job.continue_from.as_deref(), Some("thread-1"));
+        // The batch is gone: the next message runs at once.
+        assert!(locks.batches.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_batch_holds_at_most_max_waiting_and_a_failed_run_still_releases_it() {
+        let locks = Arc::new(ConversationLocks::default());
+        let chat = Arc::new(Chat::default());
+        let (running, _) = batch_message(&locks, &chat, "C2", "first")
+            .await
+            .unwrap()
+            .unwrap();
+        let leader = batch_message(&locks, &chat, "C2", "m0");
+        settle("the note", || chat.posted.lock().unwrap().len() == 1).await;
+        for _ in 1..MAX_WAITING {
+            assert!(
+                batch_message(&locks, &chat, "C2", "m")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let full = locks
+            .lock_or_batch(
+                Platform::Slack,
+                "C2",
+                "one too many",
+                |_| async { panic!("no second note") },
+                |_: &str, _| async { panic!("no edit for a refused message") },
+            )
+            .await;
+        assert!(matches!(full, Batched::Full));
+        // The first run fails: its handler returns early and drops the
+        // guard, as when it ends normally, and the batch runs.
+        drop(running);
+        let (_guard, items) = leader.await.unwrap().unwrap();
+        assert_eq!(items.len(), MAX_WAITING);
+    }
+
+    /// Joiners race the note: they push while the first message is still
+    /// posting it. Every edit shows the number waiting when it is made, no
+    /// edit repeats a number, and the last one shows all of them.
+    #[tokio::test]
+    async fn racing_joiners_leave_the_note_showing_the_number_waiting() {
+        let locks = Arc::new(ConversationLocks::default());
+        let (running, _) = match locks
+            .lock_or_batch(
+                Platform::Slack,
+                "C3",
+                0usize,
+                |_| async { None::<&str> },
+                |_, _| async {},
+            )
+            .await
+        {
+            Batched::Run { guard, items, .. } => (guard, items),
+            _ => panic!("free"),
+        };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let edits = Arc::new(Mutex::new(Vec::new()));
+        let spawn = |n: usize| {
+            let (locks, gate, edits) = (locks.clone(), gate.clone(), edits.clone());
+            tokio::spawn(async move {
+                let result = locks
+                    .lock_or_batch(
+                        Platform::Slack,
+                        "C3",
+                        n,
+                        |_| async move {
+                            gate.notified().await;
+                            Some("note")
+                        },
+                        |_: &str, count| {
+                            let edits = edits.clone();
+                            async move { edits.lock().unwrap().push(count) }
+                        },
+                    )
+                    .await;
+                match result {
+                    Batched::Run { guard, items, .. } => Some((guard, items)),
+                    _ => None,
+                }
+            })
+        };
+        let leader = spawn(1);
+        settle("the batch opens", || {
+            !locks.batches.lock().unwrap().is_empty()
+        })
+        .await;
+        let joiners: Vec<_> = (2..=MAX_WAITING).map(spawn).collect();
+        settle("all joined", || {
+            locks
+                .batches
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .and_then(|b| b.clone().downcast::<Batch<usize, &str>>().ok())
+                .is_some_and(|b| b.items.lock().unwrap().len() == MAX_WAITING)
+        })
+        .await;
+        gate.notify_one();
+        for joiner in joiners {
+            assert!(joiner.await.unwrap().is_none());
+        }
+        let shown = edits.lock().unwrap().clone();
+        assert_eq!(shown.last(), Some(&MAX_WAITING), "{shown:?}");
+        assert!(shown.windows(2).all(|w| w[0] < w[1]), "{shown:?}");
+        drop(running);
+        let (_guard, items) = leader.await.unwrap().unwrap();
+        assert_eq!(items, (1..=MAX_WAITING).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn new_in_a_batch_drops_what_came_before_and_mentions_count_like_the_rest() {
+        let combined = combine([
+            ("fix the build", false),
+            ("and the tests", true),
+            ("new", false),
+            ("look at the docs", false),
+            ("  ", false),
+            ("then the README", true),
+        ]);
+        assert_eq!(
+            combined,
+            Combined {
+                task: "look at the docs\n\nthen the README".into(),
+                reset: true,
+                dropped: 2,
+            }
+        );
+        assert!(!dropped_by_new_note(2).contains("fix"));
+        let route = TestRoute(PathBuf::from("/projects/example"));
+        let stored = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread-1".into(),
+        };
+        let (text, mentions) = combined.as_message();
+        assert_eq!(
+            decide_message(&route, &text, mentions, None, Some(&stored)),
+            Decision::Run {
+                task: "look at the docs\n\nthen the README".into(),
+                continuation: None,
+                reset: true,
+            }
+        );
+        // `new` last: only a reset. A sentence starting with "new" is a task.
+        let only = combine([("one", false), ("new", false)]);
+        assert_eq!(only.dropped, 1);
+        let (text, mentions) = only.as_message();
+        assert_eq!(
+            decide_message(&route, &text, mentions, None, Some(&stored)),
+            Decision::Reset
+        );
+        let sentence = combine([("one", false), ("new tests fail", false)]);
+        assert!(!sentence.reset);
+        assert_eq!(sentence.task, "one\n\nnew tests fail");
+        // A mention `new <task>` resets with its task.
+        let mention = combine([("one", false), ("new fix it", true)]);
+        assert_eq!((mention.task.as_str(), mention.reset), ("fix it", true));
+    }
+
     #[test]
     fn notes_render_as_status_suffixes() {
         assert_eq!(Notes::default().suffix(), "");
@@ -752,6 +1231,11 @@ mod tests {
         // with a task"), as today.
         let empty = Incoming::new(true, false, true, true, " ");
         assert_eq!(intake(empty, Some(false)), Ok(()));
+        // A `//` note stays a note with a mention, in every channel.
+        let note = Incoming::new(true, false, true, true, "// @bot see this, people");
+        for require in [Some(true), Some(false), None] {
+            assert_eq!(intake(note, require), Err(Ignore::Note), "{require:?}");
+        }
     }
 
     #[test]

@@ -569,8 +569,11 @@ failed requests are reported by status and path only.
   hourly cap*. It starts no agent run, posts nothing and changes nothing in the
   state store: it opens an existing file read-only (none is created, nothing is
   migrated, a running daemon may keep it open). Without one, when it cannot be
-  opened, or when its schema version differs from this build's, it says so and
-  prints which issues qualify only.
+  opened (it says why: the file does not exist, no permission, not a
+  database), or when its schema version differs from this build's, it says so
+  and prints which issues qualify only. A stored issue id that does not parse
+  is reported the way the daemon logs it. Like the daemon, it uses the stored
+  cutoff only to tell whether the watch has polled before.
   It does not need `DISCORD_TOKEN`.
 - **More big issues than the pages read.** When more issues qualify than five
   pages per ordering hold, those beyond stay undiscovered for as long as the
@@ -661,7 +664,22 @@ In a channel that exists only to talk to the bot, typing `@bot` every time is
 friction. Set `require_mention = false` on the channel, and every ordinary
 message from an allowed user there, and in its threads and forum posts, is a
 task, exactly as if it had mentioned the bot: the same conversation, `fresh`,
-queueing and one run at a time per conversation.
+and one run at a time per conversation.
+
+**Several messages in a row become one task.** Messages that arrive while a
+run is going in the conversation (mentions included) are collected, and when
+the run ends they go to the agent together as one follow-up: one run, the
+messages in order, each as written, separated by blank lines. They get one
+queued note, which counts how many are waiting (it never repeats what you
+wrote) and goes away when the batch starts. A bare `new` in the batch resets
+the conversation at that point: the messages before it are dropped (one short
+notice says how many) and the ones after it start the fresh conversation. A
+batch holds at most 10 messages; a further one is not queued and gets a short
+reply saying so. A batch of two or more continues the conversation's stored run,
+even if one of its messages was a Discord reply to an older bot message, and
+`unregister` inside such a batch is task text, not a command. A batch still
+waiting is lost if the daemon stops. In channels that need a mention nothing
+changes: each mention is its own run and queues behind the one before.
 
 ```toml
 [[discord.channels]]
@@ -687,19 +705,28 @@ intents the bot asks for.
 **What is ignored, silently.** Messages from users not on the allowlist and
 from bots or apps (as before); system messages (joins, pins, thread-created
 notices, edits and other Slack subtypes: only ordinary messages and replies
-count); messages with no text; and **messages that start with `//`**, so you can
-leave a note in the channel that is not for the bot. On Discord, in every
-channel, also messages a person did not type there: crossposts from a followed
-announcement channel, webhook and application messages, interaction responses
-and forwarded messages.
+count); messages with no text; and **messages that start with `//`**, also when
+they mention the bot (in any channel), so you can leave a note in the channel
+that is not for the bot. On Discord, in every channel, also messages a person
+did not type there: crossposts from a followed announcement channel, webhook
+and application messages, interaction responses and forwarded messages.
+
+On Slack, a message with a file or screenshot attached (a `files` array, with
+or without the subtype `file_share`) is a task like any other, with its text;
+one with a file and no text is ignored like an empty message. Attachments are
+counted, never downloaded or read: the task gets one extra line saying how
+many were attached and that the bot cannot see them, so the agent can ask. A
+thread reply that is also sent to the channel (subtype `thread_broadcast`) is a
+message in its thread, handled once.
 
 On Slack, a message that another app posts with an allowlisted user's own user
 token carries that user's id and no app marker the bot can rely on; such a
 message is treated as the user's.
 
-**Queue limit.** At most 10 messages wait behind a running run in one
-conversation (with or without a mention); a further one is not queued and gets
-a short reply saying so.
+**Queue limit.** In a channel that needs a mention, at most 10 messages wait
+behind a running run in one conversation. In a mention-free channel a batch
+holds at most 10 messages, the one that opened it and nine more. A
+further message is not queued and gets a short reply saying so.
 
 **Command words.** A sentence that merely begins with a command word does not
 trigger it. Without a mention, `new` resets only when it is the whole message,
@@ -768,8 +795,10 @@ event pages):
    `require_mention = false`), set `require_mention = false` and restart
    agent-bots.
 
-Without those events and scopes, mentions keep working as before and plain
-messages simply never arrive. A mention arrives twice, as `app_mention` and as
+Without those events and scopes, plain messages never arrive, and in a channel
+with `require_mention = false` the bot is silent, mentions included (it acts
+only on message events there). Channels that need a mention keep working as
+before. A mention arrives twice, as `app_mention` and as
 a message event. In a channel with `require_mention = false` the bot acts on the
 message event only (it carries the same text, mention included); elsewhere on
 the `app_mention` only. Slack's own redeliveries are dropped by event id and by
