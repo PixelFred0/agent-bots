@@ -1948,7 +1948,9 @@ mod tests {
                         },
                     )
                     .unwrap(),
-                "new" => store.clear_conversation(PLATFORM, "11").unwrap(),
+                "new" => {
+                    store.clear_conversation(PLATFORM, "11").unwrap();
+                }
                 "other run" => store
                     .set_conversation(
                         PLATFORM,

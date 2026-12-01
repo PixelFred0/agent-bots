@@ -15,7 +15,7 @@ use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 use crate::config::{ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind};
-use crate::conversation::{self, Decision, Platform, clock, decide, is_reset, one_line};
+use crate::conversation::{self, Decision, Notes, Platform, clock, decide, is_reset, one_line};
 pub use crate::conversation::{ConversationLocks, project_name};
 use crate::executor::{Executors, Job, Progress};
 use crate::followup;
@@ -103,22 +103,29 @@ struct Handler {
 }
 
 impl Handler {
-    async fn clear(&self, channel: u64) -> anyhow::Result<()> {
+    /// Forgets the channel's run: `Ok(true)` when one was stored. When the
+    /// store fails, the run is ignored for this process's lifetime.
+    async fn clear(&self, channel: u64) -> anyhow::Result<bool> {
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             store.clear_conversation(Platform::Discord.store_name(), &channel.to_string())
         })
-        .await?
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|cleared| cleared);
+        if let Err(err) = &result {
+            eprintln!("discord: could not reset conversation {channel}: {err:#}");
+            self.conversations
+                .forget(Platform::Discord, &channel.to_string());
+        }
+        result
     }
 
-    async fn remember(
-        &self,
-        channel: u64,
-        run: Conversation,
-        project: std::path::PathBuf,
-    ) -> anyhow::Result<()> {
+    /// Saves the channel's run; returns whether it was saved. A failure is
+    /// logged and does not stop the run (the answer says it was not saved).
+    async fn remember(&self, channel: u64, run: Conversation, project: std::path::PathBuf) -> bool {
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             store.set_conversation(
                 Platform::Discord.store_name(),
                 &channel.to_string(),
@@ -126,7 +133,20 @@ impl Handler {
                 &project,
             )
         })
-        .await?
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|saved| saved);
+        match result {
+            Ok(()) => {
+                self.conversations
+                    .saved(Platform::Discord, &channel.to_string());
+                true
+            }
+            Err(err) => {
+                eprintln!("discord: could not save conversation {channel}: {err:#}");
+                false
+            }
+        }
     }
 
     /// A channel without a route: maybe register it, maybe ask. Returns the
@@ -256,7 +276,14 @@ impl EventHandler for Handler {
         let channel = msg.channel_id.get();
         // Serializes registering a channel too, not only its runs.
         let lock = self.conversations.for_key(channel);
-        let _guard = lock.lock().await;
+        let (_guard, queued) =
+            conversation::lock_or_queue(&lock, || send_one(&ctx, &msg, conversation::QUEUED_NOTE))
+                .await;
+        if let Some(note) = queued
+            && let Err(err) = note.delete(&ctx.http).await
+        {
+            eprintln!("discord: could not remove the queued note: {err}");
+        }
         let task = strip_mention(&msg.content, bot_id.get());
         let routed = self.config.discord.route(channel).is_some()
             || self.registered.lock().unwrap().contains_key(&channel);
@@ -361,19 +388,34 @@ impl EventHandler for Handler {
                 } else {
                     parent.content.clone()
                 };
-                let Some(found) = continuation_in(&content) else {
-                    reply(
-                        &ctx,
-                        &msg,
-                        "To continue a run, reply to my status message or to the end of my answer. To start something new, mention me.",
-                    )
-                    .await;
-                    return;
-                };
-                Some(Conversation {
-                    executor: found.0,
-                    reference: found.1,
-                })
+                match replied_run(&content, route.conversation) {
+                    Ok(Some(run)) => {
+                        let (store, project) = (self.store.clone(), route.project.clone());
+                        let checked = tokio::task::spawn_blocking(move || {
+                            conversation::check_reply(&store, Platform::Discord, run, &project)
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|checked| checked);
+                        match checked {
+                            Ok(Ok(run)) => Some(run),
+                            Ok(Err(reason)) => {
+                                reply(&ctx, &msg, reason).await;
+                                return;
+                            }
+                            Err(err) => {
+                                eprintln!("discord: could not check a replied-to run: {err:#}");
+                                reply(&ctx, &msg, "Cannot check that run; see the bot's log. Send @bot new <task> to start fresh.").await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => None,
+                    Err(reason) => {
+                        reply(&ctx, &msg, reason).await;
+                        return;
+                    }
+                }
             }
             _ => None,
         };
@@ -381,21 +423,26 @@ impl EventHandler for Handler {
         // Reset must work even when the stored row is invalid.
         let reset = is_reset(&task);
         let store = self.store.clone();
-        let stored =
-            if reset || follow_up.is_some() || route.conversation == ConversationMode::Fresh {
-                Ok(None)
-            } else {
-                let project = route.project.clone();
-                tokio::task::spawn_blocking(move || {
-                    store.conversation(
-                        Platform::Discord.store_name(),
-                        &channel.to_string(),
-                        &project,
-                    )
-                })
-                .await
-                .unwrap()
-            };
+        let stored = if reset
+            || follow_up.is_some()
+            || route.conversation == ConversationMode::Fresh
+            || self
+                .conversations
+                .is_forgotten(Platform::Discord, &channel.to_string())
+        {
+            Ok(None)
+        } else {
+            let project = route.project.clone();
+            tokio::task::spawn_blocking(move || {
+                store.conversation(
+                    Platform::Discord.store_name(),
+                    &channel.to_string(),
+                    &project,
+                )
+            })
+            .await
+            .unwrap()
+        };
         let stored = match stored {
             Ok(stored) => stored,
             Err(err) => {
@@ -416,16 +463,11 @@ impl EventHandler for Handler {
                 reset,
             } => (task, continuation, reset),
             Decision::Reset => {
-                if let Err(err) = self.clear(channel).await {
-                    reply(&ctx, &msg, &format!("Cannot reset conversation: {err}")).await;
-                } else {
-                    reply(
-                        &ctx,
-                        &msg,
-                        "Conversation forgotten. Mention me with a task to start a new run.",
-                    )
-                    .await;
-                }
+                let text = match self.clear(channel).await {
+                    Ok(_) => "Conversation forgotten. Mention me with a task to start a new run.",
+                    Err(_) => conversation::FORGOTTEN_NOT_SAVED,
+                };
+                reply(&ctx, &msg, text).await;
                 return;
             }
             Decision::Refuse(reason) => {
@@ -433,9 +475,15 @@ impl EventHandler for Handler {
                 return;
             }
         };
-        if clear && let Err(err) = self.clear(channel).await {
-            reply(&ctx, &msg, &format!("Cannot reset conversation: {err}")).await;
-            return;
+        let mut notes = Notes::default();
+        if clear {
+            match self.clear(channel).await {
+                Ok(existed) => notes.new_conversation = existed,
+                Err(_) => {
+                    notes.new_conversation = true;
+                    notes.not_saved = true;
+                }
+            }
         }
         let kind = route.executor;
 
@@ -444,21 +492,24 @@ impl EventHandler for Handler {
             return;
         };
 
+        // The reference the store holds for this channel; a write is needed
+        // only when a run changes it (a reply that names another run does).
+        let mut saved = stored
+            .filter(|stored| follow_up.as_ref() == Some(stored))
+            .map(|stored| stored.reference);
         let job = job_for(&self.config, route, &task, follow_up);
-        if let Some(reference) = job.continue_from.as_ref()
-            && let Err(err) = self
-                .remember(
-                    channel,
-                    Conversation {
-                        executor: kind,
-                        reference: reference.clone(),
-                    },
-                    route.project.clone(),
-                )
-                .await
+        if let Some(reference) = job.continue_from.clone()
+            && saved.as_deref() != Some(reference.as_str())
         {
-            reply(&ctx, &msg, &format!("Could not save conversation: {err}")).await;
-            return;
+            let run = Conversation {
+                executor: kind,
+                reference: reference.clone(),
+            };
+            if self.remember(channel, run, route.project.clone()).await {
+                saved = Some(reference);
+            } else {
+                notes.not_saved = true;
+            }
         }
         let project_name = project_name(&job.project);
 
@@ -491,7 +542,7 @@ impl EventHandler for Handler {
 
         let mut shown = status_line(&Progress::default(), None);
         let status = send_one(&ctx, &msg, &shown).await;
-        let (progress_tx, progress_rx) = watch::channel(Progress::default());
+        let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
         let _typing = msg.channel_id.start_typing(&ctx.http);
 
         let run = executor.run(&job, &progress_tx);
@@ -501,6 +552,21 @@ impl EventHandler for Handler {
         let result = loop {
             tokio::select! {
                 result = &mut run => break result,
+                Ok(()) = progress_rx.changed() => {
+                    // Saved as soon as the executor knows it, so a restart
+                    // during the run does not lose the conversation.
+                    let reference = progress_rx.borrow().reference.clone();
+                    if let Some(reference) = reference.filter(|r| valid_reference(r))
+                        && saved.as_deref() != Some(reference.as_str())
+                    {
+                        let run = Conversation { executor: kind, reference: reference.clone() };
+                        if self.remember(channel, run, route.project.clone()).await {
+                            saved = Some(reference);
+                        } else {
+                            notes.not_saved = true;
+                        }
+                    }
+                }
                 _ = tick.tick() => {
                     let text = status_line(&progress_rx.borrow(), None);
                     if text != shown {
@@ -527,13 +593,15 @@ impl EventHandler for Handler {
         let succeeded = result.is_ok();
         let (answer, reference) = match result {
             Ok(out) => {
-                if let Some(reference) = out.reference.as_ref().filter(|r| valid_reference(r)) {
+                if let Some(reference) = out.reference.as_ref().filter(|r| valid_reference(r))
+                    && saved.as_deref() != Some(reference.as_str())
+                {
                     let run = Conversation {
                         executor: kind,
                         reference: reference.clone(),
                     };
-                    if let Err(err) = self.remember(channel, run, route.project.clone()).await {
-                        reply(&ctx, &msg, &format!("Could not save conversation: {err}")).await;
+                    if !self.remember(channel, run, route.project.clone()).await {
+                        notes.not_saved = true;
                     }
                 }
                 (
@@ -596,7 +664,7 @@ impl EventHandler for Handler {
         };
         let answer = defuse_bot_markers(&answer);
         let footer = followup::footer_with(
-            render_footer(kind, elapsed, &progress, reference.as_deref()),
+            render_footer(kind, elapsed, &progress, reference.as_deref()) + &notes.suffix(),
             part.as_deref(),
         );
         // New replies notify; the last chunk owns the trusted continuation footer.
@@ -731,6 +799,26 @@ pub fn split_message(text: &str, limit: usize) -> Vec<String> {
         };
         chunks.push(rest[..end].to_string());
         rest = &rest[next..];
+    }
+}
+
+/// What a reply to one of the bot's messages continues: the run the message
+/// names, else (a notice, a part of an answer without the footer) the
+/// conversation's stored run in a continuing channel; a fresh channel has
+/// nothing to fall back on.
+pub fn replied_run(
+    content: &str,
+    mode: ConversationMode,
+) -> Result<Option<Conversation>, &'static str> {
+    match continuation_in(content) {
+        Some((executor, reference)) => Ok(Some(Conversation {
+            executor,
+            reference,
+        })),
+        None if mode == ConversationMode::Continue => Ok(None),
+        None => Err(
+            "To continue a run, reply to my status message or to the end of my answer. To start something new, mention me.",
+        ),
     }
 }
 
@@ -1416,6 +1504,7 @@ mod tests {
             link: link.then(|| "https://app.t3.codes/threads/x/y".to_string()),
             latest: latest.map(Into::into),
             waiting_for_input: waiting,
+            reference: None,
         }
     }
 
@@ -1633,6 +1722,26 @@ mod tests {
             let failed = followup::failed_message("example", &progress, &body);
             assert_names_only(&failed, None);
         }
+    }
+
+    #[test]
+    fn a_reply_without_a_run_falls_back_to_the_conversation_only_when_continuing() {
+        let notice = "Conversation forgotten. Mention me with a task to start a new run.";
+        let middle_chunk = "first part of a long answer, no footer here";
+        for content in [notice, middle_chunk, ""] {
+            assert_eq!(replied_run(content, ConversationMode::Continue), Ok(None));
+            assert!(replied_run(content, ConversationMode::Fresh).is_err());
+        }
+        let answer = "done\n\n-# t3 `thread-1` · 0:03";
+        let named = Some(Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread-1".into(),
+        });
+        assert_eq!(
+            replied_run(answer, ConversationMode::Continue),
+            Ok(named.clone())
+        );
+        assert_eq!(replied_run(answer, ConversationMode::Fresh), Ok(named));
     }
 
     #[test]

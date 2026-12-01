@@ -54,6 +54,11 @@ pub struct Progress {
     pub latest: Option<String>,
     /// The agent is blocked on an approval or a question.
     pub waiting_for_input: bool,
+    /// The run's reference (as in `RunOutput::reference`) as soon as the
+    /// executor knows it, so the conversation can be saved before the run
+    /// ends. The T3 executor knows its thread id at once; the Claude
+    /// executor learns its session id only from the final answer.
+    pub reference: Option<String>,
 }
 
 pub type ProgressSender = tokio::sync::watch::Sender<Progress>;

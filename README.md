@@ -70,24 +70,44 @@ apply to threads and forum posts too.
 
 Send `@bot new <task>` to forget the current run and start a fresh one.
 The first word `new` is case-insensitive; `@bot new` alone just forgets it.
+When `new` dropped a stored run, the answer's last line says
+`started a new conversation`, so a message that merely begins with "New …"
+does not lose its context unnoticed.
 Set `conversation = "fresh"` on a channel to make each mention start a new
 run instead. The default is `conversation = "continue"`; threads inherit it.
 
 A Discord **Reply** to the bot's status message, final answer chunk, or a
 scheduled check-in continues the run named there and makes it the conversation's
 current run. Leave the reply ping **on** so Discord delivers the text.
-A reply naming a different executor is refused. If a stored run has disappeared
+A reply naming a different executor is refused, and so is a reply naming a run
+the bot remembers under another project (the channel's project changed, or the
+message came from another channel); `@bot new <task>` starts fresh there. A
+reply to a bot message that names no run (a notice, a middle part of a long
+answer) continues the conversation's current run in a `continue` channel and is
+refused in a `fresh` one. If a stored run has disappeared
 or continuation fails, the bot keeps the reference and asks you to send
 `@bot new <task>`.
 
 Messages in one conversation are handled in sequence, including in fresh mode.
-Different conversations can run in parallel.
+A message that has to wait gets a short "Queued behind the current run" note
+at once, removed when its own run starts. Different conversations can run in
+parallel.
+
+If the state file cannot be written, runs still go ahead: a continuation whose
+run did not change needs no write, a failed save is logged, and the answer's
+last line warns `could not save this conversation`. `@bot new` still works
+when the stored run cannot be deleted: the bot ignores it until it restarts.
+A T3 run is saved as soon as T3 names its thread, so a restart during the
+first run keeps the conversation (a `claude` session id is known only at the
+end of the run).
 
 **Local state:** conversation references are saved in SQLite at
 `~/Library/Application Support/agent-bots/state.db`, so they survive restarts.
 Override it with the top-level `state_path` config key; `~` is expanded.
-The daemon creates the containing folder with mode 0700 and the file with mode
-0600 at startup. The versioned schema currently stores the platform,
+When the containing folder does not exist, the daemon creates it with mode 0700;
+an existing folder keeps its permissions (a warning is logged when other users
+can read it). The file gets mode 0600 at startup. `state_path` may not sit
+directly in the home folder or a filesystem root. The versioned schema currently stores the platform,
 conversation ID, executor, reference and last update time, plus registered
 channels (channel ID, project path, executor, worktree) and pending
 registration questions. It does not store message text. Deleting a conversation with `new` does not delete the agent's
@@ -506,7 +526,9 @@ the same state table (platform `slack`):
 - A channel is one continuing conversation. A mention inside a Slack thread is
   its own conversation, keyed by channel and thread, and is answered in that
   thread. `@bot new <task>` resets; `conversation = "fresh"` starts a new run
-  for every mention. Messages in one conversation run one after another.
+  for every mention. Messages in one conversation run one after another; one
+  that has to wait is told it is queued. The notes about `new` and an
+  unwritable state file are the same as on Discord.
 - Slack has no "reply to the bot's message to continue that run": the run to
   continue comes only from the local state, never from message text.
 - While the run goes on there is one status message, updated about every six
@@ -622,12 +644,15 @@ as your user.
 - The task reaches `t3` / `claude` on stdin. No shell is involved, so shell
   metacharacters in a message are just text.
 - Replies are sent with all pings disabled, so agent output cannot ping
-  `@everyone` or other users. Agent output escapes subtext footer markers and
-  T3 thread URL markers (the slash after `threads`), including in errors, so
-  copied text cannot forge continuation metadata. The bot's own footer and
+  `@everyone` or other users. Agent output escapes the subtext footer marker
+  (`-# `) and the bot's own link form (`[open in T3](<`), including in errors,
+  so copied text cannot forge continuation metadata; ordinary T3 links in an
+  answer stay clickable, as the bot reads a run only from its own link form. The bot's own footer and
   header links remain usable for follow-ups.
 - The token comes from the `DISCORD_TOKEN` environment variable. The config
-  file rejects unknown keys, so a token pasted into it fails to load.
+  file rejects unknown keys, so a token pasted into it fails to load. Config
+  errors name the table, key and line, never a value from the file, so a
+  token pasted into the wrong field does not reach the log.
   The token is removed from the environment of `t3` / `claude`, so the agent,
   its tools and the project's scripts never see it.
 
