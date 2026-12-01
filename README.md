@@ -446,8 +446,9 @@ the same state table (platform `slack`):
 - An `@mention` of the bot from a user in `slack.allowed_user_ids`, in a channel
   listed under `[[slack.channels]]`, starts a run. Everything else (other users,
   other channels, other workspaces when `team_id` is set, messages from bots
-  including itself, edits and other message subtypes) is ignored without a
-  reply.
+  including itself, messages an app or workflow posted (they carry `bot_id`,
+  `bot_profile` or `app_id`, even when posted on a person's behalf), edits and
+  other message subtypes) is ignored without a reply.
 - A channel is one continuing conversation. A mention inside a Slack thread is
   its own conversation, keyed by channel and thread, and is answered in that
   thread. `@bot new <task>` resets; `conversation = "fresh"` starts a new run
@@ -459,7 +460,14 @@ the same state table (platform `slack`):
   words). When the run ends it is deleted and the answer is posted, split below
   3,500 characters, with a last line carrying executor, duration and the T3
   link. If deleting fails, the status shows its final state instead.
-- Slack may deliver an event more than once; each event id is acted on once.
+- Slack may deliver an event more than once. The bot remembers the ids of the
+  last 2,000 events it acted on and drops repeats among them; the list is kept
+  in memory only, so it is forgotten on restart.
+- Posts, updates and deletes keep to about one a second per channel (a
+  channel's threads share its pace). When Slack still answers with a rate
+  limit, the call is retried after the `Retry-After` it gives, up to four tries
+  and 90 seconds in all; a part of an answer that still fails is logged and the
+  remaining parts are posted.
 
 **Not on Slack yet:** follow-ups (`FOLLOW_UP_IN`; a Slack run's prompt does not
 offer them and a directive in its answer stays plain text), scheduled check-ins,
@@ -527,6 +535,8 @@ executor = "t3"
 - `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` are removed from the environment of
   every child process (`t3`, `claude`, `gh`), and are never written to the log,
   an error or a message. Errors name the API method and Slack's error code only.
+  Configuration errors name the key and the line, never the value, so a token
+  pasted into the file does not end up in the log.
 - Anyone who can read the Slack channel can read the answers, so use private
   channels.
 

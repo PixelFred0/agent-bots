@@ -295,22 +295,49 @@ fn default_timeout_secs() -> u64 {
     60 * 60
 }
 
+/// A TOML error as the key and line, without quoting the file: a token
+/// pasted into the config must not reach the log. Quoted values in the
+/// parser's message are blanked too.
+fn toml_error(text: &str, err: &toml::de::Error) -> anyhow::Error {
+    let line = err
+        .span()
+        .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+    let mut message = String::new();
+    let mut quoted = false;
+    for c in err.message().chars() {
+        if c == '"' {
+            quoted = !quoted;
+            message.push_str(if quoted { "\"…" } else { "" });
+            if !quoted {
+                message.push('"');
+            }
+        } else if !quoted {
+            message.push(c);
+        }
+    }
+    let message = message.lines().next().unwrap_or_default().to_string();
+    match line {
+        Some(line) => anyhow::anyhow!("line {line}: {message}"),
+        None => anyhow::anyhow!("{message}"),
+    }
+}
+
 fn validate_slack(slack: &mut SlackConfig) -> anyhow::Result<()> {
     for user in &slack.allowed_user_ids {
         if !valid_slack_id(user, "UW") {
-            bail!("slack.allowed_user_ids: `{user}` is not a Slack user id (U… or W…)");
+            bail!("slack.allowed_user_ids: an entry is not a Slack user id (U… or W…)");
         }
     }
     if let Some(team) = &slack.team_id
         && !valid_slack_id(team, "TE")
     {
-        bail!("slack.team_id: `{team}` is not a Slack workspace id (T…)");
+        bail!("slack.team_id is not a Slack workspace id (T…)");
     }
     let mut seen = HashSet::new();
     for route in &mut slack.channels {
         let id = route.channel_id.clone();
         if !valid_slack_id(&id, "CG") {
-            bail!("slack channel `{id}` is not a Slack channel id (C… or G…)");
+            bail!("slack.channels: a channel_id is not a Slack channel id (C… or G…)");
         }
         if !seen.insert(id.clone()) {
             bail!("slack channel {id} is configured twice");
@@ -341,7 +368,7 @@ impl Config {
 
     /// Parses and validates. Project paths are expanded and must be existing folders.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let mut config: Config = toml::from_str(text)?;
+        let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
         config.state_path = expand_home(&config.state_path)?;
 
         if !config.prompt_template.contains(TASK_PLACEHOLDER) {
@@ -1188,5 +1215,31 @@ events = ["ci_failure"]
         ] {
             assert!(Config::parse(&with_slack(&body)).is_err(), "{why}");
         }
+    }
+
+    #[test]
+    fn config_errors_name_the_key_and_line_but_never_the_value() {
+        let secret = "xoxb-0000-EXAMPLE-SECRET";
+        for body in [
+            format!("[slack]\nbot_token = \"{secret}\""),
+            format!("[slack]\nallowed_user_ids = \"{secret}\""),
+            format!("[slack]\nallowed_user_ids = [\"{secret}\"]"),
+            format!("[slack]\nteam_id = \"{secret}\""),
+            format!("[slack]\n{}", slack_channel(secret, "")),
+            format!("[discord]\ntoken = \"{secret}\""),
+            format!("[sentry]\nauth_token = \"{secret}\""),
+            format!("[github]\ntoken = \"{secret}\""),
+            format!("token = \"{secret}\" junk"),
+        ] {
+            let err = Config::parse(&with_slack(&body)).unwrap_err();
+            let text = format!("{err:#} {err:?}");
+            assert!(!text.contains("SECRET"), "{text}");
+        }
+        let err = Config::parse(&with_slack("[slack]\nbot_token = \"x\"")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("bot_token") && text.contains("line "),
+            "{text}"
+        );
     }
 }

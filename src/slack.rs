@@ -173,6 +173,7 @@ pub enum Ignored {
     NotAnAppMention,
     Subtype,
     FromABot,
+    FromAnApp,
     Edited,
     WrongTeam,
     NotAllowlisted,
@@ -195,6 +196,8 @@ struct RawEvent {
     kind: Option<String>,
     subtype: Option<String>,
     bot_id: Option<String>,
+    bot_profile: Option<Value>,
+    app_id: Option<String>,
     edited: Option<Value>,
     user: Option<String>,
     text: Option<String>,
@@ -236,8 +239,14 @@ pub fn mention_from(
     if event.subtype.is_some() {
         return Err(Ignored::Subtype);
     }
-    if event.bot_id.is_some() {
+    // Slack marks messages posted by an app or bot with `bot_id` and
+    // `bot_profile`; `app_id` appears on messages an app posted, also on a
+    // user's behalf. None is on a message a person typed.
+    if event.bot_id.is_some() || event.bot_profile.is_some() {
         return Err(Ignored::FromABot);
+    }
+    if event.app_id.is_some() {
+        return Err(Ignored::FromAnApp);
     }
     if event.edited.is_some() {
         return Err(Ignored::Edited);
@@ -482,6 +491,34 @@ pub trait SlackApi: Send + Sync {
     async fn delete(&self, channel: &str, ts: &str) -> anyhow::Result<()>;
 }
 
+/// Slack answered HTTP 429; wait `retry_after` before calling again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimited {
+    pub method: String,
+    pub retry_after: Duration,
+}
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} rate limited; retry after {}s",
+            self.method,
+            self.retry_after.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// The wait Slack asked for, when `err` is a rate limit.
+pub fn retry_after(err: &anyhow::Error) -> Option<Duration> {
+    err.downcast_ref::<RateLimited>().map(|r| r.retry_after)
+}
+
+/// Used when a 429 carries no readable `Retry-After`.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(5);
+
 /// The real client. Errors name the method and Slack's error code only.
 pub struct WebApi {
     client: reqwest::Client,
@@ -517,6 +554,20 @@ impl WebApi {
             .await
             .map_err(|err| http::describe("POST", &path, &err))?;
         let status = response.status().as_u16();
+        if status == 429 {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_RETRY_AFTER);
+            return Err(RateLimited {
+                method: method.to_string(),
+                retry_after,
+            }
+            .into());
+        }
         let text = http::read_capped(response, MAX_RESPONSE_BYTES, "POST", &path).await?;
         if status != 200 {
             bail!("POST {path} returned HTTP {status}");
@@ -582,6 +633,124 @@ impl SlackApi for WebApi {
     }
 }
 
+/// Slack allows about one message a second per channel.
+const CHANNEL_INTERVAL: Duration = Duration::from_secs(1);
+/// A rate-limited call is tried at most this often ...
+const MAX_ATTEMPTS: u32 = 4;
+/// ... and waits at most this long in all.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(90);
+
+/// Time, so tests can run the pacing without sleeping.
+#[async_trait]
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Duration;
+    async fn sleep(&self, duration: Duration);
+}
+
+pub struct TokioClock(Instant);
+
+impl Default for TokioClock {
+    fn default() -> Self {
+        Self(Instant::now())
+    }
+}
+
+#[async_trait]
+impl Clock for TokioClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    async fn sleep(&self, duration: Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+/// Posts, updates and deletes paced per channel (threads and status edits
+/// share their channel's pace), and a rate-limited call retried after the
+/// `Retry-After` Slack gave, a bounded number of times.
+pub struct Paced {
+    inner: Arc<dyn SlackApi>,
+    clock: Arc<dyn Clock>,
+    /// Per channel: the earliest time the next call may go out.
+    next: Mutex<std::collections::HashMap<String, Duration>>,
+}
+
+impl Paced {
+    pub fn new(inner: Arc<dyn SlackApi>, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            inner,
+            clock,
+            next: Mutex::new(Default::default()),
+        }
+    }
+
+    /// Reserves the channel's next slot at least `gap` from now and waits for it.
+    async fn wait_turn(&self, channel: &str, gap: Duration) {
+        let now = self.clock.now();
+        let slot = {
+            let mut next = self.next.lock().unwrap();
+            let earliest = next.get(channel).copied().unwrap_or_default();
+            let slot = earliest.max(now + gap);
+            next.insert(channel.to_string(), slot + CHANNEL_INTERVAL);
+            slot
+        };
+        if slot > now {
+            self.clock.sleep(slot - now).await;
+        }
+    }
+
+    async fn paced<T, F, Fut>(&self, channel: &str, call: F) -> anyhow::Result<T>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: std::future::Future<Output = anyhow::Result<T>> + Send,
+        T: Send,
+    {
+        let mut waited = Duration::ZERO;
+        let mut gap = Duration::ZERO;
+        let mut attempt = 1;
+        loop {
+            self.wait_turn(channel, gap).await;
+            match call().await {
+                Err(err) if attempt < MAX_ATTEMPTS => {
+                    let Some(wait) = retry_after(&err) else {
+                        return Err(err);
+                    };
+                    if waited + wait > MAX_RETRY_WAIT {
+                        return Err(err);
+                    }
+                    eprintln!("slack: {err}");
+                    waited += wait;
+                    gap = wait;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SlackApi for Paced {
+    async fn open_connection(&self) -> anyhow::Result<String> {
+        self.inner.open_connection().await
+    }
+    async fn bot_user_id(&self) -> anyhow::Result<String> {
+        self.inner.bot_user_id().await
+    }
+    async fn post(&self, body: Value) -> anyhow::Result<String> {
+        let channel = body["channel"].as_str().unwrap_or_default().to_string();
+        self.paced(&channel, || self.inner.post(body.clone())).await
+    }
+    async fn update(&self, body: Value) -> anyhow::Result<()> {
+        let channel = body["channel"].as_str().unwrap_or_default().to_string();
+        self.paced(&channel, || self.inner.update(body.clone()))
+            .await
+    }
+    async fn delete(&self, channel: &str, ts: &str) -> anyhow::Result<()> {
+        self.paced(channel, || self.inner.delete(channel, ts)).await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Socket Mode loop
 // ---------------------------------------------------------------------------
@@ -637,8 +806,12 @@ pub trait MentionHandler: Send + Sync + 'static {
 enum SessionEnd {
     /// Slack asked for a new connection.
     Refresh,
-    /// Closed or failed; `hello` tells whether it had been working.
-    Lost { hello: bool },
+    /// Closed or failed; `hello` tells whether it had been working, and
+    /// `retry_after` is a wait Slack asked for.
+    Lost {
+        hello: bool,
+        retry_after: Option<Duration>,
+    },
 }
 
 /// The wait before reconnect attempt `attempt` (1 = first after a loss):
@@ -648,6 +821,29 @@ pub fn backoff(attempt: u32, base: Duration, max: Duration, jitter: f64) -> Dura
     let doubled = base.saturating_mul(1u32 << attempt.saturating_sub(1).min(16));
     let delay = doubled.min(max);
     (delay + delay.mul_f64(jitter.clamp(0.0, 1.0) / 2.0)).min(max)
+}
+
+/// The wait before the next connection: none after a refresh, else the
+/// backoff, but never shorter than a `Retry-After` from Slack (capped at
+/// [`MAX_RETRY_WAIT`]).
+fn reconnect_delay(
+    end: SessionEnd,
+    failures: &mut u32,
+    base: Duration,
+    max: Duration,
+    jitter: f64,
+) -> Duration {
+    match end {
+        SessionEnd::Refresh => {
+            *failures = 0;
+            Duration::ZERO
+        }
+        SessionEnd::Lost { hello, retry_after } => {
+            *failures = if hello { 1 } else { failures.saturating_add(1) };
+            let delay = backoff(*failures, base, max, jitter);
+            retry_after.map_or(delay, |wait| delay.max(wait.min(MAX_RETRY_WAIT)))
+        }
+    }
 }
 
 fn jitter() -> f64 {
@@ -677,19 +873,19 @@ impl SocketMode {
                 Ok(ws) => self.session(ws).await,
                 Err(err) => {
                     eprintln!("slack: {err:#}");
-                    SessionEnd::Lost { hello: false }
+                    SessionEnd::Lost {
+                        hello: false,
+                        retry_after: retry_after(&err),
+                    }
                 }
             };
-            let delay = match end {
-                SessionEnd::Refresh => {
-                    failures = 0;
-                    Duration::ZERO
-                }
-                SessionEnd::Lost { hello } => {
-                    failures = if hello { 1 } else { failures.saturating_add(1) };
-                    backoff(failures, self.backoff_base, self.backoff_max, jitter())
-                }
-            };
+            let delay = reconnect_delay(
+                end,
+                &mut failures,
+                self.backoff_base,
+                self.backoff_max,
+                jitter(),
+            );
             if !delay.is_zero() {
                 eprintln!("slack: reconnecting in {}s", delay.as_secs());
             }
@@ -710,7 +906,10 @@ impl SocketMode {
                 Some(Ok(WsMessage::Text(text))) => text,
                 Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
                     eprintln!("slack: socket closed");
-                    return SessionEnd::Lost { hello };
+                    return SessionEnd::Lost {
+                        hello,
+                        retry_after: None,
+                    };
                 }
                 // Pings are answered by tungstenite on the next read.
                 Some(Ok(_)) => continue,
@@ -733,7 +932,10 @@ impl SocketMode {
                     // Acknowledge first: Slack wants it within seconds, a run
                     // takes minutes.
                     if ws.send(WsMessage::Text(ack(&envelope_id))).await.is_err() {
-                        return SessionEnd::Lost { hello };
+                        return SessionEnd::Lost {
+                            hello,
+                            retry_after: None,
+                        };
                     }
                     self.dispatch(&kind, &payload);
                 }
@@ -983,8 +1185,17 @@ impl MentionHandler for SlackBot {
             }
         };
         let footer = render_footer(kind, elapsed, &progress);
-        for message in answer_messages(&answer, &footer, MESSAGE_LIMIT) {
-            self.say(&mention, &message).await;
+        let messages = answer_messages(&answer, &footer, MESSAGE_LIMIT);
+        let count = messages.len();
+        for (i, message) in messages.iter().enumerate() {
+            if self.say(&mention, message).await.is_none() {
+                // The rest is still tried: a lost middle part beats a lost end.
+                eprintln!(
+                    "slack: part {} of {count} of the answer in {} was lost",
+                    i + 1,
+                    mention.channel
+                );
+            }
         }
     }
 }
@@ -1043,12 +1254,16 @@ impl Source for SlackSource {
             "slack: watching {} channel(s) as {bot_user}",
             slack.channels.len()
         );
+        let paced = Arc::new(Paced::new(
+            self.api.clone(),
+            Arc::new(TokioClock::default()),
+        ));
         let bot = SlackBot {
             config: self.config.clone(),
             executors: self.executors,
             store: self.store,
             locks: self.locks,
-            api: self.api.clone(),
+            api: paced,
         };
         SocketMode {
             api: self.api,
@@ -1221,6 +1436,19 @@ mod tests {
         assert_eq!(
             with("bot_id", json!("B0EXAMPLE01")).err(),
             Some(Ignored::FromABot)
+        );
+        // Posted by an app or workflow, even with an allowlisted `user`.
+        assert_eq!(
+            with(
+                "bot_profile",
+                json!({"id": "B0EXAMPLE01", "app_id": "A0EXAMPLE02"})
+            )
+            .err(),
+            Some(Ignored::FromABot)
+        );
+        assert_eq!(
+            with("app_id", json!("A0EXAMPLE02")).err(),
+            Some(Ignored::FromAnApp)
         );
         assert_eq!(
             with("subtype", json!("bot_message")).err(),
@@ -1507,6 +1735,30 @@ mod tests {
         posts: Mutex<Vec<Value>>,
         updates: Mutex<Vec<Value>>,
         deletes: Mutex<Vec<String>>,
+        /// Post attempts (accepted or not), with the fake clock's time.
+        attempts: Mutex<Vec<(Duration, String)>>,
+        clock: Mutex<Option<Arc<FakeClock>>>,
+        /// Reject the post attempt with this index (0-based) with a 429.
+        limit_attempt: Mutex<Option<(usize, Duration)>>,
+        fail_delete: std::sync::atomic::AtomicBool,
+    }
+
+    /// Time that moves only when someone sleeps.
+    #[derive(Default)]
+    struct FakeClock {
+        now: Mutex<Duration>,
+        sleeps: Mutex<Vec<Duration>>,
+    }
+
+    #[async_trait]
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            *self.now.lock().unwrap()
+        }
+        async fn sleep(&self, duration: Duration) {
+            *self.now.lock().unwrap() += duration;
+            self.sleeps.lock().unwrap().push(duration);
+        }
     }
 
     impl FakeApi {
@@ -1527,6 +1779,27 @@ mod tests {
             Ok(BOT.into())
         }
         async fn post(&self, body: Value) -> anyhow::Result<String> {
+            let now = self
+                .clock
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|c| c.now())
+                .unwrap_or_default();
+            let index = {
+                let mut attempts = self.attempts.lock().unwrap();
+                attempts.push((now, body["text"].as_str().unwrap_or_default().to_string()));
+                attempts.len() - 1
+            };
+            if let Some((limited, wait)) = *self.limit_attempt.lock().unwrap()
+                && limited == index
+            {
+                return Err(RateLimited {
+                    method: "chat.postMessage".into(),
+                    retry_after: wait,
+                }
+                .into());
+            }
             let mut posts = self.posts.lock().unwrap();
             posts.push(body);
             Ok(format!("1700000000.{:06}", posts.len()))
@@ -1536,6 +1809,9 @@ mod tests {
             Ok(())
         }
         async fn delete(&self, _channel: &str, ts: &str) -> anyhow::Result<()> {
+            if self.fail_delete.load(Ordering::SeqCst) {
+                anyhow::bail!("chat.delete failed: cant_delete_message");
+            }
             self.deletes.lock().unwrap().push(ts.into());
             Ok(())
         }
@@ -1965,5 +2241,231 @@ mod tests {
         // ... and `new` still resets it.
         bot.handle(mention("1.3", "new task")).await;
         assert_eq!(executor.jobs.lock().unwrap()[1].continue_from, None);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_middle_chunk_waits_as_told_and_every_chunk_posts_in_order() {
+        let api = FakeApi::new(SOCKET_URL);
+        let clock = Arc::new(FakeClock::default());
+        *api.clock.lock().unwrap() = Some(clock.clone());
+        *api.limit_attempt.lock().unwrap() = Some((1, Duration::from_secs(7)));
+        let paced = Paced::new(api.clone(), clock.clone());
+        let footer = render_footer(ExecutorKind::T3, Duration::ZERO, &Progress::default());
+        let messages = answer_messages(&"word ".repeat(2000), &footer, MESSAGE_LIMIT);
+        assert_eq!(messages.len(), 3);
+        for message in &messages {
+            paced
+                .post(message_body(CHANNEL, message, None, None))
+                .await
+                .unwrap();
+        }
+        // A thread of the same channel shares its pace; another channel does not.
+        paced
+            .post(message_body(CHANNEL, "thread", Some("1.2"), None))
+            .await
+            .unwrap();
+        let before = clock.now();
+        paced
+            .post(message_body("C0EXAMPLE02", "other", None, None))
+            .await
+            .unwrap();
+        assert_eq!(clock.now(), before, "another channel does not wait");
+
+        let attempts = api.attempts.lock().unwrap().clone();
+        let times: Vec<u64> = attempts.iter().map(|(t, _)| t.as_secs()).collect();
+        // 0: first chunk; 1: second, rejected; 8: second again after 7s; 9: third; 10: thread.
+        assert_eq!(times, [0, 1, 8, 9, 10, 10]);
+        assert_eq!(attempts[1].1, attempts[2].1);
+        let posted: Vec<String> = api
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(posted[..3], messages[..]);
+        assert!(posted[2].ends_with(&footer));
+    }
+
+    #[tokio::test]
+    async fn a_call_still_rate_limited_after_the_bounded_retries_fails() {
+        struct AlwaysLimited;
+        #[async_trait]
+        impl SlackApi for AlwaysLimited {
+            async fn open_connection(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn bot_user_id(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn post(&self, _body: Value) -> anyhow::Result<String> {
+                Err(RateLimited {
+                    method: "chat.postMessage".into(),
+                    retry_after: Duration::from_secs(20),
+                }
+                .into())
+            }
+            async fn update(&self, _body: Value) -> anyhow::Result<()> {
+                Err(RateLimited {
+                    method: "chat.update".into(),
+                    retry_after: Duration::from_secs(120),
+                }
+                .into())
+            }
+            async fn delete(&self, _c: &str, _t: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let clock = Arc::new(FakeClock::default());
+        let paced = Paced::new(Arc::new(AlwaysLimited), clock.clone());
+        let err = paced
+            .post(message_body(CHANNEL, "x", None, None))
+            .await
+            .unwrap_err();
+        assert!(retry_after(&err).is_some());
+        assert!(clock.now() <= MAX_RETRY_WAIT, "waited {:?}", clock.now());
+        assert_eq!(
+            clock
+                .sleeps
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|d| d.as_secs() == 20)
+                .count(),
+            3
+        );
+        // A single wait beyond the cap is not waited at all.
+        let start = clock.now();
+        assert!(
+            paced
+                .update(message_body(CHANNEL, "x", None, Some("1.2")))
+                .await
+                .is_err()
+        );
+        assert!(clock.now() - start <= CHANNEL_INTERVAL);
+    }
+
+    #[test]
+    fn reconnecting_honours_retry_after_from_slack() {
+        let (base, max) = (Duration::from_secs(1), Duration::from_secs(60));
+        let mut failures = 0;
+        let lost = |retry_after| SessionEnd::Lost {
+            hello: false,
+            retry_after,
+        };
+        assert_eq!(
+            reconnect_delay(lost(None), &mut failures, base, max, 0.0),
+            base
+        );
+        assert_eq!(
+            reconnect_delay(
+                lost(Some(Duration::from_secs(30))),
+                &mut failures,
+                base,
+                max,
+                0.0
+            ),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            reconnect_delay(
+                lost(Some(Duration::from_secs(3600))),
+                &mut failures,
+                base,
+                max,
+                0.0
+            ),
+            MAX_RETRY_WAIT
+        );
+        assert_eq!(
+            reconnect_delay(SessionEnd::Refresh, &mut failures, base, max, 0.0),
+            Duration::ZERO
+        );
+        assert_eq!(failures, 0);
+    }
+
+    fn bot_with(api: Arc<FakeApi>, executor: Arc<dyn Executor>) -> SlackBot {
+        SlackBot {
+            config: Arc::new(bot_config(ConversationMode::Continue)),
+            executors: Arc::new(HashMap::from([(ExecutorKind::T3, executor)])),
+            store: Arc::new(Store::open_in_memory().unwrap()),
+            locks: Arc::new(ConversationLocks::default()),
+            api,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_status_that_cannot_be_deleted_shows_its_final_state_and_the_answer_still_posts() {
+        let api = FakeApi::new(SOCKET_URL);
+        api.fail_delete.store(true, Ordering::SeqCst);
+        let bot = bot_with(api.clone(), Arc::new(FakeExecutor::default()));
+        let config = slack_config(Some(TEAM), ConversationMode::Continue);
+        let mention = filter(&envelope("e", "Ev1", mention_event("task", "1.1")), &config).unwrap();
+        bot.handle(mention).await;
+        let updates = api.updates.lock().unwrap().clone();
+        let last = updates.last().expect("a final status edit");
+        assert_eq!(last["ts"], json!("1700000000.000001"));
+        assert!(
+            last["text"]
+                .as_str()
+                .unwrap()
+                .starts_with(":white_check_mark: `t3` finished"),
+            "{last}"
+        );
+        let posts = api.posts.lock().unwrap();
+        assert_eq!(posts.len(), 2);
+        assert!(posts[1]["text"].as_str().unwrap().starts_with("answer 1"));
+    }
+
+    /// Waits for `release` before answering.
+    #[derive(Default)]
+    struct SlowExecutor {
+        release: Notify,
+        started: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Executor for SlowExecutor {
+        async fn run(&self, _job: &Job, _progress: &ProgressSender) -> anyhow::Result<RunOutput> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            self.release.notified().await;
+            Ok(RunOutput {
+                reply: "late answer".into(),
+                reference: Some("ref-slow".into()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_that_drops_during_a_run_does_not_lose_the_answer() {
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(SlowExecutor::default());
+        let bot = Arc::new(bot_with(api.clone(), executor.clone()));
+        let (listener, connector, task) = start(api.clone(), bot).await;
+        let mut ws = accept(&listener).await;
+        send(&mut ws, json!({"type": "hello"})).await;
+        send(
+            &mut ws,
+            envelope("env-1", "Ev1", mention_event("task", "1.1")),
+        )
+        .await;
+        assert_eq!(next_text(&mut ws).await, ack("env-1"));
+        eventually("the run to start", || {
+            executor.started.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        drop(ws);
+        let _again = accept(&listener).await;
+        assert_eq!(connector.connects.load(Ordering::SeqCst), 2);
+        executor.release.notify_waiters();
+        eventually("the answer", || {
+            api.posts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p["text"].as_str().unwrap().starts_with("late answer"))
+        })
+        .await;
+        task.abort();
     }
 }
