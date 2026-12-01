@@ -1459,6 +1459,7 @@ mod tests {
         };
         let route = ChannelRoute {
             channel_id: 1002,
+            conversation: crate::config::ConversationMode::Continue,
             project: PathBuf::from("/code/my-app"),
             executor: ExecutorKind::Claude,
             worktree: None,
@@ -1525,6 +1526,7 @@ mod tests {
         };
         let route = ChannelRoute {
             channel_id: 1002,
+            conversation: crate::config::ConversationMode::Continue,
             project: PathBuf::from("/code/my-app"),
             executor: ExecutorKind::Claude,
             worktree: None,
