@@ -6,6 +6,7 @@ mod config;
 mod discord;
 mod executor;
 mod github;
+mod register;
 mod schedule;
 mod source;
 mod store;

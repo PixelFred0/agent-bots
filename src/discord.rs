@@ -16,6 +16,7 @@ use tokio::time::MissedTickBehavior;
 
 use crate::config::{ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind};
 use crate::executor::{Executors, Job, Progress};
+use crate::register::{self, Facts, Outcome, Unregister};
 use crate::source::Source;
 use crate::store::{Conversation, Store, valid_reference};
 
@@ -62,7 +63,14 @@ impl Source for DiscordSource {
     }
 
     async fn run(self: Box<Self>) -> anyhow::Result<()> {
+        let registered = self
+            .store
+            .registrations("discord")?
+            .iter()
+            .map(|r| (r.channel_id, register::route_of(r)))
+            .collect();
         let handler = Handler {
+            registered: Mutex::new(registered),
             config: self.config,
             executors: self.executors,
             bot_id: OnceLock::new(),
@@ -85,6 +93,8 @@ struct Handler {
     bot_id: OnceLock<UserId>,
     conversations: ConversationLocks,
     parents: Mutex<HashMap<u64, Option<u64>>>,
+    /// Channels that registered themselves, loaded from the store at startup.
+    registered: Mutex<HashMap<u64, ChannelRoute>>,
 }
 
 #[derive(Default)]
@@ -118,6 +128,89 @@ impl Handler {
             store.set_conversation("discord", &channel.to_string(), &run)
         })
         .await?
+    }
+
+    /// A channel without a route: maybe register it, maybe ask. Returns the
+    /// route when the message should run as the first one of the channel.
+    async fn unrouted(&self, ctx: &Ctx, msg: &Message, facts: Facts) -> Option<ChannelRoute> {
+        let store = self.store.clone();
+        let config = self.config.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            register::handle_unrouted(&facts, &config.discord, &store)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|outcome| outcome);
+        match outcome {
+            Ok(Outcome::Ignore) => None,
+            Ok(Outcome::Say(text)) => {
+                reply(ctx, msg, &text).await;
+                None
+            }
+            Ok(Outcome::Registered { route, say }) => {
+                eprintln!(
+                    "discord: registered channel {} for {}",
+                    route.channel_id,
+                    route.project.display()
+                );
+                self.registered
+                    .lock()
+                    .unwrap()
+                    .insert(route.channel_id, route);
+                reply(ctx, msg, &say).await;
+                None
+            }
+            Ok(Outcome::Start { route, say }) => {
+                eprintln!(
+                    "discord: registered channel {} for {}",
+                    route.channel_id,
+                    route.project.display()
+                );
+                self.registered
+                    .lock()
+                    .unwrap()
+                    .insert(route.channel_id, route.clone());
+                reply(ctx, msg, &say).await;
+                Some(route)
+            }
+            Err(err) => {
+                eprintln!(
+                    "discord: auto-register failed in {}: {err:#}",
+                    msg.channel_id
+                );
+                reply(
+                    ctx,
+                    msg,
+                    "Could not register this channel; see the bot's log.",
+                )
+                .await;
+                None
+            }
+        }
+    }
+
+    async fn unregister(&self, ctx: &Ctx, msg: &Message, route_channel: u64) {
+        let text = match register::unregister(&self.config.discord, route_channel) {
+            Unregister::InConfig => {
+                "This channel is set in the config file; remove its `[[discord.channels]]` block there.".to_string()
+            }
+            Unregister::Remove(id) => {
+                let store = self.store.clone();
+                match tokio::task::spawn_blocking(move || store.unregister_channel("discord", id))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|removed| removed)
+                {
+                    Ok(_) => {
+                        self.registered.lock().unwrap().remove(&id);
+                        eprintln!("discord: unregistered channel {id}");
+                        "Unregistered this channel. Mention me again to register it anew.".into()
+                    }
+                    Err(err) => format!("Could not unregister: {err}"),
+                }
+            }
+        };
+        reply(ctx, msg, &text).await;
     }
 }
 
@@ -214,10 +307,11 @@ impl EventHandler for Handler {
     async fn ready(&self, _ctx: Ctx, ready: Ready) {
         let _ = self.bot_id.set(ready.user.id);
         eprintln!(
-            "discord: connected as {} ({}), watching {} channel(s)",
+            "discord: connected as {} ({}), watching {} configured and {} registered channel(s)",
             ready.user.name,
             ready.user.id,
-            self.config.discord.channels.len()
+            self.config.discord.channels.len(),
+            self.registered.lock().unwrap().len()
         );
     }
 
@@ -234,46 +328,92 @@ impl EventHandler for Handler {
         {
             return;
         }
+        let mentions_bot = msg.mentions.iter().any(|user| user.id == bot_id);
+        if !mentions_bot {
+            return;
+        }
         let channel = msg.channel_id.get();
+        // Serializes registering a channel too, not only its runs.
+        let lock = self.conversations.for_key(channel);
+        let _guard = lock.lock().await;
+        let task = strip_mention(&msg.content, bot_id.get());
+        let routed = self.config.discord.route(channel).is_some()
+            || self.registered.lock().unwrap().contains_key(&channel);
         let cached = self.parents.lock().unwrap().get(&channel).copied();
-        let parent = if self.config.discord.route(channel).is_some() {
+        // A text channel without a route: (name, guild, category) for auto-register.
+        let mut unrouted_text = None;
+        let parent = if routed {
             None
         } else if let Some(parent) = cached {
             parent
         } else {
+            // Served from the gateway cache (GUILDS intent), else one HTTP lookup.
             let Ok(found) = msg.channel_id.to_channel(&ctx).await else {
                 return;
             };
-            let parent = found
-                .guild()
-                .filter(|c| {
-                    matches!(
-                        c.kind,
-                        ChannelType::PublicThread
-                            | ChannelType::PrivateThread
-                            | ChannelType::NewsThread
+            let found = found.guild();
+            let is_thread = found.as_ref().is_some_and(|c| {
+                matches!(
+                    c.kind,
+                    ChannelType::PublicThread
+                        | ChannelType::PrivateThread
+                        | ChannelType::NewsThread
+                )
+            });
+            if is_thread {
+                let parent = found.as_ref().and_then(|c| c.parent_id).map(|id| id.get());
+                self.parents.lock().unwrap().insert(channel, parent);
+                parent
+            } else {
+                // Not cached: a channel's name or category can change.
+                unrouted_text = found.filter(|c| c.kind == ChannelType::Text).map(|c| {
+                    (
+                        c.name.clone(),
+                        c.guild_id.get(),
+                        c.parent_id.map(|id| id.get()),
                     )
-                })
-                .and_then(|c| c.parent_id)
-                .map(|id| id.get());
-            self.parents.lock().unwrap().insert(channel, parent);
-            parent
+                });
+                None
+            }
         };
-        let mentions_bot = msg.mentions.iter().any(|user| user.id == bot_id);
-        let Some(route) = route_for(
+        let routed = route_for(
             &self.config.discord,
+            &self.registered.lock().unwrap(),
             msg.author.id.get(),
             msg.author.bot,
-            msg.channel_id.get(),
+            channel,
             mentions_bot,
             parent,
-        ) else {
-            return;
+        );
+        let route = match routed {
+            Some(route) => {
+                if register::is_unregister(&task) {
+                    self.unregister(&ctx, &msg, route.channel_id).await;
+                    return;
+                }
+                route
+            }
+            None => {
+                let Some((name, guild, category)) = unrouted_text else {
+                    return;
+                };
+                let facts = Facts {
+                    channel_id: channel,
+                    channel_name: Some(name),
+                    guild_id: Some(guild),
+                    category_id: category,
+                    allowlisted: true,
+                    author_is_bot: msg.author.bot,
+                    mentions_bot,
+                    text: task.clone(),
+                };
+                let Some(route) = self.unrouted(&ctx, &msg, facts).await else {
+                    return;
+                };
+                route
+            }
         };
-
-        let lock = self.conversations.for_key(channel);
-        let _guard = lock.lock().await;
-        let task = strip_mention(&msg.content, bot_id.get());
+        let route = &route;
         let follow_up = match msg.referenced_message.as_deref() {
             Some(parent) if parent.author.id == bot_id && !is_reset(&task) => {
                 let content = if parent.content.is_empty() {
@@ -572,21 +712,24 @@ pub fn project_name(project: &std::path::Path) -> String {
 ///
 /// Acts only on human messages that mention the bot, come from an allowlisted
 /// user and arrive in a configured channel. An empty allowlist allows nobody.
+///
+/// A channel in the config wins over a registration for the same id.
 pub fn route_for(
     config: &DiscordConfig,
+    registered: &HashMap<u64, ChannelRoute>,
     author_id: u64,
     author_is_bot: bool,
     channel_id: u64,
     mentions_bot: bool,
     parent_id: Option<u64>,
-) -> Option<&ChannelRoute> {
+) -> Option<ChannelRoute> {
     if author_is_bot || !mentions_bot || !config.allowed_user_ids.contains(&author_id) {
         return None;
     }
-    let route = config
-        .route(channel_id)
-        .or_else(|| parent_id.and_then(|id| config.route(id)))?;
-    Some(route)
+    let lookup = |id: u64| config.route(id).or_else(|| registered.get(&id));
+    lookup(channel_id)
+        .or_else(|| parent_id.and_then(lookup))
+        .cloned()
 }
 
 /// Removes every mention of the bot (`<@id>` and the older `<@!id>`) and trims.
@@ -837,6 +980,7 @@ mod tests {
                 executor: ExecutorKind::T3,
                 worktree: None,
             }],
+            auto_register: None,
         }
     }
 
@@ -1007,15 +1151,54 @@ mod tests {
     fn threads_inherit_only_a_configured_parent_and_keep_filters() {
         let config = discord(vec![1]);
         assert_eq!(
-            route_for(&config, 1, false, 11, true, Some(10))
+            route_for(&config, &HashMap::new(), 1, false, 11, true, Some(10))
                 .unwrap()
                 .channel_id,
             10
         );
-        assert!(route_for(&config, 1, false, 11, true, Some(12)).is_none());
-        assert!(route_for(&config, 1, false, 11, false, Some(10)).is_none());
-        assert!(route_for(&config, 2, false, 11, true, Some(10)).is_none());
-        assert!(route_for(&config, 1, true, 11, true, Some(10)).is_none());
+        assert!(route_for(&config, &HashMap::new(), 1, false, 11, true, Some(12)).is_none());
+        assert!(route_for(&config, &HashMap::new(), 1, false, 11, false, Some(10)).is_none());
+        assert!(route_for(&config, &HashMap::new(), 2, false, 11, true, Some(10)).is_none());
+        assert!(route_for(&config, &HashMap::new(), 1, true, 11, true, Some(10)).is_none());
+    }
+
+    #[test]
+    fn registrations_route_channels_and_threads_but_config_wins() {
+        let config = discord(vec![1]);
+        let registered_route = |id: u64| ChannelRoute {
+            channel_id: id,
+            conversation: ConversationMode::Continue,
+            project: PathBuf::from("/registered"),
+            executor: ExecutorKind::Claude,
+            worktree: None,
+        };
+        let registered: HashMap<u64, ChannelRoute> =
+            [(10, registered_route(10)), (20, registered_route(20))].into();
+        let route = route_for(&config, &registered, 1, false, 10, true, None).unwrap();
+        assert_eq!(route.project, PathBuf::from("/p"), "config wins");
+        assert_eq!(register::unregister(&config, 10), Unregister::InConfig);
+        let route = route_for(&config, &registered, 1, false, 20, true, None).unwrap();
+        assert_eq!(route.project, PathBuf::from("/registered"));
+        let thread = route_for(&config, &registered, 1, false, 21, true, Some(20)).unwrap();
+        assert_eq!(thread.channel_id, 20);
+        assert_eq!(
+            register::unregister(&config, thread.channel_id),
+            Unregister::Remove(20)
+        );
+        assert!(route_for(&config, &registered, 2, false, 20, true, None).is_none());
+        assert!(route_for(&config, &registered, 1, false, 20, false, None).is_none());
+        // A registered channel behaves like a configured one from then on.
+        let config = test_config();
+        let route = route_for(&config.discord, &registered, 1, false, 20, true, None).unwrap();
+        let Decision::Run {
+            task, continuation, ..
+        } = decide(&route, "first", None, None)
+        else {
+            panic!("expected a run");
+        };
+        let job = job_for(&config, &route, &task, continuation);
+        assert_eq!(job.project, PathBuf::from("/registered"));
+        assert_eq!(job.prompt, "Template: first");
     }
 
     #[tokio::test]
@@ -1091,7 +1274,7 @@ mod tests {
     #[test]
     fn allowed_user_mentioning_bot_in_configured_channel_is_routed() {
         let config = discord(vec![1]);
-        let route = route_for(&config, 1, false, 10, true, None).unwrap();
+        let route = route_for(&config, &HashMap::new(), 1, false, 10, true, None).unwrap();
         assert_eq!(route.channel_id, 10);
     }
 
@@ -1099,19 +1282,19 @@ mod tests {
     fn everything_else_is_ignored() {
         let config = discord(vec![1]);
         assert!(
-            route_for(&config, 2, false, 10, true, None).is_none(),
+            route_for(&config, &HashMap::new(), 2, false, 10, true, None).is_none(),
             "user not on allowlist"
         );
         assert!(
-            route_for(&config, 1, false, 11, true, None).is_none(),
+            route_for(&config, &HashMap::new(), 1, false, 11, true, None).is_none(),
             "channel not configured"
         );
         assert!(
-            route_for(&config, 1, false, 10, false, None).is_none(),
+            route_for(&config, &HashMap::new(), 1, false, 10, false, None).is_none(),
             "bot not mentioned"
         );
         assert!(
-            route_for(&config, 1, true, 10, true, None).is_none(),
+            route_for(&config, &HashMap::new(), 1, true, 10, true, None).is_none(),
             "author is a bot"
         );
     }
@@ -1119,8 +1302,8 @@ mod tests {
     #[test]
     fn empty_allowlist_allows_nobody() {
         let config = discord(vec![]);
-        assert!(route_for(&config, 1, false, 10, true, None).is_none());
-        assert!(route_for(&config, 0, false, 10, true, None).is_none());
+        assert!(route_for(&config, &HashMap::new(), 1, false, 10, true, None).is_none());
+        assert!(route_for(&config, &HashMap::new(), 0, false, 10, true, None).is_none());
     }
 
     #[test]

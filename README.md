@@ -14,11 +14,11 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
 | Planned | more external event sources (Sentry, PostHog), persistent seen-event state across restarts |
 | Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision |
-| Not covered live yet | conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins |
+| Not covered live yet | conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server |
 
 It has three sources and two executors:
 
@@ -79,9 +79,49 @@ Different conversations can run in parallel.
 Override it with the top-level `state_path` config key; `~` is expanded.
 The daemon creates the containing folder with mode 0700 and the file with mode
 0600 at startup. The versioned schema currently stores the platform,
-conversation ID, executor, reference and last update time. It does not store
-message text. Deleting a conversation with `new` does not delete the agent's
+conversation ID, executor, reference and last update time, plus registered
+channels (channel ID, project path, executor, worktree) and pending
+registration questions. It does not store message text. Deleting a conversation with `new` does not delete the agent's
 underlying thread or session.
+
+## Channels that register themselves
+
+With an optional `[discord.auto_register]` table, a new text channel needs no
+config block and no restart: name it after a project folder and mention the bot.
+
+```toml
+[discord.auto_register]
+guild_id = 123456789012345678        # only channels in this server
+projects_root = "~/software-projects" # projects are its direct subfolders
+executor = "t3"                      # "t3" or "claude"
+# worktree = "main"                  # t3 only, as on a channel
+# category_id = 234567890123456789   # only channels in this category
+```
+
+When an allowed user mentions the bot in a text channel that has no route, the
+bot looks for a folder directly under `projects_root` named exactly like the
+channel. If there is one, it registers the channel, says so in one line, and
+handles the message as the first one of the channel's conversation. If not, it
+starts nothing and asks once, listing the folders it would accept (hidden
+folders never, at most 20). Answer by mentioning it with one word:
+
+- `use <folder>`: map this channel to an existing folder under the root.
+- `create`: create an empty folder named like the channel (mode 0755, nothing
+  else in it, no git init) and use it.
+- or ignore the question.
+
+`use` and `create` mean this only while a question is pending; the pending
+question is stored, so the answer works after a restart.
+`unregister` in a registered channel removes the registration (a channel from
+the config file says so instead). Registered channels then behave exactly like
+configured ones: conversations, `new`, threads under them. A channel in the
+config always wins over a registration for the same id. Registrations are
+stored in the SQLite state (schema version 2) and loaded at startup.
+
+Folder names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, and the resolved
+folder must be directly inside the resolved root, so `..`, slashes and symlinks
+that point outside the root are refused. Discord channel names with other
+characters cannot match; use `use <folder>` for them.
 
 ## Scheduled check-ins
 
@@ -185,6 +225,11 @@ as your user.
   Threads and forum posts inherit their configured parent’s route. Everything
   else is ignored without a reply. **An empty allowlist means nobody.**
   Messages from bots are always ignored.
+- With `[discord.auto_register]`, **anyone on the allowlist can point a channel
+  at any folder directly under `projects_root`** (in the configured guild and
+  category). Keep only projects the bot may work in under that root. Users not
+  on the allowlist, bots and messages without a mention get no reaction in
+  unregistered channels, so folder names are never shown to them.
 - The task reaches `t3` / `claude` on stdin. No shell is involved, so shell
   metacharacters in a message are just text.
 - Replies are sent with all pings disabled, so agent output cannot ping
@@ -401,6 +446,8 @@ again after every update.
 - `src/github.rs`: the GitHub polling source (`gh` CLI wrapper, JSON parsing,
   after-start/seen-once filtering, 30-minute poll failure health, untrusted
   prompt/header sanitization, and `--poll-github-once`).
+- `src/register.rs`: channels that register themselves: the pure decision,
+  the folder-name and path checks, and the folder list.
 - `src/config.rs`: the TOML config.
 - `src/store.rs`: SQLite state and versioned migrations.
 
