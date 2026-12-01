@@ -41,6 +41,66 @@ pub struct Config {
     /// Follow-ups the agent schedules for itself; see `followup.rs`.
     #[serde(default)]
     pub follow_ups: crate::followup::FollowUpsConfig,
+    /// Slack over Socket Mode; absent means no Slack connection.
+    #[serde(default)]
+    pub slack: Option<SlackConfig>,
+}
+
+/// `[slack]`. The tokens come from `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackConfig {
+    /// Slack user ids allowed to start runs. Empty means nobody.
+    #[serde(default)]
+    pub allowed_user_ids: Vec<String>,
+    /// When set, events from any other workspace are ignored.
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub channels: Vec<SlackChannel>,
+}
+
+impl SlackConfig {
+    pub fn route(&self, channel_id: &str) -> Option<&SlackChannel> {
+        self.channels.iter().find(|c| c.channel_id == channel_id)
+    }
+}
+
+/// `[[slack.channels]]`: like a Discord channel, with Slack's string id.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackChannel {
+    pub channel_id: String,
+    #[serde(default)]
+    pub conversation: ConversationMode,
+    pub project: PathBuf,
+    pub executor: ExecutorKind,
+    #[serde(default)]
+    pub worktree: Option<String>,
+}
+
+impl crate::conversation::Route for SlackChannel {
+    fn project(&self) -> &Path {
+        &self.project
+    }
+    fn executor(&self) -> ExecutorKind {
+        self.executor
+    }
+    fn worktree(&self) -> Option<&str> {
+        self.worktree.as_deref()
+    }
+    fn conversation(&self) -> ConversationMode {
+        self.conversation
+    }
+}
+
+/// A Slack id: an uppercase letter from `first`, then 2 to 30 uppercase
+/// letters or digits.
+fn valid_slack_id(id: &str, first: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| first.contains(c))
+        && (3..=31).contains(&id.len())
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,6 +295,43 @@ fn default_timeout_secs() -> u64 {
     60 * 60
 }
 
+fn validate_slack(slack: &mut SlackConfig) -> anyhow::Result<()> {
+    for user in &slack.allowed_user_ids {
+        if !valid_slack_id(user, "UW") {
+            bail!("slack.allowed_user_ids: `{user}` is not a Slack user id (U… or W…)");
+        }
+    }
+    if let Some(team) = &slack.team_id
+        && !valid_slack_id(team, "TE")
+    {
+        bail!("slack.team_id: `{team}` is not a Slack workspace id (T…)");
+    }
+    let mut seen = HashSet::new();
+    for route in &mut slack.channels {
+        let id = route.channel_id.clone();
+        if !valid_slack_id(&id, "CG") {
+            bail!("slack channel `{id}` is not a Slack channel id (C… or G…)");
+        }
+        if !seen.insert(id.clone()) {
+            bail!("slack channel {id} is configured twice");
+        }
+        if route.worktree.is_some() && route.executor != ExecutorKind::T3 {
+            bail!("slack channel {id}: `worktree` is only supported by the t3 executor");
+        }
+        if let Some(worktree) = &route.worktree {
+            validate_branch(worktree).with_context(|| format!("slack channel {id}"))?;
+        }
+        route.project = expand_home(&route.project)?;
+        if !route.project.is_dir() {
+            bail!(
+                "slack channel {id}: project {} is not a folder",
+                route.project.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -394,6 +491,9 @@ impl Config {
         }
 
         config.validate_sentry()?;
+        if let Some(slack) = &mut config.slack {
+            validate_slack(slack)?;
+        }
 
         Ok(config)
     }
@@ -970,6 +1070,123 @@ events = ["ci_failure"]
             ),
         ] {
             assert!(Config::parse(&with_sentry(&body)).is_err(), "{why}");
+        }
+    }
+
+    fn with_slack(body: &str) -> String {
+        format!("{}\n{body}\n", sample())
+    }
+
+    fn slack_channel(id: &str, extra: &str) -> String {
+        format!(
+            "[[slack.channels]]\nchannel_id = \"{id}\"\nproject = \"{}\"\nexecutor = \"t3\"\n{extra}\n",
+            repo_dir()
+        )
+    }
+
+    #[test]
+    fn no_slack_table_means_no_slack() {
+        assert!(Config::parse(&sample()).unwrap().slack.is_none());
+    }
+
+    #[test]
+    fn parses_slack_with_defaults() {
+        let text = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\nteam_id = \"T0EXAMPLE01\"\n{}{}",
+            slack_channel("C0EXAMPLE01", "worktree = \"main\""),
+            slack_channel("C0EXAMPLE02", "conversation = \"fresh\"")
+        ));
+        let config = Config::parse(&text).unwrap();
+        let slack = config.slack.unwrap();
+        assert_eq!(slack.allowed_user_ids, ["U0EXAMPLE01"]);
+        assert_eq!(slack.team_id.as_deref(), Some("T0EXAMPLE01"));
+        let first = slack.route("C0EXAMPLE01").unwrap();
+        assert_eq!(first.conversation, ConversationMode::Continue);
+        assert_eq!(first.worktree.as_deref(), Some("main"));
+        assert_eq!(
+            slack.route("C0EXAMPLE02").unwrap().conversation,
+            ConversationMode::Fresh
+        );
+        assert!(slack.route("C0EXAMPLE03").is_none());
+        // A missing allowlist means nobody.
+        let empty = Config::parse(&with_slack("[slack]"))
+            .unwrap()
+            .slack
+            .unwrap();
+        assert!(empty.allowed_user_ids.is_empty() && empty.channels.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_slack_config_and_token_keys() {
+        let dir = repo_dir();
+        for (body, why) in [
+            (
+                "[slack]\nbot_token = \"xoxb-1\"".to_string(),
+                "bot token key",
+            ),
+            (
+                "[slack]\napp_token = \"xapp-1\"".to_string(),
+                "app token key",
+            ),
+            ("[slack]\ntoken = \"x\"".to_string(), "token key"),
+            (
+                format!("[slack]\n{}", slack_channel("C0EXAMPLE01", "token = \"x\"")),
+                "token key in a channel",
+            ),
+            (
+                "[slack]\nallowed_user_ids = [123]".to_string(),
+                "numeric user id",
+            ),
+            (
+                "[slack]\nallowed_user_ids = [\"<@U0EXAMPLE01>\"]".to_string(),
+                "not a user id",
+            ),
+            (
+                "[slack]\nteam_id = \"U0EXAMPLE01\"".to_string(),
+                "not a team id",
+            ),
+            (
+                format!("[slack]\n{}", slack_channel("general", "")),
+                "channel name instead of id",
+            ),
+            (
+                format!(
+                    "[slack]\n{}{}",
+                    slack_channel("C0EXAMPLE01", ""),
+                    slack_channel("C0EXAMPLE01", "")
+                ),
+                "duplicate channel",
+            ),
+            (
+                format!(
+                    "[slack]\n{}",
+                    slack_channel("C0EXAMPLE01", "worktree = \"main\"")
+                        .replace("\"t3\"", "\"claude\"")
+                ),
+                "worktree on claude",
+            ),
+            (
+                format!(
+                    "[slack]\n{}",
+                    slack_channel("C0EXAMPLE01", "worktree = \"--upload-pack=x\"")
+                ),
+                "flag-like worktree",
+            ),
+            (
+                format!("[slack]\n{}", slack_channel("C0EXAMPLE01", ""))
+                    .replace(dir, "/does/not/exist"),
+                "missing project",
+            ),
+            (
+                format!(
+                    "[slack]\n{}",
+                    slack_channel("C0EXAMPLE01", "conversation = \"sometimes\"")
+                ),
+                "unknown conversation mode",
+            ),
+            ("[slack]\nchannels_x = 1".to_string(), "unknown key"),
+        ] {
+            assert!(Config::parse(&with_slack(&body)).is_err(), "{why}");
         }
     }
 }

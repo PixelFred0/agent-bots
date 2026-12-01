@@ -15,6 +15,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "futures-util",
  "reqwest",
  "rusqlite",
  "serde",
@@ -22,6 +23,7 @@ dependencies = [
  "serenity",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "toml",
 ]
 

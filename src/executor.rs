@@ -87,9 +87,19 @@ pub const DISCORD_TOKEN_VAR: &str = "DISCORD_TOKEN";
 /// every child's environment.
 pub const SENTRY_AUTH_TOKEN_VAR: &str = "SENTRY_AUTH_TOKEN";
 
+/// Slack's app-level token (Socket Mode) and bot token; read by `main` when
+/// `[slack]` is configured, removed from every child's environment.
+pub const SLACK_APP_TOKEN_VAR: &str = "SLACK_APP_TOKEN";
+pub const SLACK_BOT_TOKEN_VAR: &str = "SLACK_BOT_TOKEN";
+
 /// Credentials of the bot itself. No child process (agent, its tools, hooks,
 /// the project's scripts, `gh`) may see them.
-pub const SECRET_ENV_VARS: &[&str] = &[DISCORD_TOKEN_VAR, SENTRY_AUTH_TOKEN_VAR];
+pub const SECRET_ENV_VARS: &[&str] = &[
+    DISCORD_TOKEN_VAR,
+    SENTRY_AUTH_TOKEN_VAR,
+    SLACK_APP_TOKEN_VAR,
+    SLACK_BOT_TOKEN_VAR,
+];
 
 /// Removes [`SECRET_ENV_VARS`] from `command`'s environment.
 pub fn without_secrets(command: &mut Command) -> &mut Command {
@@ -213,7 +223,7 @@ mod env_tests {
     /// Runs in a re-executed test binary that has every secret variable set (see below),
     /// so this process never has to call the unsafe `set_var`.
     #[tokio::test]
-    #[ignore = "run by child_processes_do_not_see_the_discord_or_sentry_token"]
+    #[ignore = "run by child_processes_do_not_see_any_bot_token"]
     async fn probe_child_env() {
         for var in SECRET_ENV_VARS {
             assert_eq!(std::env::var(var).as_deref(), Ok("secret-token"), "{var}");
@@ -222,7 +232,7 @@ mod env_tests {
         let script = test_support::fake_command(
             dir.path(),
             "probe",
-            "printf '%s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\"",
+            "printf '%s %s %s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\" \"${SLACK_APP_TOKEN-unset}\" \"${SLACK_BOT_TOKEN-unset}\"",
         );
         let output = run_process(
             &script.to_string_lossy(),
@@ -233,11 +243,14 @@ mod env_tests {
         )
         .await
         .unwrap();
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset unset");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "unset unset unset unset"
+        );
     }
 
     #[test]
-    fn child_processes_do_not_see_the_discord_or_sentry_token() {
+    fn child_processes_do_not_see_any_bot_token() {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.args([
             "--exact",

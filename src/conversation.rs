@@ -16,7 +16,6 @@ use crate::store::{Conversation, valid_reference};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Platform {
     Discord,
-    #[allow(dead_code)] // TEMP: the Slack adapter lands next
     Slack,
 }
 

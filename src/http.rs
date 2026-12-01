@@ -12,7 +12,6 @@ pub enum Redirects {
     /// At most three, and only on the host of the first request.
     SameHost,
     /// Never.
-    #[allow(dead_code)] // TEMP: the Slack client uses it next
     None,
 }
 
