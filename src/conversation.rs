@@ -254,6 +254,24 @@ where
     (lock.clone().lock_owned().await, note)
 }
 
+/// What the queued note becomes when it cannot be deleted.
+pub const QUEUED_NOTE_STARTED: &str = "Was queued behind an earlier run; it has started.";
+
+/// Removes the queued note once its run starts: `delete` it, else `edit` it
+/// to [`QUEUED_NOTE_STARTED`]; a failure of both is logged.
+pub async fn remove_queued_note<D, E>(platform: Platform, delete: D, edit: impl FnOnce() -> E)
+where
+    D: Future<Output = anyhow::Result<()>>,
+    E: Future<Output = anyhow::Result<()>>,
+{
+    let Err(err) = delete.await else { return };
+    let name = platform.store_name();
+    eprintln!("{name}: could not remove the queued note: {err:#}");
+    if let Err(err) = edit().await {
+        eprintln!("{name}: could not update the queued note either: {err:#}");
+    }
+}
+
 /// Short notes for the answer's status line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Notes {
@@ -378,6 +396,30 @@ mod tests {
         assert!(!waiting.is_finished(), "waits for the running run");
         drop(guard);
         assert_eq!(waiting.await.unwrap(), Some("note-id"));
+    }
+
+    #[tokio::test]
+    async fn a_queued_note_that_cannot_be_deleted_is_edited_to_a_final_text() {
+        let edited = Mutex::new(None);
+        remove_queued_note(
+            Platform::Discord,
+            async { anyhow::bail!("missing permissions") },
+            || async {
+                *edited.lock().unwrap() = Some(QUEUED_NOTE_STARTED);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(*edited.lock().unwrap(), Some(QUEUED_NOTE_STARTED));
+        // Deleted: no edit. Both failing: logged, no panic.
+        remove_queued_note(Platform::Slack, async { Ok(()) }, || async {
+            panic!("no edit after a delete")
+        })
+        .await;
+        remove_queued_note(Platform::Slack, async { anyhow::bail!("gone") }, || async {
+            anyhow::bail!("gone too")
+        })
+        .await;
     }
 
     #[test]

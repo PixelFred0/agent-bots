@@ -279,10 +279,22 @@ impl EventHandler for Handler {
         let (_guard, queued) =
             conversation::lock_or_queue(&lock, || send_one(&ctx, &msg, conversation::QUEUED_NOTE))
                 .await;
-        if let Some(note) = queued
-            && let Err(err) = note.delete(&ctx.http).await
-        {
-            eprintln!("discord: could not remove the queued note: {err}");
+        if let Some(note) = queued {
+            conversation::remove_queued_note(
+                Platform::Discord,
+                async { note.delete(&ctx.http).await.map_err(anyhow::Error::from) },
+                || async {
+                    let builder = EditMessage::new()
+                        .content(conversation::QUEUED_NOTE_STARTED)
+                        .allowed_mentions(CreateAllowedMentions::new());
+                    note.channel_id
+                        .edit_message(&ctx.http, note.id, builder)
+                        .await
+                        .map(|_| ())
+                        .map_err(anyhow::Error::from)
+                },
+            )
+            .await;
         }
         let task = strip_mention(&msg.content, bot_id.get());
         let routed = self.config.discord.route(channel).is_some()

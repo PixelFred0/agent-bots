@@ -1062,10 +1062,21 @@ impl MentionHandler for SlackBot {
         let lock = self.locks.for_conversation(PLATFORM, &id);
         let (_guard, queued) =
             conversation::lock_or_queue(&lock, || self.say(&mention, QUEUED_NOTE)).await;
-        if let Some(ts) = queued
-            && let Err(err) = self.api.delete(&mention.channel, &ts).await
-        {
-            eprintln!("slack: could not remove the queued note: {err:#}");
+        if let Some(ts) = queued {
+            conversation::remove_queued_note(
+                PLATFORM,
+                self.api.delete(&mention.channel, &ts),
+                || async {
+                    let body = message_body(
+                        &mention.channel,
+                        conversation::QUEUED_NOTE_STARTED,
+                        None,
+                        Some(&ts),
+                    );
+                    self.api.update(body).await
+                },
+            )
+            .await;
         }
         let task = mention.task.clone();
 
@@ -2684,6 +2695,41 @@ mod tests {
         // The note went away when the second run started.
         let note_ts = format!("1700000000.{:06}", note + 1);
         assert!(api.deletes.lock().unwrap().contains(&note_ts));
+    }
+
+    #[tokio::test]
+    async fn a_queued_note_that_cannot_be_deleted_shows_that_its_run_started() {
+        let api = FakeApi::new(SOCKET_URL);
+        api.fail_delete.store(true, Ordering::SeqCst);
+        let executor = Arc::new(GateExecutor {
+            hold_first: true,
+            ..GateExecutor::default()
+        });
+        let bot = Arc::new(bot_with(api.clone(), executor.clone()));
+        let first = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(at("first", "1.1")).await }
+        });
+        executor.started.notified().await;
+        let second = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(at("second", "1.2")).await }
+        });
+        until("the queued note", || {
+            texts(&api).iter().any(|t| t == QUEUED_NOTE)
+        })
+        .await;
+        let note = texts(&api).iter().position(|t| t == QUEUED_NOTE).unwrap();
+        executor.release.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        let note_ts = format!("1700000000.{:06}", note + 1);
+        let updates = api.updates.lock().unwrap().clone();
+        assert!(
+            updates.iter().any(|u| u["ts"] == json!(note_ts)
+                && u["text"] == json!(conversation::QUEUED_NOTE_STARTED)),
+            "{updates:?}"
+        );
     }
 
     #[tokio::test]

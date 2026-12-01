@@ -138,19 +138,13 @@ impl TryFrom<RawFollowUps> for FollowUpsConfig {
                 .context("follow_ups.quiet_hours")?,
         };
         if !(1..=24).contains(&config.max_per_day) {
-            bail!(
-                "follow_ups.max_per_day = {} must be between 1 and 24",
-                config.max_per_day
-            );
+            bail!("follow_ups.max_per_day must be between 1 and 24");
         }
         if config.min_delay_minutes < 1 {
             bail!("follow_ups.min_delay_minutes must be at least 1");
         }
         if !(1..=168).contains(&config.max_delay_hours) {
-            bail!(
-                "follow_ups.max_delay_hours = {} must be between 1 and 168",
-                config.max_delay_hours
-            );
+            bail!("follow_ups.max_delay_hours must be between 1 and 168");
         }
         if config.min_minutes() > config.max_minutes() {
             bail!("follow_ups.min_delay_minutes is longer than max_delay_hours");
@@ -736,6 +730,21 @@ impl Firing {
         }
         let lock = self.locks.for_conversation(platform, &conversation);
         let _guard = lock.lock().await;
+        // `@bot new` that the store could not write: the run it dropped must
+        // not come back through its follow-up.
+        if self
+            .locks
+            .is_forgotten(crate::conversation::Platform::Discord, &conversation)
+        {
+            let store = self.store.clone();
+            let id = conversation.clone();
+            if let Err(err) = blocking(move || store.clear_follow_up(PLATFORM, &id)).await {
+                eprintln!(
+                    "follow-ups: could not clear the follow-up of reset conversation {conversation}: {err:#}"
+                );
+            }
+            return Ok(Fired::Dropped("the conversation was reset".into()));
+        }
 
         let store = self.store.clone();
         let id = conversation.clone();
@@ -1888,6 +1897,24 @@ mod tests {
         now.store(T0 + 3 * H, Ordering::SeqCst);
         assert_eq!(firing.fire_one(next).await.unwrap(), Fired::Silent);
         assert_eq!(executor.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(firing.store.follow_up(PLATFORM, "11").unwrap(), None);
+    }
+
+    /// The review's probe: `@bot new` could not delete the conversation or
+    /// its follow-up, so the rows survive; the follow-up must not fire.
+    #[tokio::test]
+    async fn a_reset_the_store_could_not_write_stops_the_follow_up() {
+        let executor = Arc::new(Scripted::new(vec![Ok("should not run")]));
+        let firing = firing(enabled(), executor.clone(), Arc::new(AtomicI64::new(T0)));
+        plant(&firing.store, &row(T0));
+        firing
+            .locks
+            .forget(crate::conversation::Platform::Discord, "11");
+        assert_eq!(
+            firing.fire_one(row(T0)).await.unwrap(),
+            Fired::Dropped("the conversation was reset".into())
+        );
+        assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
         assert_eq!(firing.store.follow_up(PLATFORM, "11").unwrap(), None);
     }
 

@@ -412,34 +412,115 @@ fn key_of(line: &str) -> Option<&str> {
     .then_some(key)
 }
 
-/// A TOML error as the table, key and line, without quoting the file. Quoted
-/// and backticked text in the parser's message is blanked up to the word
-/// `expected`: before it stands the offending value (`unknown variant
-/// \`…\``, a custom check's echo), after it only what the field accepts.
-fn toml_error(text: &str, err: &toml::de::Error) -> anyhow::Error {
-    let line = err
-        .span()
-        .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
-    let mut message = String::new();
-    let mut open: Option<char> = None;
-    for c in err.message().lines().next().unwrap_or_default().chars() {
-        let expected = message.contains("expected");
-        match open {
-            Some(quote) if c == quote => {
-                message.push('…');
-                message.push(c);
-                open = None;
-            }
-            Some(_) => {}
-            None if (c == '"' || c == '`') && !expected => {
-                message.push(c);
-                open = Some(c);
-            }
-            None => message.push(c),
+/// Every table of the config file, as error messages may name them.
+const TABLES: &[&str] = &[
+    "discord",
+    "discord.channels",
+    "discord.auto_register",
+    "schedules",
+    "executors.t3",
+    "executors.claude",
+    "follow_ups",
+    "github",
+    "github.watch",
+    "sentry",
+    "sentry.watch",
+    "slack",
+    "slack.channels",
+];
+
+/// Every key of the config file, as error messages may name them.
+const KEYS: &[&str] = &[
+    "state_path",
+    "prompt_template",
+    "allowed_user_ids",
+    "channels",
+    "channel_id",
+    "conversation",
+    "project",
+    "executor",
+    "worktree",
+    "auto_register",
+    "guild_id",
+    "projects_root",
+    "category_id",
+    "name",
+    "at",
+    "every_minutes",
+    "weekdays",
+    "quiet_hours",
+    "prompt",
+    "command",
+    "provider",
+    "model",
+    "timeout_secs",
+    "permission_mode",
+    "enabled",
+    "max_per_day",
+    "min_delay_minutes",
+    "max_delay_hours",
+    "watch",
+    "repo",
+    "events",
+    "branches",
+    "poll_secs",
+    "max_runs_per_hour",
+    "base_url",
+    "org",
+    "environment",
+    "min_level",
+    "team_id",
+];
+
+/// The values a key with a fixed set of choices accepts.
+fn allowed_values(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "executor" => "`t3` or `claude`",
+        "conversation" => "`continue` or `fresh`",
+        "permission_mode" => {
+            "`acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk` or `plan`"
         }
-    }
-    let Some(mut line) = line else {
-        return anyhow::anyhow!("{message}");
+        "events" => "`ci_failure` or `issue_opened`",
+        "min_level" => "`warning`, `error` or `fatal`",
+        "weekdays" => "`mon` … `sun`",
+        "at" => "a time of day as HH:MM",
+        "quiet_hours" => "a time range as HH:MM-HH:MM",
+        _ => return None,
+    })
+}
+
+/// A TOML error built only from fixed parts: the kind of mistake, the table
+/// and key (when they are among the config's own names), the line, and what
+/// the key accepts. Nothing of the parser's message or of the file's text is
+/// copied, so a token pasted into the config cannot reach the log.
+fn toml_error(text: &str, err: &toml::de::Error) -> anyhow::Error {
+    let message = err.message();
+    let kind = if message.starts_with("unknown field") {
+        "unknown key"
+    } else if message.starts_with("unknown variant") {
+        "not one of the allowed values"
+    } else if message.starts_with("invalid type") {
+        "wrong type"
+    } else if message.starts_with("missing field") {
+        "a required key is missing"
+    } else if message.starts_with("invalid value") || message.starts_with("invalid length") {
+        "value out of range"
+    } else if message.contains("duplicate key") {
+        "key set twice"
+    } else {
+        "value or syntax not accepted"
+    };
+    // A missing key is named only if it is one of ours.
+    let missing = message
+        .starts_with("missing field")
+        .then(|| message.split('`').nth(1))
+        .flatten()
+        .and_then(|name| KEYS.iter().find(|key| **key == name).copied());
+    let Some(mut line) = err
+        .span()
+        .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1)
+    else {
+        return anyhow::anyhow!("config: {kind}");
     };
     let locator = Locator::new(text);
     // A whole table's span starts at the blank line before its header.
@@ -450,18 +531,24 @@ fn toml_error(text: &str, err: &toml::de::Error) -> anyhow::Error {
     {
         line += 1;
     }
-    let key = locator
-        .lines
-        .get(line - 1)
-        .and_then(|l| key_of(l))
-        .map(str::to_string);
-    let place = match (locator.table_of(line), key) {
-        (Some(table), Some(key)) => format!(", {table}.{key}"),
-        (None, Some(key)) => format!(", {key}"),
-        (Some(table), None) => format!(", in [{table}]"),
-        (None, None) => String::new(),
+    let key = missing.or_else(|| {
+        let found = locator.lines.get(line - 1).and_then(|l| key_of(l))?;
+        KEYS.iter().find(|key| **key == found).copied()
+    });
+    let table = locator
+        .table_of(line)
+        .and_then(|found| TABLES.iter().find(|table| **table == found).copied());
+    let place = match (table, key) {
+        (Some(table), Some(key)) => format!("{table}.{key}"),
+        (None, Some(key)) => key.to_string(),
+        (Some(table), None) => format!("[{table}]"),
+        (None, None) => "config".to_string(),
     };
-    anyhow::anyhow!("line {line}{place}: {message}")
+    let allowed = key
+        .and_then(allowed_values)
+        .map(|values| format!("; accepted: {values}"))
+        .unwrap_or_default();
+    anyhow::anyhow!("line {line}, {place}: {kind}{allowed}")
 }
 
 fn validate_slack(slack: &mut SlackConfig, at: &Locator) -> anyhow::Result<()> {
@@ -948,6 +1035,18 @@ worktree = "main"
     #[test]
     fn no_error_quotes_a_value_from_the_file() {
         const TOKEN: &str = "xoxb-0000000000-SECRETVALUE";
+        const NUMBER: &str = "987654321987";
+        // The token as TOML strings that try to break out of a sanitizer.
+        let tokens = [
+            format!("\"{TOKEN}\""),
+            format!("\"`{TOKEN}`\""),
+            format!("\"`…`{TOKEN}`…`\""),
+            format!("'{TOKEN}'"),
+            format!("\"'{TOKEN}'\""),
+            format!("\"\\\"{TOKEN}\\\"\""),
+            format!("\"{TOKEN}\\nx\""),
+            format!("\"\"\"\n{TOKEN}\n\"\"\""),
+        ];
         let text = full_config();
         Config::parse(&text).unwrap();
         let mut tried = 0;
@@ -956,17 +1055,23 @@ worktree = "main"
             let Some((key, value)) = line.split_once(" = ") else {
                 continue;
             };
-            // Each string literal on the line, then the whole value as one
-            // string (numbers, booleans and arrays too).
-            let mut values: Vec<String> = value
-                .split('"')
-                .skip(1)
-                .step_by(2)
-                .map(|literal| {
-                    value.replacen(&format!("\"{literal}\""), &format!("\"{TOKEN}\""), 1)
-                })
+            let mut values = Vec::new();
+            for token in &tokens {
+                // Each string literal on the line, then the whole value.
+                for literal in value.split('"').skip(1).step_by(2) {
+                    values.push(value.replacen(&format!("\"{literal}\""), token, 1));
+                }
+                values.push(token.clone());
+            }
+            // A recognisable number in place of every number.
+            let numbers: Vec<&str> = value
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|part| !part.is_empty())
                 .collect();
-            values.push(format!("\"{TOKEN}\""));
+            for number in numbers {
+                values.push(value.replacen(number, NUMBER, 1));
+            }
+            values.push(NUMBER.to_string());
             for value in values {
                 let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
                 lines[n] = format!("{key} = {value}");
@@ -974,24 +1079,21 @@ worktree = "main"
                 if let Err(err) = Config::parse(&lines.join("\n")) {
                     failed += 1;
                     let err = format!("{err:#} {err:?}");
-                    assert!(!err.contains("SECRET"), "line {}: {err}", n + 1);
-                    // The key's line, or its table's header for a check
-                    // of the whole table.
-                    let before: Vec<&str> = text.lines().take(n).collect();
-                    let header = before
-                        .iter()
-                        .rposition(|l| l.starts_with('['))
-                        .map_or(0, |h| h + 1);
                     assert!(
-                        err.contains(&format!("line {}", n + 1))
-                            || err.contains(&format!("line {header},")),
+                        !err.contains("SECRET") && !err.contains(NUMBER),
                         "line {}: {err}",
                         n + 1
                     );
+                    // A line is named: the key's own, its table's header, or
+                    // that of an entry referring to the changed value.
+                    assert!(err.contains("line "), "line {}: {err}", n + 1);
                 }
             }
         }
-        assert!(tried > 60 && failed > 40, "{tried} tried, {failed} failed");
+        assert!(
+            tried > 500 && failed > 300,
+            "{tried} tried, {failed} failed"
+        );
     }
 
     #[test]
@@ -1002,8 +1104,8 @@ worktree = "main"
         let text = full_config().replace("executor = \"claude\"", "executor = \"cluade\"");
         let err = Config::parse(&text).unwrap_err().to_string();
         assert!(
-            err.contains(
-                ", discord.channels.executor: unknown variant `…`, expected `t3` or `claude`"
+            err.ends_with(
+                ", discord.channels.executor: not one of the allowed values; accepted: `t3` or `claude`"
             ),
             "{err}"
         );
@@ -1655,8 +1757,9 @@ events = ["ci_failure"]
         }
         let err = Config::parse(&with_slack("[slack]\nbot_token = \"x\"")).unwrap_err();
         let text = format!("{err:#}");
+        // An unknown key's name is text from the file: only its line is named.
         assert!(
-            text.contains("bot_token") && text.contains("line "),
+            text.contains("[slack]: unknown key") && text.contains("line "),
             "{text}"
         );
     }

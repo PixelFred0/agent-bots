@@ -84,7 +84,10 @@ the bot remembers under another project (the channel's project changed, or the
 message came from another channel); `@bot new <task>` starts fresh there. A
 reply to a bot message that names no run (a notice, a middle part of a long
 answer) continues the conversation's current run in a `continue` channel and is
-refused in a `fresh` one. If a stored run has disappeared
+refused in a `fresh` one; that current run may be a later one than the run that
+wrote the message you replied to. The project check for replies knows only runs
+that are some conversation's current run on the same platform; a run that was
+replaced since, or that only another platform knows, passes it. If a stored run has disappeared
 or continuation fails, the bot keeps the reference and asks you to send
 `@bot new <task>`.
 
