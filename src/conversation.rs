@@ -2,7 +2,7 @@
 //! run, continue one, reset the conversation, or refuse. Discord and Slack
 //! adapters both call this; they own only how messages arrive and are shown.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -183,12 +183,18 @@ type LockMap = HashMap<(Platform, String), Weak<tokio::sync::Mutex<()>>>;
 /// source, so a conversation never has two runs at once.
 ///
 /// It also holds the conversations reset with `@bot new` whose stored run
-/// could not be deleted: for this process's lifetime they start fresh anyway.
+/// could not be deleted: they start fresh anyway until a run is saved for
+/// them or a later reset succeeds, at most [`MAX_FORGOTTEN`] of them.
 #[derive(Default)]
 pub struct ConversationLocks {
     locks: Mutex<LockMap>,
-    forgotten: Mutex<HashSet<(Platform, String)>>,
+    /// Oldest first.
+    forgotten: Mutex<VecDeque<(Platform, String)>>,
 }
+
+/// How many reset conversations [`ConversationLocks`] keeps in memory; past
+/// that the oldest is dropped (and may continue its stored run again).
+pub const MAX_FORGOTTEN: usize = 1000;
 
 impl ConversationLocks {
     pub fn for_conversation(&self, platform: Platform, id: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -210,10 +216,21 @@ impl ConversationLocks {
 
     /// The store could not forget this conversation's run: ignore it anyway.
     pub fn forget(&self, platform: Platform, id: &str) {
-        self.forgotten
-            .lock()
-            .unwrap()
-            .insert((platform, id.to_string()));
+        let key = (platform, id.to_string());
+        let mut forgotten = self.forgotten.lock().unwrap();
+        if forgotten.contains(&key) {
+            return;
+        }
+        forgotten.push_back(key);
+        if forgotten.len() > MAX_FORGOTTEN
+            && let Some((platform, id)) = forgotten.pop_front()
+        {
+            eprintln!(
+                "{}: more than {MAX_FORGOTTEN} resets could not be saved; conversation {id}, \
+                 the oldest, may continue its stored run again",
+                platform.store_name()
+            );
+        }
     }
 
     /// Whether the stored run must be ignored (see [`Self::forget`]).
@@ -224,12 +241,13 @@ impl ConversationLocks {
             .contains(&(platform, id.to_string()))
     }
 
-    /// A run was saved for the conversation: the store is right again.
+    /// A run was saved for the conversation, or a later reset deleted its
+    /// stored run: the store is right again.
     pub fn saved(&self, platform: Platform, id: &str) {
         self.forgotten
             .lock()
             .unwrap()
-            .remove(&(platform, id.to_string()));
+            .retain(|(p, i)| !(*p == platform && i == id));
     }
 }
 
@@ -280,10 +298,14 @@ pub struct Notes {
     pub new_conversation: bool,
     /// A store write failed: the next message may not continue this run.
     pub not_saved: bool,
+    /// The store is not open: no conversation memory, so this run started
+    /// fresh unless it continues the run of a replied-to answer.
+    pub memory_off: bool,
 }
 
 pub const NEW_CONVERSATION_NOTE: &str = "started a new conversation";
 pub const NOT_SAVED_NOTE: &str = "⚠️ could not save this conversation";
+pub const MEMORY_OFF_NOTE: &str = "⚠️ conversation memory is unavailable";
 
 impl Notes {
     /// ` · note` for each note, to append to a status or footer line.
@@ -294,6 +316,9 @@ impl Notes {
         }
         if self.not_saved {
             out.push_str(&format!(" · {NOT_SAVED_NOTE}"));
+        }
+        if self.memory_off {
+            out.push_str(&format!(" · {MEMORY_OFF_NOTE}"));
         }
         out
     }
@@ -309,12 +334,17 @@ pub const OTHER_PROJECT: &str =
 /// A run named in a message the user replied to may be continued only if the
 /// store does not know it under another project (the channel's project
 /// changed since, or the message was forwarded from another channel).
+/// Without a store (it could not be opened) the run is continued, as before
+/// the store existed.
 pub fn check_reply(
     store: &Store,
     platform: Platform,
     run: Conversation,
     project: &Path,
 ) -> anyhow::Result<Result<Conversation, &'static str>> {
+    if !store.is_open() {
+        return Ok(Ok(run));
+    }
     let projects: Vec<PathBuf> = store.run_projects(platform.store_name(), &run.reference)?;
     Ok(if projects.iter().any(|known| known != project) {
         Err(OTHER_PROJECT)
@@ -358,6 +388,27 @@ pub fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_markers_are_bounded_and_dropped_when_the_store_is_right_again() {
+        let locks = ConversationLocks::default();
+        locks.forget(Platform::Discord, "1");
+        locks.forget(Platform::Discord, "1");
+        assert!(locks.is_forgotten(Platform::Discord, "1"));
+        assert!(!locks.is_forgotten(Platform::Slack, "1"));
+        // A later reset that the store saved drops the marker.
+        locks.saved(Platform::Discord, "1");
+        assert!(!locks.is_forgotten(Platform::Discord, "1"));
+
+        for id in 0..=MAX_FORGOTTEN {
+            locks.forget(Platform::Slack, &id.to_string());
+        }
+        // The oldest is dropped first.
+        assert!(!locks.is_forgotten(Platform::Slack, "0"));
+        assert!(locks.is_forgotten(Platform::Slack, "1"));
+        assert!(locks.is_forgotten(Platform::Slack, &MAX_FORGOTTEN.to_string()));
+        assert_eq!(locks.forgotten.lock().unwrap().len(), MAX_FORGOTTEN);
+    }
 
     #[test]
     fn locks_of_different_platforms_with_the_same_id_are_separate() {
@@ -428,11 +479,17 @@ mod tests {
         let both = Notes {
             new_conversation: true,
             not_saved: true,
+            memory_off: false,
         };
         assert_eq!(
             both.suffix(),
             " · started a new conversation · ⚠️ could not save this conversation"
         );
+        let off = Notes {
+            memory_off: true,
+            ..Notes::default()
+        };
+        assert_eq!(off.suffix(), " · ⚠️ conversation memory is unavailable");
     }
 
     #[test]
@@ -515,5 +572,30 @@ mod tests {
     fn titles_name_the_platform() {
         assert_eq!(title_for(Platform::Slack, "fix it\nmore"), "Slack: fix it");
         assert_eq!(title_for(Platform::Discord, "fix it"), "Discord: fix it");
+    }
+
+    #[test]
+    fn without_a_store_a_reply_still_continues_the_run_it_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocker = temp.path().join("state");
+        std::fs::write(&blocker, "not a folder").unwrap();
+        let store = Store::open_or_unavailable(&blocker.join("state.db"));
+        let route = ChannelRoute {
+            channel_id: 100,
+            conversation: ConversationMode::Continue,
+            project: PathBuf::from("/projects/a"),
+            executor: ExecutorKind::T3,
+            worktree: None,
+        };
+        let named = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread-1".into(),
+        };
+        let checked = check_reply(&store, Platform::Discord, named.clone(), &route.project);
+        assert_eq!(checked.unwrap(), Ok(named.clone()));
+        assert!(matches!(
+            decide(&route, "go on", Some(&named), None),
+            Decision::Run { continuation: Some(run), .. } if run == named
+        ));
     }
 }

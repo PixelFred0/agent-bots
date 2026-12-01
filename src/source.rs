@@ -483,7 +483,12 @@ impl ProactiveRunner {
         }
         let needs_store = matches!(destination, Destination::Discord(_))
             && self.config.discord.auto_register.is_some();
-        let Some(store) = self.store.clone().filter(|_| needs_store) else {
+        // Without an open store there are no registrations (logged once).
+        let Some(store) = self
+            .store
+            .clone()
+            .filter(|store| needs_store && store.is_open())
+        else {
             return Ok(None);
         };
         let registrations = tokio::task::spawn_blocking(move || {
@@ -576,7 +581,10 @@ impl ProactiveRunner {
     /// conversation already stored under the thread's key (a user's run that
     /// started there first).
     async fn save_thread(&self, channel: &str, ts: &str, message: &Message, label: &str) {
-        let (Some((run, project)), Some(store)) = (message.run.clone(), self.store.clone()) else {
+        let (Some((run, project)), Some(store)) = (
+            message.run.clone(),
+            self.store.clone().filter(|store| store.is_open()),
+        ) else {
             return;
         };
         if !slack::valid_ts(ts) {

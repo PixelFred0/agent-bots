@@ -69,13 +69,8 @@ impl Source for DiscordSource {
     }
 
     async fn run(self: Box<Self>) -> anyhow::Result<()> {
-        let stored = self.store.registrations("discord")?;
-        let registered = register::load_routes(&self.config.discord, &stored)
-            .into_iter()
-            .map(|route| (route.channel_id, route))
-            .collect();
         let handler = Handler {
-            registered: Mutex::new(registered),
+            registered: Mutex::new(None),
             config: self.config,
             executors: self.executors,
             bot_id: OnceLock::new(),
@@ -98,14 +93,65 @@ struct Handler {
     bot_id: OnceLock<UserId>,
     conversations: Arc<ConversationLocks>,
     parents: Mutex<HashMap<u64, Option<u64>>>,
-    /// Channels that registered themselves, loaded from the store at startup.
-    registered: Mutex<HashMap<u64, ChannelRoute>>,
+    /// Channels that registered themselves, loaded from the store at startup
+    /// or, when it could not be opened then, once it opens.
+    registered: Mutex<Option<HashMap<u64, ChannelRoute>>>,
 }
 
 impl Handler {
+    /// The registered channels; loads them first when the store has opened
+    /// since. Empty while the store is not open.
+    async fn registered(&self) -> HashMap<u64, ChannelRoute> {
+        if let Some(loaded) = self.registered.lock().unwrap().as_ref() {
+            return loaded.clone();
+        }
+        if !self.store.is_open() {
+            return HashMap::new();
+        }
+        let (store, config) = (self.store.clone(), self.config.clone());
+        let loaded = tokio::task::spawn_blocking(move || {
+            let stored = store.registrations(Platform::Discord.store_name())?;
+            anyhow::Ok(
+                register::load_routes(&config.discord, &stored)
+                    .into_iter()
+                    .map(|route| (route.channel_id, route))
+                    .collect::<HashMap<_, _>>(),
+            )
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|loaded| loaded);
+        match loaded {
+            Ok(loaded) => self
+                .registered
+                .lock()
+                .unwrap()
+                .get_or_insert(loaded)
+                .clone(),
+            Err(err) => {
+                eprintln!("discord: could not load registered channels: {err:#}");
+                HashMap::new()
+            }
+        }
+    }
+
+    /// Changes the loaded registrations (none to change before they load).
+    fn update_registered(&self, change: impl FnOnce(&mut HashMap<u64, ChannelRoute>)) {
+        if let Some(registered) = self.registered.lock().unwrap().as_mut() {
+            change(registered);
+        }
+    }
+
     /// Forgets the channel's run: `Ok(true)` when one was stored. When the
     /// store fails, the run is ignored for this process's lifetime.
     async fn clear(&self, channel: u64) -> anyhow::Result<bool> {
+        if !self.store.is_open() {
+            // Nothing to delete now; the run stored before stays ignored if
+            // the store opens later.
+            self.conversations
+                .forget(Platform::Discord, &channel.to_string());
+            return Ok(false);
+        }
         let store = self.store.clone();
         let result = tokio::task::spawn_blocking(move || {
             store.clear_conversation(Platform::Discord.store_name(), &channel.to_string())
@@ -113,10 +159,15 @@ impl Handler {
         .await
         .map_err(anyhow::Error::from)
         .and_then(|cleared| cleared);
-        if let Err(err) = &result {
-            eprintln!("discord: could not reset conversation {channel}: {err:#}");
-            self.conversations
-                .forget(Platform::Discord, &channel.to_string());
+        match &result {
+            Ok(_) => self
+                .conversations
+                .saved(Platform::Discord, &channel.to_string()),
+            Err(err) => {
+                eprintln!("discord: could not reset conversation {channel}: {err:#}");
+                self.conversations
+                    .forget(Platform::Discord, &channel.to_string());
+            }
         }
         result
     }
@@ -124,6 +175,10 @@ impl Handler {
     /// Saves the channel's run; returns whether it was saved. A failure is
     /// logged and does not stop the run (the answer says it was not saved).
     async fn remember(&self, channel: u64, run: Conversation, project: std::path::PathBuf) -> bool {
+        if !self.store.is_open() {
+            // The answer already says conversation memory is unavailable.
+            return true;
+        }
         let store = self.store.clone();
         let result = tokio::task::spawn_blocking(move || {
             store.set_conversation(
@@ -152,6 +207,12 @@ impl Handler {
     /// A channel without a route: maybe register it, maybe ask. Returns the
     /// route when the message should run as the first one of the channel.
     async fn unrouted(&self, ctx: &Ctx, msg: &Message, facts: Facts) -> Option<ChannelRoute> {
+        if !self.store.is_open() {
+            // Auto-registration is off until the store opens (logged once).
+            return None;
+        }
+        // Loaded before a registration adds to them.
+        self.registered().await;
         let store = self.store.clone();
         let config = self.config.clone();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -172,10 +233,9 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
-                self.registered
-                    .lock()
-                    .unwrap()
-                    .insert(route.channel_id, route);
+                self.update_registered(|registered| {
+                    registered.insert(route.channel_id, route);
+                });
                 reply(ctx, msg, &say).await;
                 None
             }
@@ -185,10 +245,10 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
-                self.registered
-                    .lock()
-                    .unwrap()
-                    .insert(route.channel_id, route.clone());
+                let added = route.clone();
+                self.update_registered(|registered| {
+                    registered.insert(added.channel_id, added);
+                });
                 reply(ctx, msg, &say).await;
                 Some(route)
             }
@@ -221,7 +281,9 @@ impl Handler {
                     .and_then(|removed| removed)
                 {
                     Ok(_) => {
-                        self.registered.lock().unwrap().remove(&id);
+                        self.update_registered(|registered| {
+                            registered.remove(&id);
+                        });
                         eprintln!("discord: unregistered channel {id}");
                         "Unregistered this channel. Mention me again to register it anew.".into()
                     }
@@ -252,7 +314,7 @@ impl EventHandler for Handler {
             ready.user.name,
             ready.user.id,
             self.config.discord.channels.len(),
-            self.registered.lock().unwrap().len()
+            self.registered().await.len()
         );
     }
 
@@ -297,8 +359,9 @@ impl EventHandler for Handler {
             .await;
         }
         let task = strip_mention(&msg.content, bot_id.get());
-        let routed = self.config.discord.route(channel).is_some()
-            || self.registered.lock().unwrap().contains_key(&channel);
+        let registered = self.registered().await;
+        let routed =
+            self.config.discord.route(channel).is_some() || registered.contains_key(&channel);
         let cached = self.parents.lock().unwrap().get(&channel).copied();
         // A text channel without a route: (name, guild, category) for auto-register.
         let mut unrouted_text = None;
@@ -338,7 +401,7 @@ impl EventHandler for Handler {
         };
         let routed = route_for(
             &self.config.discord,
-            &self.registered.lock().unwrap(),
+            &registered,
             msg.author.id.get(),
             msg.author.bot,
             channel,
@@ -434,8 +497,10 @@ impl EventHandler for Handler {
 
         // Reset must work even when the stored row is invalid.
         let reset = is_reset(&task);
+        let memory_off = !self.store.is_open();
         let store = self.store.clone();
         let stored = if reset
+            || memory_off
             || follow_up.is_some()
             || route.conversation == ConversationMode::Fresh
             || self
@@ -487,7 +552,10 @@ impl EventHandler for Handler {
                 return;
             }
         };
-        let mut notes = Notes::default();
+        let mut notes = Notes {
+            memory_off,
+            ..Notes::default()
+        };
         if clear {
             match self.clear(channel).await {
                 Ok(existed) => notes.new_conversation = existed,

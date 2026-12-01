@@ -116,6 +116,18 @@ channels (channel ID, project path, executor, worktree) and pending
 registration questions. It does not store message text. Deleting a conversation with `new` does not delete the agent's
 underlying thread or session.
 
+**A store that cannot be opened** (a folder in the way, a full disk, a broken
+file) does not stop the daemon. It logs one error naming the path and the
+reason and keeps running without it: scheduled check-ins still run and post;
+conversation memory is off, so every mention starts a fresh run and the
+answer's last line says `conversation memory is unavailable` (replying to an
+answer still continues the run it names, as before the store existed);
+channels do not register themselves; follow-ups are neither scheduled nor
+fired; GitHub and Sentry watches keep their seen events and run count in
+memory for this process. The daemon tries to open the store again every five
+minutes and, once it opens, all of these are on again without a restart (the
+watches then save what they see from that point on).
+
 ## Channels that register themselves
 
 With an optional `[discord.auto_register]` table, a new text channel needs no
@@ -489,12 +501,14 @@ has looked (its cutoff, the start of its last successful poll).
   yet started are picked up at the next start. The event whose run was in
   progress stays seen and is not retried: a second paid run on a triage that
   may have finished is the worse outcome.
-- **Cleanup.** Seen events are kept 25 hours (longer than the 24-hour window
+- **Cleanup.** Seen events (other than failed CI attempts, above) are kept 25 hours (longer than the 24-hour window
   plus the ten-minute overlap, the rest as margin for clock skew) and run records one hour; older rows are deleted
   at startup and then at most once an hour, from the file and from memory.
 - **A store that fails** (a full disk, a locked file) is logged and does not
   stop the watch: the event still runs once in this process, it is just not
-  remembered across the next restart.
+  remembered across the next restart. A store that could not be opened at all
+  is logged once at startup (see **Local state** above); the watches run on
+  in-memory state until it opens.
 - **Clocks.** The cutoff is this Mac's clock, compared with the creation times
   in GitHub's and Sentry's responses. If this Mac's clock runs ahead of the
   provider's by more than the ten-minute overlap, events from just before a
@@ -509,6 +523,20 @@ has looked (its cutoff, the start of its last successful poll).
 - **CI runs count by when they failed.** A run is compared by its `updatedAt`
   (about when it failed), not when it started, so a run that started before a
   restart or the first start and failed after it is reported, once.
+- **One report per failed attempt.** A CI failure is identified by its run id
+  and attempt number, so each failed attempt is reported once, whenever it
+  happens: a re-run that fails again is a new failure, a later update of an
+  attempt already reported is not. An attempt counts by when it failed, however
+  long ago it started (one that waited for an approval is still reported).
+  Seen CI attempts are kept 35 days instead of 25 hours, since GitHub lets a
+  run be re-run for about 30 days. Rows from builds before this one hold the
+  run id alone; they count as that run's first attempt, so after the upgrade an
+  attempt 2 or 3 that the previous build already reported can be reported once
+  more.
+- **The cutoff never moves back.** When the wall clock jumps backwards, the
+  stored cutoff keeps the later of the stored and the new time. A stored cutoff
+  in the future (the clock was ahead and has been corrected) is replaced by
+  the start time when a watch starts, so restarts still catch up on downtime.
 
 ## Slack
 

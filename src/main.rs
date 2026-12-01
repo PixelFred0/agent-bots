@@ -128,7 +128,9 @@ async fn main() -> anyhow::Result<()> {
     };
     let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
     let executors = Arc::new(executor::from_config(&config));
-    let store = Arc::new(store::Store::open(&config.state_path)?);
+    // A store that cannot be opened is logged once and does not stop the
+    // daemon: check-ins still run, and what needs the store waits for it.
+    let store = Arc::new(store::Store::open_or_unavailable(&config.state_path));
     // Shared so a follow-up or a proactive post never runs beside a user's run
     // in its conversation.
     let locks = Arc::new(discord::ConversationLocks::default());
@@ -144,6 +146,10 @@ async fn main() -> anyhow::Result<()> {
 
     if let Some(name) = run_schedule {
         return schedule::run_once(proactive, &name).await;
+    }
+
+    if !store.is_open() {
+        tokio::spawn(keep_reopening(store.clone()));
     }
 
     if config.discord.allowed_user_ids.is_empty() {
@@ -213,6 +219,21 @@ async fn main() -> anyhow::Result<()> {
         _ = tokio::signal::ctrl_c() => {
             eprintln!("agent-bots: shutting down");
             Ok(())
+        }
+    }
+}
+
+/// Tries to open a store that could not be opened, every
+/// [`store::REOPEN_EVERY`], until it opens.
+async fn keep_reopening(store: Arc<store::Store>) {
+    loop {
+        tokio::time::sleep(store::REOPEN_EVERY).await;
+        let store = store.clone();
+        if tokio::task::spawn_blocking(move || store.try_reopen())
+            .await
+            .unwrap_or(false)
+        {
+            return;
         }
     }
 }

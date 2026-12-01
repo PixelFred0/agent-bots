@@ -1013,6 +1013,10 @@ impl SlackBot {
     /// Saves the conversation's run; returns whether it was saved. A failure
     /// is logged and does not stop the run (the answer says it was not saved).
     async fn remember(&self, id: &str, run: Conversation, route: &SlackChannel) -> bool {
+        if !self.store.is_open() {
+            // The answer already says conversation memory is unavailable.
+            return true;
+        }
         let (key, project) = (id.to_string(), route.project.clone());
         match self
             .store_call(move |store| {
@@ -1034,13 +1038,22 @@ impl SlackBot {
     /// Forgets the conversation's run: `Ok(true)` when one was stored. When
     /// the store fails, the run is ignored for this process's lifetime.
     async fn clear(&self, id: &str) -> anyhow::Result<bool> {
+        if !self.store.is_open() {
+            // Nothing to delete now; the run stored before stays ignored if
+            // the store opens later.
+            self.locks.forget(PLATFORM, id);
+            return Ok(false);
+        }
         let key = id.to_string();
         let result = self
             .store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &key))
             .await;
-        if let Err(err) = &result {
-            eprintln!("slack: could not reset conversation {id}: {err:#}");
-            self.locks.forget(PLATFORM, id);
+        match &result {
+            Ok(_) => self.locks.saved(PLATFORM, id),
+            Err(err) => {
+                eprintln!("slack: could not reset conversation {id}: {err:#}");
+                self.locks.forget(PLATFORM, id);
+            }
         }
         result
     }
@@ -1081,7 +1094,9 @@ impl MentionHandler for SlackBot {
         let task = mention.task.clone();
 
         // Reset must work even when the stored row is invalid.
+        let memory_off = !self.store.is_open();
         let stored = if is_reset(&task)
+            || memory_off
             || route.conversation == ConversationMode::Fresh
             || self.locks.is_forgotten(PLATFORM, &id)
         {
@@ -1121,7 +1136,10 @@ impl MentionHandler for SlackBot {
                 return;
             }
         };
-        let mut notes = Notes::default();
+        let mut notes = Notes {
+            memory_off,
+            ..Notes::default()
+        };
         if reset {
             match self.clear(&id).await {
                 Ok(existed) => notes.new_conversation = existed,
@@ -1399,7 +1417,9 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::conversation::{FORGOTTEN_NOT_SAVED, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE};
+    use crate::conversation::{
+        FORGOTTEN_NOT_SAVED, MEMORY_OFF_NOTE, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE,
+    };
     use crate::executor::{Executor, Job, ProgressSender, RunOutput};
 
     const BOT: &str = "U0EXAMPLEBOT";
@@ -2800,6 +2820,14 @@ mod tests {
             answer.ends_with(" · started a new conversation · ⚠️ could not save this conversation"),
             "{answer}"
         );
+        assert!(bot.locks.is_forgotten(PLATFORM, CHANNEL));
+
+        // The disk has room again: a reset that is saved drops the marker.
+        bot.store
+            .raw_batch("DROP TRIGGER no_insert; DROP TRIGGER no_update; DROP TRIGGER no_delete;");
+        bot.handle(at("new", "1.6")).await;
+        assert_eq!(stored_reference(&bot), None);
+        assert!(!bot.locks.is_forgotten(PLATFORM, CHANNEL));
     }
 
     /// Waits for `release` before answering.
@@ -3437,5 +3465,78 @@ mod tests {
         store.set_follow_up("slack", &row).unwrap();
         bot.handle(slack_mention("new", None)).await;
         assert!(store.follow_up("slack", CHANNEL).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_opened_keeps_check_ins_and_comes_back_without_a_restart() {
+        // The store's folder is a file, so the store cannot be opened.
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("state");
+        std::fs::write(&blocker, "not a folder").unwrap();
+        let store = Arc::new(Store::open_or_unavailable(&blocker.join("state.db")));
+        assert!(!store.is_open());
+
+        let mut config = bot_config(ConversationMode::Continue);
+        schedule_into_channel(&mut config, "check");
+        let config = Arc::new(config);
+        let executor = Answers::new(&[
+            "CI is red on main.",
+            "first answer\nFOLLOW_UP_IN: 2h | look again",
+            "second answer",
+            "third answer",
+            "fourth answer",
+        ]);
+        let api = FakeApi::new(SOCKET_URL);
+        let bot = SlackBot {
+            config: config.clone(),
+            executors: Arc::new(HashMap::from([(
+                ExecutorKind::T3,
+                executor.clone() as Arc<dyn Executor>,
+            )])),
+            store: store.clone(),
+            locks: Arc::new(ConversationLocks::default()),
+            api: api.clone(),
+        };
+
+        // The scheduled check-in still runs and posts.
+        let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
+        crate::schedule::run_once(runner, "check").await.unwrap();
+        let posts = texts(&api);
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(posts[0].starts_with("🔔 Check-in *check*"), "{posts:?}");
+
+        // Every mention starts a fresh run, and the answer says why.
+        bot.handle(slack_mention("first", None)).await;
+        bot.handle(slack_mention("second", None)).await;
+        let jobs = executor.jobs.lock().unwrap().clone();
+        assert_eq!(jobs[1].continue_from, None);
+        assert_eq!(jobs[2].continue_from, None);
+        let answer = |prefix: &str| {
+            texts(&api)
+                .into_iter()
+                .find(|text| text.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no answer `{prefix}`"))
+        };
+        let first = answer("first answer");
+        println!("answer without a store: {first}");
+        assert!(
+            first.contains("follow-up not scheduled: the state store is unavailable"),
+            "{first}"
+        );
+        assert!(first.contains(&format!(" · {MEMORY_OFF_NOTE}")), "{first}");
+        assert!(answer("second answer").ends_with(MEMORY_OFF_NOTE));
+
+        // The folder becomes usable; the retry opens the store in place.
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(store.try_reopen());
+        bot.handle(slack_mention("third", None)).await;
+        let third = answer("third answer");
+        assert!(!third.contains(MEMORY_OFF_NOTE), "{third}");
+        // The next mention is remembered and continued.
+        bot.handle(slack_mention("fourth", None)).await;
+        let jobs = executor.jobs.lock().unwrap().clone();
+        assert_eq!(jobs[3].continue_from, None);
+        assert_eq!(jobs[4].continue_from.as_deref(), Some("ref-4"));
+        assert_eq!(stored_reference(&bot).as_deref(), Some("ref-5"));
     }
 }

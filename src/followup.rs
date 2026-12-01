@@ -338,6 +338,13 @@ pub fn after_answer_on(
     let Some((body, directive)) = split_directive(answer) else {
         return unchanged();
     };
+    if !store.is_open() {
+        // Follow-ups are off until the store opens (logged once).
+        return Handled {
+            body,
+            part: Some("follow-up not scheduled: the state store is unavailable".into()),
+        };
+    }
     let part = match schedule(platform, settings, store, origin, &directive, now) {
         Ok(part) => part,
         Err(err) => {
@@ -954,6 +961,13 @@ impl Source for FollowUpSource {
         // Per platform: the conversations firing now.
         let in_flight = Arc::new(Mutex::new(HashSet::<(Platform, String)>::new()));
         loop {
+            // Off while the store is not open (logged once); on again once it
+            // opens.
+            let platforms = if self.firing.store.is_open() {
+                platforms
+            } else {
+                &[]
+            };
             for &platform in platforms {
                 let store = self.firing.store.clone();
                 let settings = self.firing.config.follow_ups.clone();

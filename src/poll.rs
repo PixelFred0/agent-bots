@@ -39,6 +39,25 @@ pub const RESUME_OVERLAP: TimeDelta = TimeDelta::minutes(10);
 /// that is outside the window anyway.
 pub const SEEN_RETENTION: TimeDelta = TimeDelta::hours(25);
 
+/// Seen failed CI attempts are kept this long instead: GitHub lets a run be
+/// re-run (and so updated) for about 30 days, and an update to an attempt
+/// already reported must not report it again. Only failed attempts on
+/// watched branches are stored, so these are few small rows.
+pub const CI_SEEN_RETENTION: TimeDelta = TimeDelta::days(35);
+
+/// Stored ids with this prefix (failed CI attempts, `ci:<run>:<attempt>`)
+/// are kept [`CI_SEEN_RETENTION`]; every other seen id [`SEEN_RETENTION`].
+pub const CI_KEY_PREFIX: &str = "ci:";
+
+/// How long a seen event with this stored id is kept.
+pub fn seen_retention(stored_id: &str) -> TimeDelta {
+    if stored_id.starts_with(CI_KEY_PREFIX) {
+        CI_SEEN_RETENTION
+    } else {
+        SEEN_RETENTION
+    }
+}
+
 /// Run charges count against the cap for one rolling hour; older ones decide
 /// nothing.
 pub const CHARGE_RETENTION: TimeDelta = TimeDelta::hours(1);
@@ -173,6 +192,24 @@ impl<K: Hash + Eq + Clone> Default for SeenEvents<K> {
     }
 }
 
+impl<K: Hash + Eq + Clone + StoredKey> SeenEvents<K> {
+    /// Forgets keys first seen longer ago than their retention at `now`
+    /// ([`seen_retention`]); returns how many.
+    pub fn forget_old(&mut self, now: DateTime<Utc>) -> usize {
+        let old: Vec<K> = self
+            .first_seen
+            .iter()
+            .filter(|(key, at)| **at < now - seen_retention(&key.to_stored()))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &old {
+            self.first_seen.remove(key);
+            self.keys.remove(key);
+        }
+        old.len()
+    }
+}
+
 impl<K: Hash + Eq + Clone> SeenEvents<K> {
     /// Rebuilds the set from stored `(key, first seen)` rows.
     pub fn from_rows(rows: impl IntoIterator<Item = (K, DateTime<Utc>)>) -> Self {
@@ -209,21 +246,6 @@ impl<K: Hash + Eq + Clone> SeenEvents<K> {
             self.keys.insert(key.clone());
             self.first_seen.entry(key.clone()).or_insert(now);
         }
-    }
-
-    /// Forgets keys first seen before `before`; returns how many.
-    pub fn forget_before(&mut self, before: DateTime<Utc>) -> usize {
-        let old: Vec<K> = self
-            .first_seen
-            .iter()
-            .filter(|(_, at)| **at < before)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in &old {
-            self.first_seen.remove(key);
-            self.keys.remove(key);
-        }
-        old.len()
     }
 }
 
@@ -525,7 +547,9 @@ fn from_millis(ms: i64) -> Option<DateTime<Utc>> {
 
 /// One watch's rows in the store. Every call runs on a blocking worker, and a
 /// failure is logged, never returned: the in-memory state stays the working
-/// copy and the source keeps going.
+/// copy and the source keeps going. While the store is not open (it could
+/// not be opened at startup, which was logged once) calls do nothing, so the
+/// watch runs on its in-memory state; once it opens, they write again.
 #[derive(Clone)]
 pub struct WatchStore {
     store: Arc<Store>,
@@ -550,6 +574,9 @@ impl WatchStore {
         what: &str,
         work: impl FnOnce(&Store, &'static str, &str) -> anyhow::Result<T> + Send + 'static,
     ) -> Option<T> {
+        if !self.store.is_open() {
+            return None;
+        }
         let store = self.store.clone();
         let (source, watch) = (self.source, self.watch.clone());
         let result = tokio::task::spawn_blocking(move || work(&store, source, &watch))
@@ -600,6 +627,15 @@ impl WatchStore {
         .await;
     }
 
+    /// Replaces the cutoff even with an earlier time (a stored cutoff in the
+    /// future, from a clock that was ahead).
+    pub async fn reset_cutoff(&self, at: DateTime<Utc>) {
+        self.blocking("save the cutoff", move |s, source, watch| {
+            s.reset_cutoff(source, watch, millis(at))
+        })
+        .await;
+    }
+
     pub async fn set_cutoff(&self, at: DateTime<Utc>) {
         self.blocking("save the cutoff", move |s, source, watch| {
             s.set_cutoff(source, watch, millis(at))
@@ -613,6 +649,8 @@ impl WatchStore {
             s.delete_event_state_before(
                 millis(now - SEEN_RETENTION),
                 millis(now - CHARGE_RETENTION),
+                CI_KEY_PREFIX,
+                millis(now - CI_SEEN_RETENTION),
             )
         })
         .await;
@@ -632,8 +670,9 @@ impl WatchStore {
         let label = self.label.clone();
         self.blocking("load state", move |s, source, watch| {
             let seen = s
-                .seen_since(source, watch, millis(now - SEEN_RETENTION))?
+                .seen_since(source, watch, millis(now - CI_SEEN_RETENTION))?
                 .into_iter()
+                .filter(|(id, at)| *at >= millis(now - seen_retention(id)))
                 .filter_map(|(id, at)| {
                     let key = K::from_stored(&id).zip(from_millis(at));
                     if key.is_none() {
@@ -675,7 +714,20 @@ impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
             }
             None => None,
         };
-        let (seen, charges, cutoff) = loaded.unwrap_or_default();
+        let (seen, charges, mut cutoff) = loaded.unwrap_or_default();
+        if let Some(future) = cutoff.filter(|cutoff| *cutoff > now) {
+            // The clock was ahead when it was stored: resume from now, and
+            // store that, or no restart would catch up until real time
+            // passes it.
+            eprintln!(
+                "watch: the stored cutoff {} is in the future; resuming from now",
+                future.to_rfc3339()
+            );
+            cutoff = Some(now);
+            if let Some(store) = &store {
+                store.reset_cutoff(now).await;
+            }
+        }
         if cutoff.is_none()
             && let Some(store) = &store
         {
@@ -711,7 +763,7 @@ impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
         self.seen.record(new_keys, polled_at);
         if polled_at - self.last_cleanup >= CLEANUP_EVERY {
             self.last_cleanup = polled_at;
-            self.seen.forget_before(polled_at - SEEN_RETENTION);
+            self.seen.forget_old(polled_at);
             self.budget.charges(polled_at);
             if let Some(store) = &self.store {
                 store.clean_up(polled_at).await;
