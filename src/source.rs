@@ -184,7 +184,7 @@ pub fn format_proactive_message(
             // added below may name the run.
             let reply = match out.reply.trim() {
                 "" => "(the agent gave no answer)".to_string(),
-                reply => discord::neutralize_footers(reply),
+                reply => discord::defuse_bot_markers(reply),
             };
             let footer = out
                 .reference
@@ -195,7 +195,7 @@ pub fn format_proactive_message(
         }
         Err(err) => format!(
             "{failed_header}{link}\n{}",
-            discord::neutralize_footers(&err.to_string())
+            discord::defuse_bot_markers(&err.to_string())
         ),
     }
 }

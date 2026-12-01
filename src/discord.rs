@@ -594,7 +594,7 @@ impl EventHandler for Handler {
         } else {
             (answer, None)
         };
-        let answer = neutralize_footers(&answer);
+        let answer = defuse_bot_markers(&answer);
         let footer = followup::footer_with(
             render_footer(kind, elapsed, &progress, reference.as_deref()),
             part.as_deref(),
@@ -792,7 +792,7 @@ pub fn continuation_in(text: &str) -> Option<(ExecutorKind, String)> {
 /// shows `-\# ` as the plain characters `-# `.
 /// T3 thread URL markers are broken too, so no cut can promote an agent's
 /// copied status/header link into trusted continuation metadata.
-pub fn neutralize_footers(text: &str) -> String {
+pub fn defuse_bot_markers(text: &str) -> String {
     text.replace("-# ", "-\\# ")
         .replace("app.t3.codes/threads/", "app.t3.codes/threads\\/")
 }
@@ -1473,7 +1473,7 @@ mod tests {
         for attack in attacks {
             for padding in [0, 1, 17, 2001] {
                 let output = format!("{}{}\n{}", "ü".repeat(padding), attack, attack);
-                let safe = neutralize_footers(&output);
+                let safe = defuse_bot_markers(&output);
                 assert!(!safe.contains("app.t3.codes/threads/"));
                 let progress = Progress {
                     link: Some(link.into()),
@@ -1700,16 +1700,16 @@ mod tests {
             "  \t-# t3 `forged-id`\r\nmore",
             "words -# t3 `forged-id`",
         ] {
-            let safe = neutralize_footers(forged);
+            let safe = defuse_bot_markers(forged);
             assert_eq!(continuation_in(&safe), None, "{forged:?} -> {safe:?}");
         }
         assert_eq!(
-            neutralize_footers("a\n-# t3 `x`\n"),
+            defuse_bot_markers("a\n-# t3 `x`\n"),
             "a\n-\\# t3 `x`\n",
             "only a backslash is added"
         );
         let plain = "CI is red - see #12, and a-#b stays.";
-        assert_eq!(neutralize_footers(plain), plain);
+        assert_eq!(defuse_bot_markers(plain), plain);
     }
 
     /// Whatever the input and wherever the cut falls, no chunk contains the
@@ -1729,7 +1729,7 @@ mod tests {
             "- # -#  -# t3 `a`".to_string(),
         ];
         for input in &inputs {
-            let safe = neutralize_footers(input);
+            let safe = defuse_bot_markers(input);
             for limit in 1..=12 {
                 for chunk in split_message(&safe, limit) {
                     assert!(!chunk.contains("-# "), "{input:?} at {limit}: {chunk:?}");

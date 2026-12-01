@@ -218,7 +218,7 @@ pub fn clean_note(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     // A cut only shortens the end, so it cannot rebuild a broken marker.
-    discord::neutralize_footers(&flat)
+    discord::defuse_bot_markers(&flat)
         .chars()
         .take(NOTE_MAX)
         .collect::<String>()
@@ -537,7 +537,7 @@ pub fn fired_message(
         .unwrap_or_default();
     let body = match body.trim() {
         "" => "(the agent gave no answer)".to_string(),
-        body => discord::neutralize_footers(body),
+        body => discord::defuse_bot_markers(body),
     };
     let footer = footer_with(
         discord::render_footer(executor, elapsed, progress, reference),
@@ -561,7 +561,7 @@ pub fn failed_message(project: &str, progress: &Progress, error: &str) -> String
     let short: String = flat.chars().take(300).collect();
     format!(
         "⚠️ Follow-up in `{project}` failed{link}\n{}",
-        discord::neutralize_footers(&short)
+        discord::defuse_bot_markers(&short)
     )
 }
 
