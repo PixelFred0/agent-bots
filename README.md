@@ -553,16 +553,27 @@ failed requests are reported by status and path only.
 - **Silent unless needed.** If the agent answers `NOTHING_TO_REPORT`, nothing
   is posted.
 - **Gentle with the API.** A 30-second timeout, responses capped at 4 MB, no
-  redirects at all, and after HTTP 429 the client waits for `Retry-After`
-  (a minute without it, at most an hour). With the default 300 seconds a watch
+  redirects at all, and after HTTP 429 the client waits: for `Retry-After`
+  when the response has one (PostHog documents it for the query read budget),
+  else a minute; at most an hour. With the default 300 seconds a watch
   makes about 24 requests an hour.
 - **Quiet on transient poll errors.** As for Sentry: one notice after polling
   has failed for more than 30 minutes.
 - **Try it by hand:** `POSTHOG_API_KEY=... agent-bots agent-bots.toml
-  --poll-posthog-once` polls every watch once and prints the issues that are
-  big right now, starts no agent run, posts nothing and neither reads nor
-  writes the state store (so it cannot tell which of them a running watch has
-  already reported). It does not need `DISCORD_TOKEN`.
+  --poll-posthog-once` polls every watch once and prints each big issue with
+  what a running watch would do with it: *baseline* (first poll, recorded
+  without a run), *already seen*, *would run*, or *would be skipped by the
+  hourly cap*. It starts no agent run, posts nothing and changes nothing in the
+  state store: it only reads an existing file (none is created; without one, or
+  when it cannot be opened, it says so and prints which issues qualify only).
+  It does not need `DISCORD_TOKEN`.
+- **More big issues than the pages read.** When more issues qualify than five
+  pages per ordering hold, those beyond stay undiscovered for as long as the
+  earlier ones remain listed; the full-page warning in the log is the sign to
+  raise the thresholds.
+- **Lowering the thresholds** makes every issue that now qualifies eligible at
+  once: the hourly cap runs some, and the rest get the skipped notice and count
+  as seen.
 
 **PostHog event runs are enforced read-only,** like GitHub and Sentry: startup
 refuses a watch whose channel is not `claude` with `permission_mode = "plan"`,

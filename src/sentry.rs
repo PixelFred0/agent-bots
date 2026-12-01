@@ -881,6 +881,17 @@ impl SentryClient {
         Ok(url)
     }
 
+    /// Moves the shared deadline after a rate-limited `response`, to the
+    /// later of the stored and the new one. Any other response leaves it:
+    /// requests run concurrently (one loop per watch), and a success that was
+    /// already in flight must not clear another request's backoff.
+    fn note_backoff(&self, response: &HttpResponse, now: DateTime<Utc>) {
+        if let Some(until) = backoff_until(response, now) {
+            let mut not_before = self.not_before.lock().expect("not poisoned");
+            *not_before = Some(not_before.map_or(until, |stored| stored.max(until)));
+        }
+    }
+
     async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
         let now = Utc::now();
         if let Some(until) = *self.not_before.lock().expect("not poisoned")
@@ -892,7 +903,7 @@ impl SentryClient {
             );
         }
         let response = self.transport.get(url).await?;
-        *self.not_before.lock().expect("not poisoned") = backoff_until(&response, Utc::now());
+        self.note_backoff(&response, Utc::now());
         if response.status != 200 {
             bail!("GET {} returned HTTP {}", url.path(), response.status);
         }
@@ -2355,5 +2366,34 @@ mod tests {
         );
         poll_once_with(&config, &client).await.unwrap();
         assert!(!dir.path().join("state").exists());
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_success_does_not_clear_a_rate_limit_backoff() {
+        let client = SentryClient::new(FakeTransport::new(Vec::new()), base());
+        let now = Utc::now();
+        client.note_backoff(
+            &HttpResponse {
+                status: 429,
+                retry_after: Some("600".into()),
+                ..HttpResponse::default()
+            },
+            now,
+        );
+        // A request sent before the 429 returns 200 with room left.
+        client.note_backoff(
+            &HttpResponse {
+                status: 200,
+                rate_limit_remaining: Some("40".into()),
+                ..HttpResponse::default()
+            },
+            now,
+        );
+        let err = client.list_new_issues(&watch(), now).await.unwrap_err();
+        assert!(err.to_string().contains("rate limit"), "{err}");
+        assert_eq!(
+            *client.not_before.lock().unwrap(),
+            Some(now + TimeDelta::seconds(600))
+        );
     }
 }

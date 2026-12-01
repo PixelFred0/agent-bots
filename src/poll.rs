@@ -690,9 +690,9 @@ impl WatchStore {
     }
 
     /// Seen events, charges of the last hour and the cutoff; `None` when the
-    /// store cannot be read.
+    /// store cannot be read. Only reads.
     #[allow(clippy::type_complexity)]
-    async fn load<K: StoredKey + Send + 'static>(
+    pub async fn load<K: StoredKey + Send + 'static>(
         &self,
         now: DateTime<Utc>,
     ) -> Option<(

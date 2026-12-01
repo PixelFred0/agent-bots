@@ -671,6 +671,17 @@ impl PosthogClient {
         Ok(url)
     }
 
+    /// Moves the shared deadline after a rate-limited `response`, to the
+    /// later of the stored and the new one. Any other response leaves it:
+    /// requests run concurrently (one loop per watch), and a success that was
+    /// already in flight must not clear another request's backoff.
+    fn note_backoff(&self, response: &HttpResponse, now: DateTime<Utc>) {
+        if let Some(until) = backoff_until(response, now) {
+            let mut not_before = self.not_before.lock().expect("not poisoned");
+            *not_before = Some(not_before.map_or(until, |stored| stored.max(until)));
+        }
+    }
+
     async fn post(&self, url: &Url, body: &str) -> anyhow::Result<HttpResponse> {
         let now = Utc::now();
         if let Some(until) = *self.not_before.lock().expect("not poisoned")
@@ -682,7 +693,7 @@ impl PosthogClient {
             );
         }
         let response = self.transport.post_json(url, body).await?;
-        *self.not_before.lock().expect("not poisoned") = backoff_until(&response, Utc::now());
+        self.note_backoff(&response, Utc::now());
         if response.status != 200 {
             bail!("POST {} returned HTTP {}", url.path(), response.status);
         }
@@ -1045,9 +1056,68 @@ fn client_for(config: &Config, token: String) -> anyhow::Result<PosthogClient> {
     ))
 }
 
+/// What a running watch would do with a big issue on its next poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The watch has never completed a poll: recorded as seen, no run.
+    Baseline,
+    /// Already reported (or skipped) earlier.
+    AlreadySeen,
+    /// Would start a run.
+    WouldRun,
+    /// Would be listed in the skipped notice: the hourly cap is used up.
+    WouldSkip,
+}
+
+impl Verdict {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline (first poll: recorded without a run)",
+            Self::AlreadySeen => "already seen",
+            Self::WouldRun => "would run",
+            Self::WouldSkip => "would be skipped by the hourly cap",
+        }
+    }
+}
+
+/// A watch's stored state, as read for `--poll-posthog-once`.
+pub struct StoredState {
+    pub polled: bool,
+    pub seen: HashSet<IssueId>,
+    pub charges: Vec<DateTime<Utc>>,
+}
+
+/// What the next poll would do with each big issue (biggest first), from
+/// the stored state, without changing it. Pure.
+pub fn classify(
+    watch: &PosthogWatch,
+    issues: &[PosthogIssue],
+    state: &StoredState,
+    now: DateTime<Utc>,
+) -> Vec<Verdict> {
+    if !state.polled {
+        return vec![Verdict::Baseline; issues.len()];
+    }
+    let mut budget =
+        poll::RunBudget::from_charges(watch.max_runs_per_hour, state.charges.clone(), now);
+    issues
+        .iter()
+        .map(|issue| {
+            if state.seen.contains(&issue.id) {
+                Verdict::AlreadySeen
+            } else if budget.try_acquire(now) {
+                Verdict::WouldRun
+            } else {
+                Verdict::WouldSkip
+            }
+        })
+        .collect()
+}
+
 /// Manual test hook (`--poll-posthog-once`): polls every watch once, prints
-/// which issues are big, starts no agent runs, posts nothing and never opens
-/// the state store.
+/// which issues are big and what a running watch would do with each, starts
+/// no agent runs, posts nothing and changes nothing in the state store (it
+/// only reads it, when the file exists).
 pub async fn poll_once(config: &Config, token: String) -> anyhow::Result<()> {
     if config.posthog_watches().is_empty() {
         println!("No [[posthog.watch]] entries configured.");
@@ -1057,8 +1127,23 @@ pub async fn poll_once(config: &Config, token: String) -> anyhow::Result<()> {
     poll_once_with(config, &client).await
 }
 
+/// Opens an existing state file to read it; never creates one.
+fn open_for_reading(path: &std::path::Path) -> Result<Arc<Store>, String> {
+    if !path.exists() {
+        return Err("no state file yet".into());
+    }
+    Store::open(path)
+        .map(Arc::new)
+        .map_err(|err| format!("cannot open the state store: {err:#}"))
+}
+
 /// [`poll_once`] with the client given.
 async fn poll_once_with(config: &Config, client: &PosthogClient) -> anyhow::Result<()> {
+    let store = open_for_reading(&config.state_path);
+    if let Err(why) = &store {
+        println!("State store: {why}; printing which issues qualify only.");
+    }
+    let now = Utc::now();
     for watch in config.posthog_watches() {
         let issues = client
             .list_big_issues(watch)
@@ -1076,18 +1161,35 @@ async fn poll_once_with(config: &Config, client: &PosthogClient) -> anyhow::Resu
             println!("  (no issue is that big)");
             continue;
         }
-        for issue in &issues {
+        let state = match &store {
+            Ok(store) => {
+                let label = format!("posthog {}", watch.name());
+                WatchStore::new(store.clone(), "posthog", watch_key(watch), label)
+                    .load::<IssueId>(now)
+                    .await
+                    .map(|(seen, charges, cutoff)| StoredState {
+                        polled: cutoff.is_some(),
+                        seen: seen.into_iter().map(|(id, _)| id).collect(),
+                        charges,
+                    })
+            }
+            Err(_) => None,
+        };
+        let verdicts = state
+            .as_ref()
+            .map(|state| classify(watch, &issues, state, now));
+        for (i, issue) in issues.iter().enumerate() {
+            let verdict = verdicts
+                .as_ref()
+                .map(|v| v[i].label())
+                .unwrap_or("qualifies");
             println!(
-                "  big ({} occurrences, {} users): {}",
+                "  {verdict} ({} occurrences, {} users): {}",
                 issue.occurrences,
                 issue.users,
                 issue_header(watch, issue, client.base())
             );
         }
-        println!(
-            "  A running watch reports each of these once, unless it has already reported it; \
-             on its first poll ever it records them all as seen without a run."
-        );
     }
     Ok(())
 }
@@ -1838,7 +1940,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn poll_posthog_once_writes_no_state() {
+    async fn poll_posthog_once_without_a_state_file_creates_none() {
         let dir = tempfile::tempdir().unwrap();
         let mut config: Config =
             toml::from_str("prompt_template = \"{task}\"\n[discord]\nallowed_user_ids = [1]")
@@ -1851,5 +1953,132 @@ mod tests {
         let client = PosthogClient::new(FakeTransport::new(both(&[(ID_A, 100, 1)])), base());
         poll_once_with(&config, &client).await.unwrap();
         assert!(!dir.path().join("state").exists());
+    }
+
+    /// Every file in `dir` with its bytes.
+    fn snapshot(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .map(|p| (p.display().to_string(), std::fs::read(&p).unwrap()))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[tokio::test]
+    async fn poll_posthog_once_leaves_an_existing_store_byte_for_byte_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Utc::now() - TimeDelta::minutes(30);
+        let mut state = start_watch(&dir, t0).await;
+        poll_at(&mut state, nothing(), t0).await;
+        poll_at(
+            &mut state,
+            both(&[(ID_A, 100, 1)]),
+            t0 + TimeDelta::minutes(1),
+        )
+        .await;
+        drop(state);
+        let before = snapshot(dir.path());
+
+        let mut config: Config =
+            toml::from_str("prompt_template = \"{task}\"\n[discord]\nallowed_user_ids = [1]")
+                .unwrap();
+        config.state_path = dir.path().join("state.db");
+        config.posthog = Some(PosthogConfig {
+            base_url: "https://eu.posthog.com".into(),
+            watch: vec![watch()],
+        });
+        let client = PosthogClient::new(
+            FakeTransport::new(both(&[(ID_A, 100, 1), (ID_B, 90, 1)])),
+            base(),
+        );
+        poll_once_with(&config, &client).await.unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    #[test]
+    fn the_once_flag_tells_the_four_cases_apart() {
+        let now = utc("2026-12-01T10:00:00Z");
+        let mut w = watch();
+        w.max_runs_per_hour = 2;
+        let ids: Vec<String> = (0..4)
+            .map(|i| format!("01890000-0000-7000-8000-00000000020{i}"))
+            .collect();
+        let issues: Vec<PosthogIssue> = ids.iter().map(|id| issue(id, 100, 1)).collect();
+        let new_watch = StoredState {
+            polled: false,
+            seen: HashSet::new(),
+            charges: Vec::new(),
+        };
+        assert_eq!(
+            classify(&w, &issues, &new_watch, now),
+            vec![Verdict::Baseline; 4]
+        );
+        // One seen, one charge already this hour: one more run, then the cap.
+        let running = StoredState {
+            polled: true,
+            seen: [issues[0].id.clone()].into(),
+            charges: vec![now - TimeDelta::minutes(10)],
+        };
+        let verdicts = classify(&w, &issues, &running, now);
+        assert_eq!(
+            verdicts,
+            vec![
+                Verdict::AlreadySeen,
+                Verdict::WouldRun,
+                Verdict::WouldSkip,
+                Verdict::WouldSkip
+            ]
+        );
+        let labels: HashSet<&str> = [
+            Verdict::Baseline,
+            Verdict::AlreadySeen,
+            Verdict::WouldRun,
+            Verdict::WouldSkip,
+        ]
+        .iter()
+        .map(|v| v.label())
+        .collect();
+        assert_eq!(labels.len(), 4);
+        // A charge older than an hour no longer counts.
+        let old = StoredState {
+            polled: true,
+            seen: HashSet::new(),
+            charges: vec![now - TimeDelta::hours(2); 5],
+        };
+        assert_eq!(
+            classify(&w, &issues[..2], &old, now),
+            vec![Verdict::WouldRun; 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_success_does_not_clear_a_rate_limit_backoff() {
+        let client = PosthogClient::new(FakeTransport::new(Vec::new()), base());
+        let now = Utc::now();
+        let limited = HttpResponse {
+            status: 429,
+            retry_after: Some("600".into()),
+            body: String::new(),
+        };
+        // Request B is rate limited; request A, sent before, returns 200 after.
+        client.note_backoff(&limited, now);
+        client.note_backoff(&ok("{}"), now);
+        let err = client.list_big_issues(&watch()).await.unwrap_err();
+        assert!(
+            err.to_string().contains("rate limit"),
+            "in-flight 200 erased the 429 backoff: {err}"
+        );
+        // A shorter later backoff does not shorten the stored one.
+        let shorter = HttpResponse {
+            retry_after: Some("5".into()),
+            ..limited
+        };
+        client.note_backoff(&shorter, now);
+        assert_eq!(
+            *client.not_before.lock().unwrap(),
+            Some(now + TimeDelta::seconds(600))
+        );
     }
 }
