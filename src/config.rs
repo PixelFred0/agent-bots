@@ -9,6 +9,9 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::github::{
+    GithubConfig, MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_branch, validate_repo,
+};
 use crate::schedule::Schedule;
 
 /// Placeholder in `prompt_template` that is replaced by the user's text.
@@ -27,6 +30,9 @@ pub struct Config {
     /// Check-ins the bot starts by itself.
     #[serde(default)]
     pub schedules: Vec<Schedule>,
+    /// GitHub repositories to poll for CI failures and new issues.
+    #[serde(default)]
+    pub github: GithubConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -258,6 +264,80 @@ impl Config {
         }
         if t3.timeout_secs == 0 || config.executors.claude.timeout_secs == 0 {
             bail!("timeout_secs must be greater than 0");
+        }
+
+        if config.github.command.trim().is_empty() {
+            bail!("github.command must not be empty");
+        }
+        for watch in &config.github.watch {
+            validate_repo(&watch.repo)?;
+            if watch.poll_secs < MIN_POLL_SECS {
+                bail!(
+                    "github.watch for `{}`: poll_secs = {} must be at least {MIN_POLL_SECS}",
+                    watch.repo,
+                    watch.poll_secs
+                );
+            }
+            if watch.max_runs_per_hour < MIN_MAX_RUNS_PER_HOUR {
+                bail!(
+                    "github.watch for `{}`: max_runs_per_hour = {} must be at least {MIN_MAX_RUNS_PER_HOUR}",
+                    watch.repo,
+                    watch.max_runs_per_hour
+                );
+            }
+            if watch.events.is_empty() {
+                bail!(
+                    "github.watch for `{}`: events must not be empty",
+                    watch.repo
+                );
+            }
+            let mut seen_events = HashSet::new();
+            for event in &watch.events {
+                if !seen_events.insert(*event) {
+                    bail!(
+                        "github.watch for `{}`: duplicate event `{event:?}`",
+                        watch.repo
+                    );
+                }
+            }
+            if let Some(branches) = &watch.branches {
+                if branches.is_empty() {
+                    bail!(
+                        "github.watch for `{}`: branches must not be empty (omit it to watch the default branch)",
+                        watch.repo
+                    );
+                }
+                for branch in branches {
+                    validate_branch(branch)
+                        .with_context(|| format!("github.watch for `{}`", watch.repo))?;
+                }
+            }
+            let Some(route) = config.discord.route(watch.channel_id) else {
+                bail!(
+                    "github.watch for `{}`: channel {} is not listed under discord.channels",
+                    watch.repo,
+                    watch.channel_id
+                );
+            };
+            if route.executor != ExecutorKind::Claude {
+                bail!(
+                    "github.watch for `{}`: channel {} uses executor `{}`, but GitHub event runs \
+                     must use the `claude` executor with `executors.claude.permission_mode = \"plan\"` \
+                     because issue text and CI logs come from strangers and run unattended",
+                    watch.repo,
+                    watch.channel_id,
+                    route.executor
+                );
+            }
+            if config.executors.claude.permission_mode != PermissionMode::Plan {
+                bail!(
+                    "github.watch for `{}`: executors.claude.permission_mode is `{}`, but GitHub \
+                     event runs require `plan` because issue text and CI logs come from strangers \
+                     and run unattended, and plan mode is the only read-only setting",
+                    watch.repo,
+                    config.executors.claude.permission_mode.as_cli_arg()
+                );
+            }
         }
 
         Ok(config)
@@ -509,5 +589,110 @@ model = "sonnet"
             expand_home(Path::new("/abs")).unwrap(),
             PathBuf::from("/abs")
         );
+    }
+
+    fn with_github(body: &str) -> String {
+        format!("{}\n{body}\n", sample())
+    }
+
+    #[test]
+    fn parses_github_watch_with_defaults() {
+        let text = with_github(
+            r#"
+[[github.watch]]
+repo = "owner/name"
+channel_id = 1002
+events = ["ci_failure", "issue_opened"]
+"#,
+        );
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.github.command, "gh");
+        assert_eq!(config.github.watch.len(), 1);
+        let watch = &config.github.watch[0];
+        assert_eq!(watch.repo, "owner/name");
+        assert_eq!(watch.channel_id, 1002);
+        assert_eq!(watch.poll_secs, 120);
+        assert_eq!(watch.max_runs_per_hour, 6);
+        assert_eq!(watch.branches, None);
+    }
+
+    #[test]
+    fn rejects_github_watch_on_non_claude_or_non_plan_channel() {
+        // Channel 1001 uses t3, not claude.
+        let t3_watch = with_github(
+            r#"
+[[github.watch]]
+repo = "owner/name"
+channel_id = 1001
+events = ["ci_failure"]
+"#,
+        );
+        let err = Config::parse(&t3_watch).unwrap_err().to_string();
+        assert!(err.contains("claude") && err.contains("plan"), "{err}");
+
+        // Channel 1002 uses claude, but permission_mode is acceptEdits.
+        let non_plan = with_github(
+            r#"
+[[github.watch]]
+repo = "owner/name"
+channel_id = 1002
+events = ["ci_failure"]
+"#,
+        )
+        .replace(
+            "permission_mode = \"plan\"",
+            "permission_mode = \"acceptEdits\"",
+        );
+        let err = Config::parse(&non_plan).unwrap_err().to_string();
+        assert!(err.contains("plan"), "{err}");
+    }
+
+    #[test]
+    fn rejects_malformed_github_watches_and_unknown_keys() {
+        for (body, why) in [
+            ("[github]\ntoken = \"ghp_secret\"\n", "token key rejected"),
+            (
+                "[[github.watch]]\nrepo = \"bad repo\"\nchannel_id = 1002\nevents = [\"ci_failure\"]",
+                "invalid repo",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 9999\nevents = [\"ci_failure\"]",
+                "unconfigured channel",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = []",
+                "empty events",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\", \"ci_failure\"]",
+                "duplicate event",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\npoll_secs = 30",
+                "poll_secs below 60",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nmax_runs_per_hour = 0",
+                "max_runs_per_hour below 1",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nbranches = []",
+                "empty branches",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nbranches = [\"--evil\"]",
+                "branch starting with dash",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"push\"]",
+                "unknown event kind",
+            ),
+            (
+                "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nunknown = 1",
+                "unknown watch key",
+            ),
+        ] {
+            assert!(Config::parse(&with_github(body)).is_err(), "{why}");
+        }
     }
 }

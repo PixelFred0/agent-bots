@@ -14,19 +14,23 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, scheduled check-ins |
-| Tested on | macOS only, with T3 Code and Claude Code installed |
-| Planned | webhook sources (GitHub CI, Sentry) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues) |
+| Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
+| Planned | more external event sources (Sentry, PostHog), persistent seen-event state across restarts |
 | Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision |
 | Not covered live yet | conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins |
 
-It has two sources and two executors:
+It has three sources and two executors:
 
 - **Source: Discord.** Mention the bot in a configured channel; the message
   text (without the mention) becomes the task.
 - **Source: schedules.** On a clock, the bot runs a prompt from the config and
   posts the result in a channel, but only when something needs you. See
   [Scheduled check-ins](#scheduled-check-ins).
+- **Source: GitHub.** Polls watched repositories through the `gh` CLI for
+  failed CI runs and newly opened issues, runs a read-only triage agent, and
+  posts the result in the watch's channel. See
+  [GitHub event source](#github-event-source).
 - **Executor `t3`:** runs the task as a T3 Code thread with
   `t3 thread start <project> - --json`, then follows it with `t3 thread show`.
 - **Executor `claude`:** runs the task with Claude Code headless,
@@ -117,6 +121,60 @@ A check-in runs in the project folder itself, even where the channel gives
 mentions a fresh `worktree`. With the `t3` executor every check-in, silent or
 not, leaves a thread in T3 Code.
 
+## GitHub event source
+
+A `[[github.watch]]` entry makes the bot poll a GitHub repository through the
+already-signed-in `gh` CLI (no token in the config and no public IP required).
+When a watched event appears, the bot starts a read-only triage run in the
+watch channel's project and posts the result there:
+
+> 🚨 CI failed in owner/name on main: CI · <https://github.com/owner/name/actions/runs/12345>
+> `cargo clippy` failed in `src/config.rs` …
+>
+> -# claude `<session id>`
+
+Or for a new issue:
+
+> 📝 New issue #42 in owner/name: Crash on startup · <https://github.com/owner/name/issues/42>
+> Likely caused by …
+>
+> -# claude `<session id>`
+
+```toml
+[github]
+command = "gh"
+
+[[github.watch]]
+repo = "owner/name"
+channel_id = 345678901234567890        # must be a claude channel with permission_mode = "plan"
+events = ["ci_failure", "issue_opened"]
+# branches = ["main"]                  # optional for ci_failure; omitted = default branch only
+poll_secs = 120                        # default 120, minimum 60
+max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour cap since daemon start; forgotten on restart
+```
+
+- **Only new events, once per run.** Only events created after the daemon
+  started are acted on, tracked in an in-memory seen set (persistence across
+  restarts comes with a later item). An issue that is opened and closed again
+  between two polls gets no triage (only currently open issues are polled).
+- **Bounded run rate.** Each watch starts at most `max_runs_per_hour` triage
+  runs (default `6`, minimum `1`) in any rolling hour; the counter tracks runs
+  started since the daemon started and is forgotten on restart. Events beyond
+  the cap are marked seen and skipped, and the bot posts one summary message
+  per poll with the count and up to ten GitHub links.
+- **Silent unless needed.** Just like scheduled check-ins, if the triage agent
+  answers `NOTHING_TO_REPORT`, nothing is posted.
+- **Answer it like any bot message.** Reply to the message (ping on) to
+  continue in the same read-only Claude session.
+- **Quiet on transient poll errors.** Failed polls (network outage, rate limit,
+  missing `gh`) are logged and retried at the next interval with no channel
+  message, except one notice after polling has failed for more than 30 minutes
+  (and not again until a poll succeeds).
+- **Try it by hand:** `agent-bots agent-bots.toml --poll-github-once` polls
+  every watch once (treating daemon start as 24 hours ago), prints what it
+  would act on, starts no agent run and posts nothing. It does not need
+  `DISCORD_TOKEN`.
+
 ## Security: read this first
 
 A Discord message becomes a prompt for a coding agent running on this machine,
@@ -181,6 +239,22 @@ check-ins read-only:
   instruction can use it.
 - Give the tools the agent calls (`gh`) credentials that can only read, where
   you can.
+
+**GitHub event runs are enforced read-only at startup.** Issue titles, issue
+bodies, branch/workflow names and CI logs are written by strangers, and an
+event triage run has nobody watching it. `claude` with
+`permission_mode = "plan"` is the only setting in this code base where the
+agent cannot change anything whatever that text talks it into. Because of that,
+startup refuses any `[[github.watch]]` whose channel does not use the `claude`
+executor with `executors.claude.permission_mode = "plan"`. Untrusted text from
+GitHub is also size-capped (issue bodies to 4,000 characters, failed log tails
+to 6,000), wrapped in a delimited data block marked as untrusted, and
+sanitized before it appears in a Discord header. Because the last 6,000
+characters of a failed CI log go into the prompt and the agent's answer may
+repeat parts of them in Discord, only watch repositories whose CI logs you
+would be willing to see in that channel (a workflow that prints secrets into
+its logs could leak them there). `DISCORD_TOKEN` is removed from `gh`'s
+environment just as it is for `t3` and `claude`.
 
 Anyone who can read the Discord channel can read the answers, so use private
 channels.
@@ -323,15 +397,16 @@ again after every update.
 - `src/executor.rs`: the `Executor` trait (`Job` in, live `Progress` out, `RunOutput` or error
   out) and the shared child-process runner; `src/executor/{t3,claude}.rs`.
 - `src/schedule.rs`: the schedule source, plus the pure parts (when a schedule
-  is due, the no-catch-up rule, the silence sentinel, the check-in message).
-  It posts through its own Discord REST client, so it does not depend on the
-  gateway connection of the Discord source.
+  is due, the no-catch-up rule, the check-in prompt).
+- `src/github.rs`: the GitHub polling source (`gh` CLI wrapper, JSON parsing,
+  after-start/seen-once filtering, 30-minute poll failure health, untrusted
+  prompt/header sanitization, and `--poll-github-once`).
 - `src/config.rs`: the TOML config.
 - `src/store.rs`: SQLite state and versioned migrations.
 
-A webhook source (Sentry, GitHub, PostHog) is a new `Source` implementation
-plus a config section for its routes; the executors don't change. Its event
-text is written by strangers, so it needs its own safety design first.
+Additional event sources (Sentry, PostHog) follow the same `Source` +
+`ProactiveRunner` pattern as `src/github.rs`, with their own safety boundaries
+for untrusted external input.
 
 ## License
 
