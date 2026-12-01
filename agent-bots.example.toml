@@ -49,6 +49,9 @@ executor = "claude"
 [[schedules]]
 name = "morning-check"             # letters, digits, - and _
 channel_id = 234567890123456789    # a channel from above: gives project and executor
+# Or a channel that registers itself (needs [discord.auto_register]; idle
+# until it registers), or a Slack channel instead of channel_id:
+# slack_channel_id = "C0EXAMPLE01" # a channel under [[slack.channels]]
 at = "08:00"                       # daily, local time; or: every_minutes = 30
 weekdays = ["mon", "tue", "wed", "thu", "fri"]   # left out: every day
 # quiet_hours = "22:00-07:00"      # ticks in this window are skipped
@@ -60,7 +63,7 @@ the owner's review or answer? Do not change anything.
 
 # GitHub event source: poll repositories through the signed-in `gh` CLI for
 # failed CI runs and newly opened issues, run a read-only triage agent, and
-# post the result in the watch's Discord channel.
+# post the result in the watch's channel.
 #
 # Event runs are enforced read-only at startup: the watched channel must use
 # `executor = "claude"` and `[executors.claude]` must set `permission_mode = "plan"`.
@@ -72,13 +75,14 @@ the owner's review or answer? Do not change anything.
 # [[github.watch]]
 # repo = "owner/name"
 # channel_id = 345678901234567890    # a claude channel from above
+# # slack_channel_id = "C0EXAMPLE01" # instead of channel_id: a claude Slack channel
 # events = ["ci_failure", "issue_opened"]
 # # branches = ["main"]              # optional; omitted means the default branch only
 # poll_secs = 120                    # default 120, minimum 60
 # max_runs_per_hour = 6              # default 6, minimum 1; rolling-hour cap since daemon start; forgotten on restart
 
 # Sentry event source: poll Sentry projects for new unresolved issues, run a
-# read-only triage agent, and post the result in the watch's Discord channel.
+# read-only triage agent, and post the result in the watch's channel.
 # The token is NOT set here: export SENTRY_AUTH_TOKEN (a token with only the
 # event:read scope). The same read-only rule as for GitHub applies.
 # Try it without starting any runs: agent-bots agent-bots.toml --poll-sentry-once
@@ -90,6 +94,7 @@ the owner's review or answer? Do not change anything.
 # org = "example-org"
 # project = "example-project"
 # channel_id = 345678901234567890    # a claude channel from above
+# # slack_channel_id = "C0EXAMPLE01" # instead of channel_id: a claude Slack channel
 # # environment = "production"       # optional
 # # min_level = "error"              # "warning", "error" (default) or "fatal"
 # poll_secs = 120                    # default 120, minimum 60

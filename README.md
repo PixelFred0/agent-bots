@@ -14,11 +14,11 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), follow-ups the agent schedules for itself (off by default), Slack mentions over Socket Mode (channel and thread conversations, live status) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), follow-ups the agent schedules for itself (off by default), Slack mentions over Socket Mode (channel and thread conversations, live status); check-ins, GitHub and Sentry events and follow-ups post to a Discord channel from the config, a channel that registered itself, or a Slack channel (see [Where proactive messages go](#where-proactive-messages-go)) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
 | Planned | more external event sources (PostHog) |
-| Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision. On Slack: follow-ups, scheduled check-ins, GitHub and Sentry events and channel auto-registration (all Discord-only for now) |
-| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent, the Slack source against a real Slack workspace (tested against a local WebSocket server and payloads from Slack's documentation only) |
+| Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision. Channel auto-registration on Slack |
+| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent, the Slack source against a real Slack workspace (tested against a local WebSocket server and payloads from Slack's documentation only), proactive posts and follow-ups in a real Slack workspace (tested against a fake Web API only) |
 
 It has six sources and two executors:
 
@@ -126,8 +126,8 @@ the config file says so instead). Registered channels then behave exactly like
 configured ones: conversations, `new`, threads under them. A channel in the
 config always wins over a registration for the same id. Registrations are
 stored in the SQLite state (schema version 2) and loaded at startup.
-Scheduled check-ins and GitHub watches name a `channel_id` from the config file;
-they cannot target an auto-registered channel yet.
+Scheduled check-ins and GitHub and Sentry watches can post to a registered
+channel too; see [Where proactive messages go](#where-proactive-messages-go).
 
 A conversation remembers the project folder its run was started in. If the
 channel now routes to another folder (unregistered and registered again under
@@ -139,13 +139,65 @@ folder must be directly inside the resolved root, so `..`, slashes and symlinks
 that point outside the root are refused. Discord channel names with other
 characters cannot match; use `use <folder>` for them.
 
+## Where proactive messages go
+
+Everything the bot does on its own (scheduled check-ins, GitHub and Sentry
+events, follow-ups) posts to a **target**, and the target's route gives the
+project folder and the executor. Each `[[schedules]]`, `[[github.watch]]` and
+`[[sentry.watch]]` entry names exactly one of:
+
+- `channel_id = 234567890123456789`: a Discord channel. Either one under
+  `[[discord.channels]]`, or, when `[discord.auto_register]` is set, a channel
+  that registers itself (see below).
+- `slack_channel_id = "C0EXAMPLE01"`: a Slack channel under
+  `[[slack.channels]]`. Without a `[slack]` table this is a startup error.
+
+Both or neither is a startup error that names the entry. Follow-ups need no
+target: they come back to the conversation that scheduled them, on Discord or
+on Slack.
+
+**A Discord channel that is not in the config file** (issue #17). Without
+`[discord.auto_register]` an unknown `channel_id` is a startup error. With it,
+the entry is accepted and resolved while the daemon runs, before every run:
+
+- Found among the registrations, it is used with the registration's project
+  and executor. A channel in the config file wins over a registration for the
+  same id.
+- Not registered (yet): the daemon logs one line saying so, and the schedule or
+  watch stays idle (a watch does not even poll) until the channel registers.
+  The daemon does not exit.
+- A registration that disappears later: the next run is skipped with one log
+  line and no message anywhere; it resumes once the channel registers again.
+
+**Event runs stay read-only on every target.** A GitHub or Sentry watch runs
+only when its target's executor is `claude` and
+`executors.claude.permission_mode = "plan"`. A Discord or Slack channel from
+the config file is checked at startup. A registered channel takes its executor
+from `[discord.auto_register]`, so it is checked when it is resolved and again
+before each run; a registered channel that fails the check keeps the watch
+idle (logged once).
+
+**On Slack** a proactive message follows Slack's rules: every outside text is
+escaped (`&`, `<`, `>`), names are not linked, posts are paced and retried on
+rate limits like answers to mentions, long messages are split below 3,500
+characters, links are written `<url>`, and the last line carries executor,
+duration and the T3 link. There is no run reference in the text. Instead the
+run becomes the conversation of the thread under the message (under its first
+part, when it was split), so **to continue a proactive message on Slack, reply
+in its thread and mention the bot**. The channel's own conversation (and its
+pending follow-up) is left alone: a plain mention in the channel continues
+your own run as before. Posting uses Slack's Web API,
+so proactive messages go out even while the Socket Mode connection is down.
+On Discord nothing changes: reply to the message to continue its run.
+
 ## Scheduled check-ins
 
 A `[[schedules]]` entry makes the bot start a run by itself: daily at a local
 time (`at = "08:00"`) or every N minutes counted from midnight
 (`every_minutes = 30`), optionally on some `weekdays` only and never inside
-`quiet_hours`. The run happens in the project of the schedule's channel, with
-that channel's executor, and the result is posted there:
+`quiet_hours`. The run happens in the project of the schedule's target, with
+its executor, and the result is posted there (Discord shown; see
+[Where proactive messages go](#where-proactive-messages-go) for Slack):
 
 > 🔔 Check-in **morning-check** in `my-app` · [open in T3](…)
 > CI is red on `main` since the last merge: …
@@ -286,6 +338,7 @@ command = "gh"
 [[github.watch]]
 repo = "owner/name"
 channel_id = 345678901234567890        # must be a claude channel with permission_mode = "plan"
+# slack_channel_id = "C0EXAMPLE01"     # instead of channel_id: a claude Slack channel
 events = ["ci_failure", "issue_opened"]
 # branches = ["main"]                  # optional for ci_failure; omitted = default branch only
 poll_secs = 120                        # default 120, minimum 60
@@ -339,6 +392,7 @@ base_url = "https://sentry.io"          # default; e.g. "https://de.sentry.io" o
 org = "example-org"                     # organization slug
 project = "example-project"             # project slug
 channel_id = 345678901234567890         # must be a claude channel with permission_mode = "plan"
+# slack_channel_id = "C0EXAMPLE01"      # instead of channel_id: a claude Slack channel
 # environment = "production"            # optional: only issues seen in this environment
 # min_level = "error"                   # "warning", "error" (default) or "fatal"
 poll_secs = 120                         # default 120, minimum 60
@@ -469,10 +523,14 @@ the same state table (platform `slack`):
   and 90 seconds in all; a part of an answer that still fails is logged and the
   remaining parts are posted.
 
-**Not on Slack yet:** follow-ups (`FOLLOW_UP_IN`; a Slack run's prompt does not
-offer them and a directive in its answer stays plain text), scheduled check-ins,
-GitHub and Sentry events, and channel auto-registration. These stay
-Discord-only for now.
+- Follow-ups work in Slack conversations as on Discord (when `[follow_ups]` is
+  on): a new run's prompt offers them, a directive on the last line of the
+  answer is stripped and stored and shown in the last line, and the follow-up
+  continues the run in the same channel or thread, with the same limits.
+- Check-ins and GitHub and Sentry events can post to a Slack channel; see
+  [Where proactive messages go](#where-proactive-messages-go).
+
+**Not on Slack yet:** channel auto-registration.
 
 ### Create the Slack app
 

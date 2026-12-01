@@ -16,6 +16,38 @@ use crate::github::{
 use crate::schedule::Schedule;
 use crate::sentry::SentryConfig;
 
+/// Where a schedule or watch posts: `channel_id` (Discord) or
+/// `slack_channel_id` (Slack), exactly one of the two.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Destination {
+    Discord(u64),
+    Slack(String),
+}
+
+impl std::fmt::Display for Destination {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Destination::Discord(id) => write!(f, "Discord channel {id}"),
+            Destination::Slack(id) => write!(f, "Slack channel {id}"),
+        }
+    }
+}
+
+/// The destination of the config entry `what`, from its two fields.
+pub fn destination(
+    what: &str,
+    channel_id: Option<u64>,
+    slack_channel_id: Option<&str>,
+) -> anyhow::Result<Destination> {
+    match (channel_id, slack_channel_id) {
+        (Some(id), None) => Ok(Destination::Discord(id)),
+        (None, Some(id)) => Ok(Destination::Slack(id.to_string())),
+        _ => bail!(
+            "{what} needs exactly one of `channel_id` (Discord) and `slack_channel_id` (Slack)"
+        ),
+    }
+}
+
 /// Placeholder in `prompt_template` that is replaced by the user's text.
 pub const TASK_PLACEHOLDER: &str = "{task}";
 
@@ -96,7 +128,7 @@ impl crate::conversation::Route for SlackChannel {
 
 /// A Slack id: an uppercase letter from `first`, then 2 to 30 uppercase
 /// letters or digits.
-fn valid_slack_id(id: &str, first: &str) -> bool {
+pub(crate) fn valid_slack_id(id: &str, first: &str) -> bool {
     let mut chars = id.chars();
     chars.next().is_some_and(|c| first.contains(c))
         && (3..=31).contains(&id.len())
@@ -412,18 +444,16 @@ impl Config {
             }
         }
 
+        if let Some(slack) = &mut config.slack {
+            validate_slack(slack)?;
+        }
+
         let mut names = HashSet::new();
         for schedule in &config.schedules {
             if !names.insert(schedule.name.as_str()) {
                 bail!("schedule `{}` is configured twice", schedule.name);
             }
-            if config.discord.route(schedule.channel_id).is_none() {
-                bail!(
-                    "schedule `{}`: channel {} is not listed under discord.channels",
-                    schedule.name,
-                    schedule.channel_id
-                );
-            }
+            config.check_target(&format!("schedule `{}`", schedule.name), &schedule.target)?;
         }
 
         let t3 = &config.executors.t3;
@@ -489,12 +519,16 @@ impl Config {
                         .with_context(|| format!("github.watch for `{}`", watch.repo))?;
                 }
             }
-            let Some(route) = config.discord.route(watch.channel_id) else {
-                bail!(
-                    "github.watch for `{}`: channel {} is not listed under discord.channels",
-                    watch.repo,
-                    watch.channel_id
-                );
+            let what = format!("github.watch for `{}`", watch.repo);
+            let target = destination(&what, watch.channel_id, watch.slack_channel_id.as_deref())?;
+            config.check_target(&what, &target)?;
+            let Destination::Discord(channel_id) = target else {
+                config.check_slack_events(&what, &target)?;
+                continue;
+            };
+            // A registered channel is checked when it is resolved.
+            let Some(route) = config.discord.route(channel_id) else {
+                continue;
             };
             if route.executor != ExecutorKind::Claude {
                 bail!(
@@ -502,7 +536,7 @@ impl Config {
                      must use the `claude` executor with `executors.claude.permission_mode = \"plan\"` \
                      because issue text and CI logs come from strangers and run unattended",
                     watch.repo,
-                    watch.channel_id,
+                    channel_id,
                     route.executor
                 );
             }
@@ -518,9 +552,6 @@ impl Config {
         }
 
         config.validate_sentry()?;
-        if let Some(slack) = &mut config.slack {
-            validate_slack(slack)?;
-        }
 
         Ok(config)
     }
@@ -559,11 +590,16 @@ impl Config {
                     sentry::MIN_MAX_RUNS_PER_HOUR
                 );
             }
-            let Some(route) = self.discord.route(watch.channel_id) else {
-                bail!(
-                    "sentry.watch for `{name}`: channel {} is not listed under discord.channels",
-                    watch.channel_id
-                );
+            let what = format!("sentry.watch for `{name}`");
+            let target = destination(&what, watch.channel_id, watch.slack_channel_id.as_deref())?;
+            self.check_target(&what, &target)?;
+            let Destination::Discord(channel_id) = target else {
+                self.check_slack_events(&what, &target)?;
+                continue;
+            };
+            // A registered channel is checked when it is resolved.
+            let Some(route) = self.discord.route(channel_id) else {
+                continue;
             };
             if route.executor != ExecutorKind::Claude
                 || self.executors.claude.permission_mode != PermissionMode::Plan
@@ -574,11 +610,51 @@ impl Config {
                      because error messages and stack traces contain text chosen by whoever \
                      triggers the error and the run is unattended; plan mode is the only \
                      read-only setting",
-                    watch.channel_id,
+                    channel_id,
                     route.executor,
                     self.executors.claude.permission_mode.as_cli_arg()
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Checks a schedule's or watch's destination at load. A Discord channel
+    /// must be under `discord.channels`, unless `[discord.auto_register]` is
+    /// set: then it may be a channel that registers itself, resolved when the
+    /// daemon runs (issue #17). A Slack channel must be under `slack.channels`.
+    fn check_target(&self, what: &str, target: &Destination) -> anyhow::Result<()> {
+        match target {
+            Destination::Discord(id) => {
+                if self.discord.route(*id).is_none() && self.discord.auto_register.is_none() {
+                    bail!("{what}: channel {id} is not listed under discord.channels");
+                }
+            }
+            Destination::Slack(id) => {
+                let Some(slack) = &self.slack else {
+                    bail!("{what}: slack_channel_id needs a [slack] table");
+                };
+                if !valid_slack_id(id, "CG") {
+                    bail!("{what}: slack_channel_id is not a Slack channel id (C… or G…)");
+                }
+                if slack.route(id).is_none() {
+                    bail!("{what}: its slack_channel_id is not listed under slack.channels");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Event runs posting to a Slack channel: its executor must be read-only.
+    fn check_slack_events(&self, what: &str, target: &Destination) -> anyhow::Result<()> {
+        if let Destination::Slack(id) = target
+            && let Some(route) = self.slack.as_ref().and_then(|slack| slack.route(id))
+            && let Some(problem) = crate::source::read_only_problem(self, route.executor)
+        {
+            bail!(
+                "{what}: its Slack channel: {problem}, because the event text comes from \
+                 strangers and the run is unattended; plan mode is the only read-only setting"
+            );
         }
         Ok(())
     }
@@ -764,7 +840,7 @@ model = "sonnet"
         let config = Config::parse(&text).unwrap();
         assert_eq!(config.schedules.len(), 2);
         assert_eq!(config.schedules[0].name, "morning");
-        assert_eq!(config.schedules[1].channel_id, 1002);
+        assert_eq!(config.schedules[1].target, Destination::Discord(1002));
     }
 
     #[test]
@@ -892,7 +968,7 @@ events = ["ci_failure", "issue_opened"]
         assert_eq!(config.github.watch.len(), 1);
         let watch = &config.github.watch[0];
         assert_eq!(watch.repo, "owner/name");
-        assert_eq!(watch.channel_id, 1002);
+        assert_eq!(watch.channel_id, Some(1002));
         assert_eq!(watch.poll_secs, 120);
         assert_eq!(watch.max_runs_per_hour, 6);
         assert_eq!(watch.branches, None);
@@ -1241,5 +1317,148 @@ events = ["ci_failure"]
             text.contains("bot_token") && text.contains("line "),
             "{text}"
         );
+    }
+
+    // --- Targets: channel_id or slack_channel_id -------------------------
+
+    const SLACK: &str = "C0EXAMPLE01";
+
+    fn with_slack_channel(executor: &str) -> String {
+        format!(
+            "{}\n[slack]\n[[slack.channels]]\nchannel_id = \"{SLACK}\"\nproject = \"{}\"\nexecutor = \"{executor}\"\n",
+            sample(),
+            repo_dir()
+        )
+    }
+
+    fn with_auto_register(text: &str) -> String {
+        format!(
+            "{text}\n[discord.auto_register]\nguild_id = 1\nprojects_root = \"{}\"\nexecutor = \"claude\"\n",
+            repo_dir()
+        )
+    }
+
+    #[test]
+    fn every_entry_takes_exactly_one_of_channel_id_and_slack_channel_id() {
+        let schedule = |target: &str| {
+            with_slack_channel("claude")
+                + &format!("[[schedules]]\nname = \"m\"\n{target}at = \"08:00\"\nprompt = \"x\"\n")
+        };
+        let github = |target: &str| {
+            with_slack_channel("claude")
+                + &format!(
+                    "[[github.watch]]\nrepo = \"owner/name\"\n{target}events = [\"ci_failure\"]\n"
+                )
+        };
+        let sentry = |target: &str| {
+            with_slack_channel("claude")
+                + &format!(
+                    "[[sentry.watch]]\norg = \"example-org\"\nproject = \"example-project\"\n{target}"
+                )
+        };
+        let slack = format!("slack_channel_id = \"{SLACK}\"\n");
+        let both = format!("channel_id = 1002\n{slack}");
+
+        let config = Config::parse(&schedule(&slack)).unwrap();
+        assert_eq!(config.schedules[0].target, Destination::Slack(SLACK.into()));
+        let config = Config::parse(&github(&slack)).unwrap();
+        assert_eq!(
+            config.github.watch[0].destination(),
+            Destination::Slack(SLACK.into())
+        );
+        let config = Config::parse(&sentry(&slack)).unwrap();
+        assert_eq!(
+            config.sentry.watch[0].destination(),
+            Destination::Slack(SLACK.into())
+        );
+        let config = Config::parse(&sentry("channel_id = 1002\n")).unwrap();
+        assert_eq!(
+            config.sentry.watch[0].destination(),
+            Destination::Discord(1002)
+        );
+
+        for (text, entry) in [
+            (schedule(""), "schedule `m`"),
+            (schedule(&both), "schedule `m`"),
+            (github(""), "github.watch for `owner/name`"),
+            (github(&both), "github.watch for `owner/name`"),
+            (sentry(""), "sentry.watch for `example-org/example-project`"),
+            (
+                sentry(&both),
+                "sentry.watch for `example-org/example-project`",
+            ),
+        ] {
+            let err = format!("{:#}", Config::parse(&text).unwrap_err());
+            assert!(err.contains(entry), "{err}");
+            assert!(
+                err.contains(
+                    "exactly one of `channel_id` (Discord) and `slack_channel_id` (Slack)"
+                ),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slack_target_needs_slack_its_channel_and_for_events_a_read_only_executor() {
+        let entry = "[[schedules]]\nname = \"m\"\nslack_channel_id = \"C0EXAMPLE99\"\nat = \"08:00\"\nprompt = \"x\"\n";
+        let err = Config::parse(&format!("{}\n{entry}", sample())).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("slack_channel_id needs a [slack] table"),
+            "{err}"
+        );
+        let err = Config::parse(&(with_slack_channel("claude") + entry)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("schedule `m`: its slack_channel_id is not listed under slack.channels"),
+            "{err}"
+        );
+        let bad = entry.replace("C0EXAMPLE99", "general");
+        let err = Config::parse(&(with_slack_channel("claude") + &bad)).unwrap_err();
+        assert!(
+            err.to_string().contains("is not a Slack channel id"),
+            "{err}"
+        );
+
+        // A t3 Slack channel may get check-ins but not event runs.
+        let checkin = entry.replace("C0EXAMPLE99", SLACK);
+        Config::parse(&(with_slack_channel("t3") + &checkin)).unwrap();
+        let watch = format!(
+            "[[github.watch]]\nrepo = \"owner/name\"\nslack_channel_id = \"{SLACK}\"\nevents = [\"ci_failure\"]\n"
+        );
+        let err = Config::parse(&(with_slack_channel("t3") + &watch)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("github.watch for `owner/name`: its Slack channel: event runs must use the `claude` executor"),
+            "{err}"
+        );
+        let sentry = format!(
+            "[[sentry.watch]]\norg = \"o\"\nproject = \"p\"\nslack_channel_id = \"{SLACK}\"\n"
+        );
+        assert!(Config::parse(&(with_slack_channel("t3") + &sentry)).is_err());
+        Config::parse(&(with_slack_channel("claude") + &sentry)).unwrap();
+    }
+
+    #[test]
+    fn an_unlisted_discord_channel_is_accepted_only_with_auto_register() {
+        let schedule =
+            "[[schedules]]\nname = \"m\"\nchannel_id = 9999\nat = \"08:00\"\nprompt = \"x\"\n";
+        let github = "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 9999\nevents = [\"ci_failure\"]\n";
+        let sentry = "[[sentry.watch]]\norg = \"o\"\nproject = \"p\"\nchannel_id = 9999\n";
+        for entry in [schedule, github, sentry] {
+            let err = Config::parse(&format!("{}\n{entry}", sample())).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("channel 9999 is not listed under discord.channels"),
+                "{err}"
+            );
+            let config =
+                Config::parse(&with_auto_register(&format!("{}\n{entry}", sample()))).unwrap();
+            assert!(
+                config.discord.route(9999).is_none(),
+                "resolved when the daemon runs"
+            );
+        }
     }
 }
