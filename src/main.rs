@@ -3,6 +3,7 @@
 //! mapped project, and the answer is posted in Discord.
 
 mod config;
+mod conversation;
 mod discord;
 mod executor;
 mod followup;

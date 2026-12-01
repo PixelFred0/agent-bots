@@ -2,7 +2,7 @@
 //! a configured channel into a job, and replies with the agent's answer.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -15,6 +15,8 @@ use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 use crate::config::{ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind};
+use crate::conversation::{self, Decision, Platform, clock, decide, is_reset, one_line};
+pub use crate::conversation::{ConversationLocks, project_name};
 use crate::executor::{Executors, Job, Progress};
 use crate::followup;
 use crate::register::{self, Facts, Outcome, Unregister};
@@ -100,29 +102,11 @@ struct Handler {
     registered: Mutex<HashMap<u64, ChannelRoute>>,
 }
 
-/// One lock per conversation (channel or thread id). Shared by the Discord
-/// handler and the follow-up source, so a conversation never has two runs.
-#[derive(Default)]
-pub struct ConversationLocks(Mutex<HashMap<u64, Weak<tokio::sync::Mutex<()>>>>);
-
-impl ConversationLocks {
-    pub fn for_key(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.0.lock().unwrap();
-        locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
-        locks.insert(key, Arc::downgrade(&lock));
-        lock
-    }
-}
-
 impl Handler {
     async fn clear(&self, channel: u64) -> anyhow::Result<()> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            store.clear_conversation("discord", &channel.to_string())
+            store.clear_conversation(Platform::Discord.store_name(), &channel.to_string())
         })
         .await?
     }
@@ -135,7 +119,12 @@ impl Handler {
     ) -> anyhow::Result<()> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            store.set_conversation("discord", &channel.to_string(), &run, &project)
+            store.set_conversation(
+                Platform::Discord.store_name(),
+                &channel.to_string(),
+                &run,
+                &project,
+            )
         })
         .await?
     }
@@ -224,98 +213,14 @@ impl Handler {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Decision {
-    Run {
-        task: String,
-        continuation: Option<Conversation>,
-        reset: bool,
-    },
-    Reset,
-    Refuse(&'static str),
-}
-
-fn is_reset(task: &str) -> bool {
-    task.split_whitespace()
-        .next()
-        .is_some_and(|word| word.eq_ignore_ascii_case("new"))
-}
-
-fn decide(
-    route: &ChannelRoute,
-    task: &str,
-    reply: Option<&Conversation>,
-    stored: Option<&Conversation>,
-) -> Decision {
-    let reset = is_reset(task);
-    let task = if reset {
-        task.trim_start()[3..].trim()
-    } else {
-        task.trim()
-    };
-    if task.is_empty() {
-        return if reset {
-            Decision::Reset
-        } else {
-            Decision::Refuse("Mention me together with a task.")
-        };
-    }
-    let continuation = if reset {
-        None
-    } else {
-        reply
-            .or_else(|| {
-                (route.conversation == ConversationMode::Continue)
-                    .then_some(stored)
-                    .flatten()
-            })
-            .cloned()
-    };
-    if let Some(run) = &continuation {
-        if !valid_reference(&run.reference) {
-            return Decision::Refuse("Invalid conversation reference. Send @bot new <task>.");
-        }
-        if !continuation_allowed(route.executor, run.executor) {
-            return Decision::Refuse(
-                "That run uses a different executor from this channel. Send @bot new <task>.",
-            );
-        }
-    }
-    Decision::Run {
-        task: task.to_string(),
-        continuation,
-        reset,
-    }
-}
-
+/// The shared job builder, as a Discord conversation uses it.
 pub(crate) fn job_for(
     config: &Config,
     route: &ChannelRoute,
     task: &str,
     continuation: Option<Conversation>,
 ) -> Job {
-    let continuing = continuation.is_some();
-    Job {
-        project: route.project.clone(),
-        prompt: if continuing {
-            task.to_string()
-        } else if config.follow_ups.enabled {
-            format!(
-                "{}\n\n{}",
-                config.render_prompt(task),
-                followup::prompt_paragraph(&config.follow_ups)
-            )
-        } else {
-            config.render_prompt(task)
-        },
-        title: title_for(task),
-        worktree: if continuing {
-            None
-        } else {
-            route.worktree.clone()
-        },
-        continue_from: continuation.map(|run| run.reference),
-    }
+    conversation::job_for(config, route, task, continuation, Platform::Discord)
 }
 
 #[async_trait]
@@ -482,7 +387,11 @@ impl EventHandler for Handler {
             } else {
                 let project = route.project.clone();
                 tokio::task::spawn_blocking(move || {
-                    store.conversation("discord", &channel.to_string(), &project)
+                    store.conversation(
+                        Platform::Discord.store_name(),
+                        &channel.to_string(),
+                        &project,
+                    )
                 })
                 .await
                 .unwrap()
@@ -769,14 +678,6 @@ async fn send_split(
     Ok(())
 }
 
-/// The folder name of a project, for status lines.
-pub fn project_name(project: &std::path::Path) -> String {
-    project
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| project.display().to_string())
-}
-
 /// The route to run for a message, or `None` to ignore it silently.
 ///
 /// Acts only on human messages that mention the bot, come from an allowlisted
@@ -896,10 +797,6 @@ pub fn neutralize_footers(text: &str) -> String {
         .replace("app.t3.codes/threads/", "app.t3.codes/threads\\/")
 }
 
-fn continuation_allowed(configured: ExecutorKind, parsed: ExecutorKind) -> bool {
-    configured == parsed
-}
-
 fn reference_in_link(text: &str) -> Option<String> {
     let after = text.split("app.t3.codes/threads/").nth(1)?;
     let path = after.split(['>', ')', ' ', '\n']).next()?;
@@ -999,38 +896,9 @@ pub fn render_status(
     text
 }
 
-/// `m:ss`, or `h:mm:ss` from an hour on.
-fn clock(elapsed: Duration) -> String {
-    let secs = elapsed.as_secs();
-    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
-
-/// Whitespace collapsed to single spaces, cut to 300 characters.
-fn one_line(text: &str) -> String {
-    const MAX: usize = 300;
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() > MAX {
-        let mut cut: String = flat.chars().take(MAX).collect();
-        cut.push('…');
-        cut
-    } else {
-        flat
-    }
-}
-
-/// A short title for the run: the task's first line, cut to 60 characters.
+#[cfg(test)]
 fn title_for(task: &str) -> String {
-    let first = task.lines().next().unwrap_or("").trim();
-    let mut title: String = first.chars().take(60).collect();
-    if first.chars().count() > 60 {
-        title.push('…');
-    }
-    format!("Discord: {title}")
+    conversation::title_for(Platform::Discord, task)
 }
 
 #[cfg(test)]
