@@ -150,7 +150,7 @@ channel_id = 345678901234567890        # must be a claude channel with permissio
 events = ["ci_failure", "issue_opened"]
 # branches = ["main"]                  # optional for ci_failure; omitted = default branch only
 poll_secs = 120                        # default 120, minimum 60
-max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour run cap
+max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour cap since daemon start; forgotten on restart
 ```
 
 - **Only new events, once per run.** Only events created after the daemon
@@ -158,9 +158,10 @@ max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour run 
   restarts comes with a later item). An issue that is opened and closed again
   between two polls gets no triage (only currently open issues are polled).
 - **Bounded run rate.** Each watch starts at most `max_runs_per_hour` triage
-  runs (default `6`, minimum `1`) in any rolling hour. Events beyond the cap
-  are marked seen and skipped, and the bot posts one summary message per poll
-  with the count and up to ten GitHub links.
+  runs (default `6`, minimum `1`) in any rolling hour; the counter tracks runs
+  started since the daemon started and is forgotten on restart. Events beyond
+  the cap are marked seen and skipped, and the bot posts one summary message
+  per poll with the count and up to ten GitHub links.
 - **Silent unless needed.** Just like scheduled check-ins, if the triage agent
   answers `NOTHING_TO_REPORT`, nothing is posted.
 - **Answer it like any bot message.** Reply to the message (ping on) to

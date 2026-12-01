@@ -409,7 +409,7 @@ impl PollHealth {
 }
 
 /// Caps how many triage runs a watch may start within any rolling hour.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RunBudget {
     max_per_hour: usize,
     timestamps: VecDeque<DateTime<Utc>>,
@@ -446,23 +446,15 @@ impl RunBudget {
     }
 }
 
-/// Splits newly seen events into those allowed to run now and those skipped
-/// because the watch hit its rolling-hour run cap.
+/// Selects this poll's candidates without charging the live budget.
+/// Each candidate must acquire a real slot immediately before starting.
 pub fn partition_by_budget(
     events: Vec<GithubEvent>,
-    budget: &mut RunBudget,
+    budget: &RunBudget,
     now: DateTime<Utc>,
 ) -> (Vec<GithubEvent>, Vec<GithubEvent>) {
-    let mut to_run = Vec::new();
-    let mut skipped = Vec::new();
-    for event in events {
-        if budget.try_acquire(now) {
-            to_run.push(event);
-        } else {
-            skipped.push(event);
-        }
-    }
-    (to_run, skipped)
+    let mut snapshot = budget.clone();
+    events.into_iter().partition(|_| snapshot.try_acquire(now))
 }
 
 /// Renders one summary message for events skipped by `max_runs_per_hour`,
@@ -1013,15 +1005,23 @@ impl GithubSource {
                     if events.is_empty() {
                         continue;
                     }
-                    let (to_run, skipped) = partition_by_budget(events, &mut budget, Utc::now());
                     let (route, executor) = proactive
                         .route_and_executor(watch.channel_id)
                         .with_context(|| format!("github watch for {}", watch.repo))?;
-                    for event in &to_run {
+                    let (to_run, mut skipped) = partition_by_budget(events, &budget, Utc::now());
+                    for event in to_run {
+                        // Re-check and charge the rolling-hour budget at the
+                        // moment each run actually starts, so earlier runs'
+                        // durations do not let > max_runs_per_hour starts fall
+                        // into a single rolling hour.
+                        if !budget.try_acquire(Utc::now()) {
+                            skipped.push(event);
+                            continue;
+                        }
                         eprintln!(
                             "github {}: acting on {:?} in {}",
                             watch.repo,
-                            match event {
+                            match &event {
                                 GithubEvent::CiFailure(r) => EventKey::CiFailure(r.database_id),
                                 GithubEvent::IssueOpened(i) => EventKey::IssueOpened(i.number),
                             },
@@ -1030,7 +1030,7 @@ impl GithubSource {
                         match triage_event(
                             gh.as_ref(),
                             &watch.repo,
-                            event,
+                            &event,
                             route,
                             executor.as_ref(),
                         )
@@ -1687,40 +1687,44 @@ exit 1
         let mut budget = RunBudget::new(2);
         let t0 = utc("2026-12-01T00:00:00Z");
 
-        // Poll 1: 3 events arrive; 2 run, 1 is skipped.
         let (to_run, skipped) = partition_by_budget(
             vec![
                 dummy_issue(1, "one"),
                 dummy_issue(2, "two"),
                 dummy_issue(3, "three"),
             ],
-            &mut budget,
+            &budget,
             t0,
         );
         assert_eq!(to_run.len(), 2);
         assert_eq!(skipped.len(), 1);
+        // Selection must not reserve both slots at minute 0. Charge the
+        // selected runs at their individual starts, five minutes apart.
+        assert!(budget.try_acquire(t0));
+        assert!(budget.try_acquire(t0 + TimeDelta::minutes(5)));
+        assert!(!budget.try_acquire(t0 + TimeDelta::minutes(10)));
 
-        // Poll 2 (20 minutes later): cap still full, both skipped.
+        // Poll 2 (20 minutes later): cap still full.
+        assert!(!budget.try_acquire(t0 + TimeDelta::minutes(20)));
+
+        // Minute 61: only the minute-0 slot has expired; the minute-5 slot is
+        // still inside the rolling hour, so only ONE new run may start (not two).
         let (to_run, skipped) = partition_by_budget(
             vec![dummy_issue(4, "four"), dummy_issue(5, "five")],
-            &mut budget,
-            t0 + TimeDelta::minutes(20),
-        );
-        assert!(to_run.is_empty());
-        assert_eq!(skipped.len(), 2);
-
-        // Poll 3 (61 minutes after t0): both slots have expired and freed up.
-        let (to_run, skipped) = partition_by_budget(
-            vec![
-                dummy_issue(6, "six"),
-                dummy_issue(7, "seven"),
-                dummy_issue(8, "eight"),
-            ],
-            &mut budget,
+            &budget,
             t0 + TimeDelta::minutes(61),
         );
-        assert_eq!(to_run.len(), 2);
+        assert_eq!(to_run.len(), 1);
         assert_eq!(skipped.len(), 1);
+        assert!(budget.try_acquire(t0 + TimeDelta::minutes(61)));
+        assert!(
+            !budget.try_acquire(t0 + TimeDelta::minutes(61)),
+            "a second start at minute 61 would put 3 starts inside [00:05, 01:05)"
+        );
+
+        // Minute 66: the minute-5 slot has now expired too, freeing one more slot.
+        assert!(budget.try_acquire(t0 + TimeDelta::minutes(66)));
+        assert!(!budget.try_acquire(t0 + TimeDelta::minutes(66)));
     }
 
     #[test]
