@@ -569,8 +569,11 @@ failed requests are reported by status and path only.
   hourly cap*. It starts no agent run, posts nothing and changes nothing in the
   state store: it opens an existing file read-only (none is created, nothing is
   migrated, a running daemon may keep it open). Without one, when it cannot be
-  opened, or when its schema version differs from this build's, it says so and
-  prints which issues qualify only.
+  opened (it says why: the file does not exist, no permission, not a
+  database), or when its schema version differs from this build's, it says so
+  and prints which issues qualify only. A stored issue id that does not parse
+  is reported the way the daemon logs it. Like the daemon, it uses the stored
+  cutoff only to tell whether the watch has polled before.
   It does not need `DISCORD_TOKEN`.
 - **More big issues than the pages read.** When more issues qualify than five
   pages per ordering hold, those beyond stay undiscovered for as long as the

@@ -1085,6 +1085,8 @@ pub struct StoredState {
     pub polled: bool,
     pub seen: HashSet<IssueId>,
     pub charges: Vec<DateTime<Utc>>,
+    /// Stored ids that do not parse; the daemon logs and ignores each.
+    pub unreadable: usize,
 }
 
 /// What the next poll would do with each big issue (biggest first), from
@@ -1128,18 +1130,34 @@ pub async fn poll_once(config: &Config, token: String) -> anyhow::Result<()> {
 }
 
 /// Opens the state file read-only: no create, no migration, no write. A
-/// file of another schema version is not read.
+/// file of another schema version is not read. The error says what went
+/// wrong (missing, no permission, not a database) and names no path but
+/// the configured one.
 fn open_read_only(path: &std::path::Path) -> Result<rusqlite::Connection, String> {
     use rusqlite::OpenFlags;
+    use std::io::ErrorKind;
+    let shown = path.display();
+    let io_reason = |err: std::io::Error| match err.kind() {
+        ErrorKind::NotFound => format!("{shown} does not exist"),
+        ErrorKind::PermissionDenied => format!("no permission to read {shown}"),
+        kind => format!("cannot read {shown} ({kind})"),
+    };
+    // Checked first: SQLite reports these all as "unable to open".
+    std::fs::File::open(path).map_err(io_reason)?;
     let connection = rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|_| format!("cannot open {} read-only", path.display()))?;
+        .map_err(|err| format!("cannot open {shown} read-only ({})", sqlite_reason(&err)))?;
     // Waits for a daemon's write to finish instead of failing at once.
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(|err| format!("cannot read the state store: {err}"))?;
     let version: u32 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|err| format!("cannot read the state store: {err}"))?;
+        .map_err(|err| match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase) => {
+                format!("{shown} is not an SQLite database")
+            }
+            _ => format!("cannot read the state store: {}", sqlite_reason(&err)),
+        })?;
     if version != crate::store::SCHEMA_VERSION {
         return Err(format!(
             "the state file has schema {version} while this build reads {}",
@@ -1147,6 +1165,15 @@ fn open_read_only(path: &std::path::Path) -> Result<rusqlite::Connection, String
         ));
     }
     Ok(connection)
+}
+
+/// SQLite's error code as words, without the message (which may name
+/// another path, such as a journal file).
+fn sqlite_reason(err: &rusqlite::Error) -> String {
+    match err.sqlite_error_code() {
+        Some(code) => format!("{code:?}"),
+        None => "unknown error".into(),
+    }
 }
 
 fn ms(at: DateTime<Utc>) -> i64 {
@@ -1172,8 +1199,10 @@ fn read_state(
         .collect::<rusqlite::Result<Vec<_>>>()?
         .into_iter()
         .filter(|(id, at)| *at >= ms(now - poll::seen_retention(id)))
-        .filter_map(|(id, _)| IssueId::from_stored(&id))
-        .collect();
+        .map(|(id, _)| IssueId::from_stored(&id))
+        .collect::<Vec<_>>();
+    let unreadable = seen.iter().filter(|id| id.is_none()).count();
+    let seen = seen.into_iter().flatten().collect();
     let mut charge_rows = connection.prepare(
         "SELECT charged_at FROM event_charges WHERE source = 'posthog' AND watch = ?1 \
          AND charged_at > ?2",
@@ -1197,6 +1226,7 @@ fn read_state(
         polled: cutoff.is_some(),
         seen,
         charges,
+        unreadable,
     })
 }
 
@@ -1226,7 +1256,16 @@ async fn poll_once_with(config: &Config, client: &PosthogClient) -> anyhow::Resu
         }
         let state = match &connection {
             Ok(connection) => match read_state(connection, watch, now) {
-                Ok(state) => Some(state),
+                Ok(state) => {
+                    // As the daemon logs it when it loads the watch.
+                    for _ in 0..state.unreadable {
+                        println!(
+                            "  posthog {}: ignoring an unreadable stored event",
+                            watch.name()
+                        );
+                    }
+                    Some(state)
+                }
                 Err(err) => {
                     println!(
                         "  Could not read this watch's state ({err}); printing which issues \
@@ -2145,6 +2184,96 @@ mod tests {
         drop(daemon);
     }
 
+    #[tokio::test]
+    async fn poll_posthog_once_says_why_the_store_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.db");
+        assert_eq!(
+            open_read_only(&missing).unwrap_err(),
+            format!("{} does not exist", missing.display())
+        );
+        let locked = dir.path().join("locked.db");
+        std::fs::write(&locked, b"").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything; the check means something only as a user.
+        if std::fs::File::open(&locked).is_err() {
+            assert_eq!(
+                open_read_only(&locked).unwrap_err(),
+                format!("no permission to read {}", locked.display())
+            );
+        }
+        let text = dir.path().join("notes.db");
+        std::fs::write(
+            &text,
+            "this is not a database, just some text that is long enough to have a header",
+        )
+        .unwrap();
+        assert_eq!(
+            open_read_only(&text).unwrap_err(),
+            format!("{} is not an SQLite database", text.display())
+        );
+        // Each error names only the configured path.
+        for err in [
+            open_read_only(&missing).unwrap_err(),
+            open_read_only(&text).unwrap_err(),
+        ] {
+            assert_eq!(
+                err.matches(&*dir.path().display().to_string()).count(),
+                1,
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_posthog_once_counts_an_unparsable_stored_id_as_the_daemon_logs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        reported_store(&dir).await;
+        let path = dir.path().join("state.db");
+        {
+            let daemon = Store::open(&path).unwrap();
+            daemon
+                .record_seen(
+                    "posthog",
+                    &watch_key(&watch()),
+                    &["ph:not-a-uuid".to_string()],
+                    ms(Utc::now()),
+                )
+                .unwrap();
+        }
+        let connection = open_read_only(&path).unwrap();
+        let state = read_state(&connection, &watch(), Utc::now()).unwrap();
+        assert_eq!(state.unreadable, 1);
+        assert!(state.seen.contains(&IssueId::parse(ID_A).unwrap()));
+    }
+
+    /// The daemon uses a watch's stored cutoff only to know whether it has
+    /// polled before; it does not skip an issue that was first seen before
+    /// the cutoff. The flag agrees: both treat such an issue as new.
+    #[tokio::test]
+    async fn an_issue_first_seen_before_the_cutoff_runs_in_the_daemon_and_in_the_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Utc::now() - TimeDelta::minutes(30);
+        {
+            let mut state = start_watch(&dir, t0).await;
+            poll_at(&mut state, nothing(), t0).await;
+        }
+        let later = t0 + TimeDelta::minutes(5);
+        let old = issue(ID_B, 100, 1);
+        assert!(old.first_seen.unwrap() < t0, "predates the stored cutoff");
+        let connection = open_read_only(&dir.path().join("state.db")).unwrap();
+        let state = read_state(&connection, &watch(), later).unwrap();
+        assert_eq!(
+            classify(&watch(), &[old], &state, later),
+            [Verdict::WouldRun]
+        );
+        drop(connection);
+        let mut daemon = start_watch(&dir, later).await;
+        let poll = poll_at(&mut daemon, both(&[(ID_B, 100, 1)]), later).await;
+        assert_eq!(poll.jobs.len(), 1, "the daemon runs it too");
+    }
+
     #[test]
     fn the_once_flag_tells_the_four_cases_apart() {
         let now = utc("2026-12-01T10:00:00Z");
@@ -2158,6 +2287,7 @@ mod tests {
             polled: false,
             seen: HashSet::new(),
             charges: Vec::new(),
+            unreadable: 0,
         };
         assert_eq!(
             classify(&w, &issues, &new_watch, now),
@@ -2168,6 +2298,7 @@ mod tests {
             polled: true,
             seen: [issues[0].id.clone()].into(),
             charges: vec![now - TimeDelta::minutes(10)],
+            unreadable: 0,
         };
         let verdicts = classify(&w, &issues, &running, now);
         assert_eq!(
@@ -2194,6 +2325,7 @@ mod tests {
             polled: true,
             seen: HashSet::new(),
             charges: vec![now - TimeDelta::hours(2); 5],
+            unreadable: 0,
         };
         assert_eq!(
             classify(&w, &issues[..2], &old, now),
