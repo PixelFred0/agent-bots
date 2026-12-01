@@ -553,9 +553,16 @@ impl ProactiveRunner {
     /// Posts already rendered messages, in order, in one conversation; each
     /// failure is logged and the rest are still tried.
     pub async fn post_texts(&self, place: &Place, label: &str, texts: &[String]) {
+        // A message posted into a forum opens a post; the rest follow there.
+        let mut discord_target = None;
         for text in texts {
             let result = match place {
-                Place::Discord(channel) => discord::post(&self.http, *channel, text).await,
+                Place::Discord(channel) => {
+                    let channel = discord_target.unwrap_or(*channel);
+                    discord::post(&self.http, channel, label, text)
+                        .await
+                        .map(|target| discord_target = Some(target))
+                }
                 Place::Slack { channel, thread_ts } => match &self.slack {
                     Some(api) => api
                         .post(slack::message_body(
@@ -621,7 +628,9 @@ impl ProactiveRunner {
         message: &Message,
     ) -> anyhow::Result<()> {
         match destination {
-            Destination::Discord(id) => discord::post(&self.http, *id, &message.discord).await,
+            Destination::Discord(id) => discord::post(&self.http, *id, label, &message.discord)
+                .await
+                .map(drop),
             Destination::Slack(channel) => {
                 let api = self.slack.as_ref().context("[slack] is not set up")?;
                 // The first post's timestamp names the thread under the

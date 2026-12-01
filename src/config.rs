@@ -204,12 +204,28 @@ pub struct ChannelRoute {
     pub require_mention: Option<bool>,
 }
 
+/// What kind of Discord channel a route's channel is, as far as mentions go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKind {
+    /// A text channel (and its threads), or a channel whose kind is unknown.
+    Text,
+    /// A forum channel (its posts), or a post in a forum.
+    Forum,
+}
+
 impl ChannelRoute {
     /// Whether a message under this route must mention the bot: the
     /// explicit `require_mention` when set, else `true` for a text channel
     /// (and its threads) and `false` for a forum channel (its posts).
-    pub fn needs_mention(&self, forum: bool) -> bool {
-        self.require_mention.unwrap_or(!forum)
+    pub fn needs_mention(&self, kind: ChannelKind) -> bool {
+        self.require_mention.unwrap_or(kind == ChannelKind::Text)
+    }
+
+    /// Whether a route whose value is already resolved (from
+    /// `discord::route_for`, or a registration, which always stores one)
+    /// needs a mention. An unset value counts as a text channel.
+    pub fn resolved_needs_mention(&self) -> bool {
+        self.needs_mention(ChannelKind::Text)
     }
 }
 
@@ -1303,8 +1319,8 @@ model = "sonnet"
         let unset = &config.discord.channels[0];
         assert_eq!(unset.require_mention, None);
         // Unset: a text channel needs a mention, a forum does not.
-        assert!(unset.needs_mention(false));
-        assert!(!unset.needs_mention(true));
+        assert!(unset.needs_mention(ChannelKind::Text));
+        assert!(!unset.needs_mention(ChannelKind::Forum));
         let text = sample()
             .replace(
                 "channel_id = 1002",
@@ -1316,8 +1332,8 @@ model = "sonnet"
             );
         let config = Config::parse(&text).unwrap();
         // Explicit values win in both directions.
-        assert!(config.discord.channels[0].needs_mention(true));
-        assert!(!config.discord.channels[1].needs_mention(false));
+        assert!(config.discord.channels[0].needs_mention(ChannelKind::Forum));
+        assert!(!config.discord.channels[1].needs_mention(ChannelKind::Text));
 
         let auto = |extra: &str| {
             sample().replace(

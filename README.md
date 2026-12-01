@@ -150,10 +150,10 @@ executor = "t3"                      # "t3" or "claude"
 
 When an allowed user mentions the bot in a text channel, or in a post of a
 forum, that has no route, the bot looks for a folder directly under
-`projects_root` named exactly like the channel (the forum, not the post). If there is one, it registers the channel, says so in one line, and
-handles the message as the first one of the channel's conversation. If not, it
-starts nothing and asks once, listing the folders it would accept (hidden
-folders never, at most 20). Answer by mentioning it with one word:
+`projects_root` named exactly like the channel (the forum, not the post). If
+there is one, it registers the channel, says so in one line, and handles the
+message as the first one of the channel's conversation. If not, it starts nothing and asks once, listing the folders it
+would accept (hidden folders never, at most 20). Answer by mentioning it with one word:
 
 - `use <folder>`: map this channel to an existing folder under the root.
 - `create`: create an empty folder named like the channel (mode 0755, nothing
@@ -168,7 +168,8 @@ configured ones: conversations, `new`, threads under them. A channel in the
 config always wins over a registration for the same id. Registrations are
 stored in the SQLite state and loaded at startup. A text channel's
 registration keeps the `require_mention` that `[discord.auto_register]` had
-when it was made (see [Channels without a mention](#channels-without-a-mention));
+when it was made (see
+[Channels without a mention](#channels-without-a-mention));
 a forum's registration is always stored as mention-free. Registrations from
 before that setting existed need a mention.
 Scheduled check-ins and GitHub and Sentry watches can post to a registered
@@ -196,6 +197,11 @@ project folder and the executor. Each `[[schedules]]`, `[[github.watch]]` and
   that registers itself (see below).
 - `slack_channel_id = "C0EXAMPLE01"`: a Slack channel under
   `[[slack.channels]]`. Without a `[slack]` table this is a startup error.
+
+A Discord forum takes no messages, only posts: a check-in or event aimed at a
+forum opens a new post titled after its source (for example
+`schedule morning`), with the message as the post's first message. Replying
+in that post is mention-free like any post in a routed forum.
 
 Both or neither is a startup error that names the entry. Follow-ups need no
 target: they come back to the conversation that scheduled them, on Discord or
@@ -703,7 +709,8 @@ changes: each mention is its own run and queues behind the one before.
 channel_id = 234567890123456789
 project = "~/software-projects/example"
 executor = "t3"
-require_mention = false       # unset: true for a text channel, false for a forum
+require_mention = false       # unset: true for a text channel,
+                              # false for a forum
 
 [discord.auto_register]
 # …
@@ -771,8 +778,14 @@ at least one route is mention-free: a configured forum with `require_mention`
 unset, or a channel, `[discord.auto_register]`, or a stored registration with
 `require_mention = false`. To know which configured channels are forums, the
 bot asks Discord once per channel with `require_mention` unset (one HTTP
-request each) before it connects. When that lookup fails, the channel counts as
-a text channel (a mention needed, no intent) and the bot logs one line.
+request each, at most 10 seconds each and 30 seconds for all) before it
+connects. A configured forum post (a thread in a forum) counts as a forum.
+When a lookup fails or times out, the channel counts as a text channel (a
+mention needed, no intent) and the bot logs one line; it asks again every five
+minutes until Discord answers. A forum found that way takes mentions at once;
+plain messages need the intent, so without it the bot logs one line asking for
+a restart. While the state store is not open at startup, stored registrations
+do not count toward the intent (logged once); restart once the store opens.
 
 1. <https://discord.com/developers/applications> → your application → **Bot**.
 2. Under **Privileged Gateway Intents**, turn **Message Content Intent** on and
@@ -782,9 +795,9 @@ a text channel (a mention needed, no intent) and the bot logs one line.
 
 The intent is decided at startup, from the config and the registrations in
 effect then (registrations the config overrides or that no longer pass the
-checks do not count). A channel or forum that registers itself as mention-free while the
-bot runs without the intent takes plain messages after the next restart; its
-registration notice says so.
+checks do not count). A channel or forum that registers itself as
+mention-free while the bot runs without the intent takes plain messages after
+the next restart; its registration notice says so.
 
 If the intent is not turned on, Discord refuses the connection. The bot logs
 one line that names the setting and this portal path, and Discord stays off
