@@ -291,11 +291,13 @@ max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour cap,
 ```
 
 - **Only new events, once each.** A watch seen for the first time acts only on
-  events created after the daemon started. Every event it acts on (or skips)
+  issues opened and CI runs failed (last updated) after the daemon started. Every event it acts on (or skips)
   is recorded in the state store, so it is not acted on again after a restart.
   See [Event sources across restarts](#event-sources-across-restarts) for the
   catch-up after downtime. An issue that is opened and closed again between
-  two polls gets no triage (only currently open issues are polled).
+  two polls gets no triage (only currently open issues are polled). One repo
+  has one `[[github.watch]]` entry (it keys the stored state); two entries for
+  the same repo fail to load: list all branches and events in one.
 - **Bounded run rate.** Each watch starts at most `max_runs_per_hour` triage
   runs (default `6`, minimum `1`) in any rolling hour. Each run is recorded in
   the state store when it starts, so a restart does not reset the count. Events
@@ -358,7 +360,8 @@ only.
   issues first seen while the bot was down (see
   [Event sources across restarts](#event-sources-across-restarts)). Issues
   below `min_level` (and `info`/`debug` issues) are ignored. A watch is keyed
-  by its org, project and environment: changing any of them starts a new watch.
+  by its org, project and environment: changing any of them starts a new watch,
+  and two entries with the same three fail to load (merge them into one).
 - **Bounded run rate.** As for GitHub: at most `max_runs_per_hour` runs per
   watch in any rolling hour, charged when each run starts and kept across
   restarts; issues beyond the cap are marked seen and listed in one message per
@@ -389,33 +392,44 @@ has looked (its cutoff, the start of its last successful poll).
 - **Restart.** At startup a watch loads its seen events and the last hour's
   runs, so nothing is triaged twice and `max_runs_per_hour` still counts the
   runs from before the restart.
-- **Catch-up, at most 24 hours.** A watch with a stored cutoff resumes from it,
-  so events from a restart or a short outage are picked up at the first poll.
+- **Catch-up, at most 24 hours.** A watch with a stored cutoff resumes ten
+  minutes before it (the overlap catches events the provider lists late, or
+  stamped in the cutoff's own second; the seen events drop what was already
+  handled), so events from a restart or a short outage are picked up at the
+  first poll.
   The cutoff reaches back at most 24 hours: after a longer outage only the last
   day is looked at, so old events are not replayed in bulk. The run cap
   applies to the catch-up like to any poll, with the same skipped-events
-  message. A watch seen for the first time starts from now. While running, a
-  watch also ignores events created more than 24 hours ago.
-- **Cleanup.** Seen events are kept 25 hours (the 24-hour window plus an hour
-  of margin for clock skew) and run records one hour; older rows are deleted
+  message. A watch seen for the first time starts from now; because of the
+  overlap, its first restart can triage events from up to ten minutes before
+  that first start. While running, a watch also ignores events older than 24
+  hours.
+- **A crash or kill mid-poll.** An event is stored as seen when its run starts
+  (with its charge), skipped ones when their notice is posted, and the cutoff
+  moves only once every event of the poll was started or skipped. Events not
+  yet started are picked up at the next start. The event whose run was in
+  progress stays seen and is not retried: a second paid run on a triage that
+  may have finished is the worse outcome.
+- **Cleanup.** Seen events are kept 25 hours (longer than the 24-hour window
+  plus the ten-minute overlap, the rest as margin for clock skew) and run records one hour; older rows are deleted
   at startup and then at most once an hour, from the file and from memory.
 - **A store that fails** (a full disk, a locked file) is logged and does not
   stop the watch: the event still runs once in this process, it is just not
   remembered across the next restart.
 - **Clocks.** The cutoff is this Mac's clock, compared with the creation times
   in GitHub's and Sentry's responses. If this Mac's clock runs ahead of the
-  provider's by *d*, events created in the last *d* before a stored cutoff
-  (and, for a new watch, in the first *d* after startup) are missed; if it runs
+  provider's by more than the ten-minute overlap, events from just before a
+  stored cutoff can be missed; for a new watch, events in the first *d* after
+  startup are missed; if it runs
   behind by *d*, a new watch triages events from up to *d* before startup
   (after that the seen events prevent repeats). With the system clock synced
   (macOS does this by default) *d* is well under a second, so in practice
   nothing is missed or repeated. Taking the cutoff from the providers'
   timestamps instead was not simpler: `gh` reports no response time, and the
-  newest creation time seen would move past a CI run that started earlier
-  but failed later, or stand still when Sentry returns no issues.
-- **Known gap.** A CI run is listed once it has failed, but compared by the
-  time it started: a run that started before a cutoff and failed after it is
-  not triaged, just as a run that started before a watch's first start is not.
+  newest creation time seen would stand still when Sentry returns no issues.
+- **CI runs count by when they failed.** A run is compared by its `updatedAt`
+  (about when it failed), not when it started, so a run that started before a
+  restart or the first start and failed after it is reported, once.
 
 ## Security: read this first
 

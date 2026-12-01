@@ -407,7 +407,32 @@ impl Store {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Records one run of a watch starting at `at` (unix ms): its event as
+    /// seen and its charge, in one transaction.
+    pub fn record_start(
+        &self,
+        source: &str,
+        watch: &str,
+        event_id: &str,
+        at: i64,
+    ) -> anyhow::Result<()> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO event_seen (source, watch, event_id, first_seen)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![source, watch, event_id, at],
+        )?;
+        tx.execute(
+            "INSERT INTO event_charges (source, watch, charged_at) VALUES (?1, ?2, ?3)",
+            params![source, watch, at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Records one run started by a watch at `at` (unix ms).
+    #[cfg(test)]
     pub fn record_charge(&self, source: &str, watch: &str, at: i64) -> anyhow::Result<()> {
         self.lock()?.execute(
             "INSERT INTO event_charges (source, watch, charged_at) VALUES (?1, ?2, ?3)",

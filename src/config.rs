@@ -313,8 +313,17 @@ impl Config {
         if config.github.command.trim().is_empty() {
             bail!("github.command must not be empty");
         }
+        let mut repos = HashSet::new();
         for watch in &config.github.watch {
             validate_repo(&watch.repo)?;
+            // The repo is the watch's key in the state store.
+            if !repos.insert(watch.repo.as_str()) {
+                bail!(
+                    "github.watch for `{}` is configured twice; merge them into one entry \
+                     (list all branches and events in it)",
+                    watch.repo
+                );
+            }
             if watch.poll_secs < MIN_POLL_SECS {
                 bail!(
                     "github.watch for `{}`: poll_secs = {} must be at least {MIN_POLL_SECS}",
@@ -392,8 +401,17 @@ impl Config {
     fn validate_sentry(&self) -> anyhow::Result<()> {
         use crate::sentry;
         sentry::validate_base_url(&self.sentry.base_url)?;
+        let mut keys = HashSet::new();
         for watch in &self.sentry.watch {
             let name = format!("{}/{}", watch.org, watch.project);
+            // Org, project and environment are the watch's key in the state store.
+            if !keys.insert((&watch.org, &watch.project, &watch.environment)) {
+                bail!(
+                    "sentry.watch for `{name}` (environment {:?}) is configured twice; merge \
+                     them into one entry",
+                    watch.environment.as_deref().unwrap_or("any")
+                );
+            }
             sentry::validate_slug(&watch.org).context("sentry.watch org")?;
             sentry::validate_slug(&watch.project).context("sentry.watch project")?;
             if let Some(env) = &watch.environment {
@@ -839,6 +857,22 @@ events = ["ci_failure"]
 
     const SENTRY_WATCH: &str =
         "[[sentry.watch]]\norg = \"example-org\"\nproject = \"example-project\"\nchannel_id = 1002";
+
+    #[test]
+    fn rejects_two_watches_with_the_same_store_key() {
+        let github = "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nbranches = [\"main\"]\n\
+            [[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nbranches = [\"release\"]";
+        let err = Config::parse(&with_github(github)).unwrap_err().to_string();
+        assert!(err.contains("merge them into one entry"), "{err}");
+        let sentry = format!("{SENTRY_WATCH}\n{SENTRY_WATCH}");
+        let err = Config::parse(&with_sentry(&sentry))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("merge them into one entry"), "{err}");
+        // Another environment is another watch.
+        let other = format!("{SENTRY_WATCH}\n{SENTRY_WATCH}\nenvironment = \"production\"");
+        Config::parse(&with_sentry(&other)).unwrap();
+    }
 
     #[test]
     fn parses_sentry_watch_with_defaults() {

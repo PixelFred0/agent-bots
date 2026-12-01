@@ -202,6 +202,10 @@ pub struct WorkflowRun {
     pub display_title: String,
     pub url: String,
     pub created_at: DateTime<Utc>,
+    /// When the run last changed (for a failed run: about when it failed).
+    /// A run counts as new by this time, not by `created_at`, so a run that
+    /// started before a restart or the start and failed after it is reported.
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +242,8 @@ struct RawWorkflowRun {
     #[serde(default)]
     url: String,
     created_at: String,
+    #[serde(default)]
+    updated_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,7 +284,8 @@ pub fn parse_default_branch(json: &str) -> anyhow::Result<String> {
     Ok(name)
 }
 
-/// Parses `gh run list ... --json databaseId,workflowName,headBranch,displayTitle,url,createdAt`.
+/// Parses `gh run list ... --json databaseId,workflowName,headBranch,displayTitle,url,createdAt,updatedAt`.
+/// A run without `updatedAt` uses its `createdAt`.
 pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
     let raw: Vec<RawWorkflowRun> =
         serde_json::from_str(json).context("parsing `gh run list` JSON")?;
@@ -287,6 +294,12 @@ pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
             let created_at = DateTime::parse_from_rfc3339(&r.created_at)
                 .with_context(|| format!("invalid createdAt `{}` in workflow run", r.created_at))?
                 .with_timezone(&Utc);
+            let updated_at = match &r.updated_at {
+                Some(text) => DateTime::parse_from_rfc3339(text)
+                    .with_context(|| format!("invalid updatedAt `{text}` in workflow run"))?
+                    .with_timezone(&Utc),
+                None => created_at,
+            };
             Ok(WorkflowRun {
                 database_id: r.database_id,
                 workflow_name: r.workflow_name,
@@ -294,6 +307,7 @@ pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
                 display_title: r.display_title,
                 url: r.url,
                 created_at,
+                updated_at,
             })
         })
         .collect()
@@ -368,7 +382,7 @@ pub enum GithubEvent {
     IssueOpened(Issue),
 }
 
-/// Selects failed runs created strictly after `started_at` on one of
+/// Selects failed runs updated (failed) strictly after `started_at` on one of
 /// `watched_branches` that have not been seen yet, oldest first, and marks
 /// them seen.
 pub fn select_new_runs(
@@ -381,7 +395,7 @@ pub fn select_new_runs(
         runs,
         started_at,
         seen,
-        |run| run.created_at,
+        |run| run.updated_at,
         |run| EventKey::CiFailure(run.database_id),
         |run| watched_branches.iter().any(|b| b == &run.head_branch),
     )
@@ -667,7 +681,7 @@ impl GhClient for GhCli {
             "--limit".into(),
             GH_LIST_LIMIT.to_string(),
             "--json".into(),
-            "databaseId,workflowName,headBranch,displayTitle,url,createdAt".into(),
+            "databaseId,workflowName,headBranch,displayTitle,url,createdAt,updatedAt".into(),
         ];
         let stdout = self.run_gh(&args).await?;
         parse_failed_runs(&stdout)
@@ -889,6 +903,7 @@ pub async fn poll_and_act<'a>(
             let keys: Vec<EventKey> = events.iter().map(GithubEvent::key).collect();
             state.after_poll(&keys, polled_at).await;
             if events.is_empty() {
+                state.finish_poll(polled_at).await;
                 return Ok(());
             }
             let (route, executor) =
@@ -904,6 +919,7 @@ pub async fn poll_and_act<'a>(
                 events,
                 &mut state.budget,
                 store.as_ref(),
+                &|event: &GithubEvent| poll::StoredKey::to_stored(&event.key()),
                 now,
                 watch.max_runs_per_hour,
                 &handler,
@@ -912,6 +928,7 @@ pub async fn poll_and_act<'a>(
                 &label,
             )
             .await;
+            state.finish_poll(polled_at).await;
         }
         Err(err) => {
             poll::report_poll_failure(
@@ -1229,6 +1246,7 @@ mod tests {
             display_title: "ignored in header".into(),
             url: "https://github.com/owner/name/actions/runs/99".into(),
             created_at: utc("2026-12-01T00:10:00Z"),
+            updated_at: utc("2026-12-01T00:10:00Z"),
         };
         let header = ci_failure_header("owner/name", &hostile_run);
         assert!(
@@ -1274,6 +1292,7 @@ mod tests {
             display_title: "Fix".into(),
             url: "https://github.com/owner/name/actions/runs/123".into(),
             created_at: utc("2026-12-01T00:10:00Z"),
+            updated_at: utc("2026-12-01T00:10:00Z"),
         };
         let huge_log = format!("{}TAIL_MARKER", "a".repeat(MAX_LOG_TAIL_CHARS + 500));
         let prompt = ci_failure_prompt("owner/name", &run, &huge_log);
@@ -1804,8 +1823,8 @@ exit 1
         let poster = RecordingPoster::default();
 
         let mut state = start_watch(&dir, 2, t0).await;
-        // An issue from before the first start is never acted on.
-        let before = [(9, t0 - TimeDelta::minutes(1))];
+        // An issue from before the first start (and its overlap) is never acted on.
+        let before = [(9, t0 - TimeDelta::minutes(30))];
         assert!(
             poll_issues_at(&mut state, 2, &before, at(1), &poster)
                 .await
@@ -1816,7 +1835,7 @@ exit 1
         // Down for five hours; three issues opened meanwhile.
         let mut state = start_watch(&dir, 2, at(300)).await;
         let missed = [
-            (9, t0 - TimeDelta::minutes(1)),
+            (9, t0 - TimeDelta::minutes(30)),
             (10, at(60)),
             (11, at(120)),
             (12, at(180)),
@@ -1853,5 +1872,156 @@ exit 1
         poll_once(&config).await.unwrap();
         assert!(!config.state_path.exists());
         assert!(!dir.path().join("state").exists());
+    }
+
+    /// `gh run list` JSON for failed runs `(id, created at, updated at)` on main.
+    fn runs_json(runs: &[(u64, DateTime<Utc>, DateTime<Utc>)]) -> &'static str {
+        let items: Vec<String> = runs
+            .iter()
+            .map(|(id, created, updated)| {
+                format!(
+                    r#"{{"databaseId": {id}, "workflowName": "CI", "headBranch": "main", "displayTitle": "Run {id}", "url": "https://github.com/owner/name/actions/runs/{id}", "createdAt": "{}", "updatedAt": "{}"}}"#,
+                    created.to_rfc3339(),
+                    updated.to_rfc3339()
+                )
+            })
+            .collect();
+        Box::leak(format!("[{}]", items.join(",")).into_boxed_str())
+    }
+
+    /// Starts each job's run and then never finishes it, after telling `started`.
+    struct HangingExecutor {
+        started: tokio::sync::mpsc::UnboundedSender<String>,
+    }
+
+    #[async_trait]
+    impl Executor for HangingExecutor {
+        async fn run(&self, job: &Job, _progress: &ProgressSender) -> anyhow::Result<RunOutput> {
+            self.started.send(job.title.clone()).unwrap();
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_during_a_run_leaves_the_unstarted_events_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        let three = [(1, at(2)), (2, at(3)), (3, at(4))];
+
+        let mut state = start_watch(&dir, 5, t0).await;
+        let gh = FakeGh {
+            default_branch: REPO_VIEW_FIXTURE,
+            runs_json: "[]",
+            issues_json: issues_json(&three),
+            failed_log: "",
+        };
+        let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        let executor = HangingExecutor { started: tx };
+        let route = issue_route();
+        let poster = RecordingPoster::default();
+        let watch = issue_watch(5);
+        let mut health = PollHealth::default();
+        let mut branch = None;
+        let clock = || at(5);
+        let poll = poll_and_act(
+            &gh,
+            &watch,
+            &mut state,
+            &mut health,
+            &mut branch,
+            &clock,
+            || Ok((&route, &executor as &dyn Executor)),
+            &poster,
+        );
+        // The daemon dies while the first run is in progress.
+        tokio::select! {
+            _ = poll => panic!("the run never finishes"),
+            title = started.recv() => assert_eq!(title.unwrap(), "Issue #1: owner/name"),
+        }
+        drop(state);
+
+        let mut state = start_watch(&dir, 5, at(30)).await;
+        let ran = poll_issues_at(&mut state, 5, &three, at(31), &poster).await;
+        // The one in progress is not retried; the two never started run now.
+        assert_eq!(ran, vec!["Issue #2: owner/name", "Issue #3: owner/name"]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_picks_up_issues_listed_late_around_the_cutoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let cutoff = utc("2026-12-01T10:05:00Z");
+        let poster = RecordingPoster::default();
+        let mut state = start_watch(&dir, 5, utc("2026-12-01T10:00:00Z")).await;
+        // The 10:05:00 poll lists issue 1, stamped in that same second.
+        let ran = poll_issues_at(&mut state, 5, &[(1, cutoff)], cutoff, &poster).await;
+        assert_eq!(ran, vec!["Issue #1: owner/name"]);
+        drop(state);
+
+        // After a restart the provider lists two it had not shown yet: one from
+        // the cutoff's own second and one from 10:04:59.
+        let mut state = start_watch(&dir, 5, utc("2026-12-01T10:30:00Z")).await;
+        let late = [(1, cutoff), (2, cutoff), (3, utc("2026-12-01T10:04:59Z"))];
+        let ran = poll_issues_at(&mut state, 5, &late, utc("2026-12-01T10:31:00Z"), &poster).await;
+        assert_eq!(ran, vec!["Issue #3: owner/name", "Issue #2: owner/name"]);
+        drop(state);
+
+        // None of them again after the next restart.
+        let mut state = start_watch(&dir, 5, utc("2026-12-01T10:40:00Z")).await;
+        let ran = poll_issues_at(&mut state, 5, &late, utc("2026-12-01T10:41:00Z"), &poster).await;
+        assert!(ran.is_empty(), "{ran:?}");
+    }
+
+    /// One poll of failed runs on main at `now`; returns how many ran.
+    async fn poll_runs_at(
+        state: &mut WatchState<EventKey>,
+        runs: &'static str,
+        now: DateTime<Utc>,
+    ) -> usize {
+        let gh = FakeGh {
+            default_branch: REPO_VIEW_FIXTURE,
+            runs_json: runs,
+            issues_json: "[]",
+            failed_log: "log",
+        };
+        let mut watch = issue_watch(5);
+        watch.events = vec![GithubEventKind::CiFailure];
+        watch.branches = Some(vec!["main".into()]);
+        let executor = RecordingExecutor {
+            reply: "Looked at it.".into(),
+            reference: None,
+            jobs: Mutex::new(Vec::new()),
+        };
+        let route = issue_route();
+        poll_and_act(
+            &gh,
+            &watch,
+            state,
+            &mut PollHealth::default(),
+            &mut None,
+            &|| now,
+            || Ok((&route, &executor as &dyn Executor)),
+            &RecordingPoster::default(),
+        )
+        .await
+        .unwrap();
+        executor.jobs.into_inner().unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn a_run_started_before_the_cutoff_that_failed_after_it_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        let mut state = start_watch(&dir, 5, t0).await;
+        // Run 7 starts before the first start; nothing has failed at 10:05.
+        assert_eq!(poll_runs_at(&mut state, "[]", at(5)).await, 0);
+        drop(state);
+
+        // It fails at 10:20, while the daemon is down; restart at 10:30.
+        let failed = runs_json(&[(7, t0 - TimeDelta::minutes(30), at(20))]);
+        let mut state = start_watch(&dir, 5, at(30)).await;
+        assert_eq!(poll_runs_at(&mut state, failed, at(31)).await, 1);
+        assert_eq!(poll_runs_at(&mut state, failed, at(33)).await, 0, "once");
     }
 }

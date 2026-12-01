@@ -1156,6 +1156,7 @@ pub async fn poll_and_act<'a>(
             let keys: Vec<u64> = issues.iter().map(|issue| issue.id).collect();
             state.after_poll(&keys, polled_at).await;
             if issues.is_empty() {
+                state.finish_poll(polled_at).await;
                 return Ok(());
             }
             let (route, executor) =
@@ -1171,6 +1172,7 @@ pub async fn poll_and_act<'a>(
                 issues,
                 &mut state.budget,
                 store.as_ref(),
+                &|issue: &SentryIssue| issue.id.to_string(),
                 now,
                 watch.max_runs_per_hour,
                 &handler,
@@ -1179,6 +1181,7 @@ pub async fn poll_and_act<'a>(
                 &label,
             )
             .await;
+            state.finish_poll(polled_at).await;
         }
         Err(err) => {
             poll::report_poll_failure(
