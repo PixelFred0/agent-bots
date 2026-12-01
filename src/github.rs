@@ -1545,7 +1545,7 @@ mod tests {
             max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
         };
         let route = ChannelRoute {
-            require_mention: true,
+            require_mention: Some(true),
             channel_id: 1002,
             conversation: crate::config::ConversationMode::Continue,
             project: PathBuf::from("/code/my-app"),
@@ -1623,7 +1623,7 @@ mod tests {
             failed_log: "transient network glitch",
         };
         let route = ChannelRoute {
-            require_mention: true,
+            require_mention: Some(true),
             channel_id: 1002,
             conversation: crate::config::ConversationMode::Continue,
             project: PathBuf::from("/code/my-app"),
@@ -1894,7 +1894,7 @@ exit 1
 
     fn issue_route() -> ChannelRoute {
         ChannelRoute {
-            require_mention: true,
+            require_mention: Some(true),
             channel_id: 1002,
             conversation: crate::config::ConversationMode::Continue,
             project: PathBuf::from("/code/my-app"),

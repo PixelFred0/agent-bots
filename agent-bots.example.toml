@@ -24,10 +24,11 @@ project = "~/software-projects/agent-bots"
 executor = "t3"            # "t3" or "claude"
 # worktree = "main"        # t3 only: run in a fresh git worktree based on this ref
 # conversation = "continue" # default: reuse this conversation’s run; or "fresh"
-# require_mention = false  # default true. false: every message from an allowed
-#                          # user here is a task, no @mention needed. Needs the
-#                          # Message Content intent; see README "Channels without
-#                          # a mention". Start a message with // to keep it from the bot.
+# require_mention = false  # unset: a text channel (and its threads) needs an
+#                          # @mention, a forum's posts do not. Set true or false
+#                          # to override. Mention-free routes need the Message
+#                          # Content intent; see README "Channels without a
+#                          # mention". Start a message with // to keep it from the bot.
 
 [[discord.channels]]
 channel_id = 345678901234567890
@@ -45,8 +46,10 @@ executor = "claude"
 # executor = "t3"                    # "t3" or "claude"
 # worktree = "main"                  # t3 only
 # category_id = 234567890123456789   # only channels in this category
-# require_mention = false            # what new registrations get (default true);
-#                                    # registering itself still needs a mention
+# require_mention = false            # what new text-channel registrations get
+#                                    # (default true); a forum always registers
+#                                    # mention-free. Registering itself still
+#                                    # needs a mention
 
 # Check-ins the bot starts by itself. Each runs its prompt on a clock and posts
 # in its channel only when the agent found something that needs you: the bot

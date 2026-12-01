@@ -1427,7 +1427,7 @@ mod tests {
         std::fs::write(&blocker, "not a folder").unwrap();
         let store = Store::open_or_unavailable(&blocker.join("state.db"));
         let route = ChannelRoute {
-            require_mention: true,
+            require_mention: Some(true),
             channel_id: 100,
             conversation: ConversationMode::Continue,
             project: PathBuf::from("/projects/a"),

@@ -1521,7 +1521,7 @@ mod tests {
 
     fn route() -> ChannelRoute {
         ChannelRoute {
-            require_mention: true,
+            require_mention: Some(true),
             channel_id: 1002,
             conversation: ConversationMode::Continue,
             project: PathBuf::from("/code/example-project"),
