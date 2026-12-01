@@ -315,9 +315,31 @@ pub struct ConversationLocks {
 /// order, and the one queued note that counts them.
 struct Batch<T, N> {
     items: Mutex<Vec<T>>,
-    /// Held while the note is posted or edited, so edits land in order and
+    /// The note and the count it shows. Held while the note is posted or
+    /// edited, so edits land in order, each shows the number waiting when
+    /// it is made (one that would show the same number is skipped), and
     /// the note is never edited after the batch took it.
-    note: tokio::sync::Mutex<Option<N>>,
+    note: tokio::sync::Mutex<(Option<N>, usize)>,
+}
+
+impl<T, N: Clone> Batch<T, N> {
+    /// Edits the note to the number waiting now, if that changed. The
+    /// count is read under the note lock, so the last edit shows the last
+    /// count; a batch that already started (count 0) is not edited.
+    async fn show_count<E, EF>(&self, note: &mut (Option<N>, usize), edit: &E)
+    where
+        E: Fn(N, usize) -> EF,
+        EF: Future<Output = ()>,
+    {
+        let count = self.items.lock().unwrap().len();
+        if count == 0 || count == note.1 {
+            return;
+        }
+        if let Some(handle) = note.0.clone() {
+            edit(handle, count).await;
+            note.1 = count;
+        }
+    }
 }
 
 /// What [`ConversationLocks::lock_or_batch`] made of a message.
@@ -510,7 +532,7 @@ impl ConversationLocks {
                 None => {
                     let batch = Arc::new(Batch::<T, N> {
                         items: Mutex::new(vec![item]),
-                        note: tokio::sync::Mutex::new(None),
+                        note: tokio::sync::Mutex::new((None, 0)),
                     });
                     batches.insert(key.clone(), batch.clone());
                     (batch, true)
@@ -518,24 +540,14 @@ impl ConversationLocks {
             }
         };
         if !first {
-            let note = batch.note.lock().await;
-            if let Some(handle) = note.clone() {
-                let count = batch.items.lock().unwrap().len();
-                if count > 0 {
-                    edit(handle, count).await;
-                }
-            }
+            let mut note = batch.note.lock().await;
+            batch.show_count(&mut note, &edit).await;
             return Batched::Joined;
         }
         {
             let mut note = batch.note.lock().await;
-            *note = post(1).await;
-            let count = batch.items.lock().unwrap().len();
-            if count > 1
-                && let Some(handle) = note.clone()
-            {
-                edit(handle, count).await;
-            }
+            *note = (post(1).await, 1);
+            batch.show_count(&mut note, &edit).await;
         }
         let guard = lock.lock_owned().await;
         let items = {
@@ -550,7 +562,7 @@ impl ConversationLocks {
             }
             std::mem::take(&mut *batch.items.lock().unwrap())
         };
-        let note = batch.note.lock().await.take();
+        let note = batch.note.lock().await.0.take();
         Batched::Run { guard, items, note }
     }
 
@@ -1035,6 +1047,80 @@ mod tests {
         drop(running);
         let (_guard, items) = leader.await.unwrap().unwrap();
         assert_eq!(items.len(), MAX_WAITING);
+    }
+
+    /// Joiners race the note: they push while the first message is still
+    /// posting it. Every edit shows the number waiting when it is made, no
+    /// edit repeats a number, and the last one shows all of them.
+    #[tokio::test]
+    async fn racing_joiners_leave_the_note_showing_the_number_waiting() {
+        let locks = Arc::new(ConversationLocks::default());
+        let (running, _) = match locks
+            .lock_or_batch(
+                Platform::Slack,
+                "C3",
+                0usize,
+                |_| async { None::<&str> },
+                |_, _| async {},
+            )
+            .await
+        {
+            Batched::Run { guard, items, .. } => (guard, items),
+            _ => panic!("free"),
+        };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let edits = Arc::new(Mutex::new(Vec::new()));
+        let spawn = |n: usize| {
+            let (locks, gate, edits) = (locks.clone(), gate.clone(), edits.clone());
+            tokio::spawn(async move {
+                let result = locks
+                    .lock_or_batch(
+                        Platform::Slack,
+                        "C3",
+                        n,
+                        |_| async move {
+                            gate.notified().await;
+                            Some("note")
+                        },
+                        |_: &str, count| {
+                            let edits = edits.clone();
+                            async move { edits.lock().unwrap().push(count) }
+                        },
+                    )
+                    .await;
+                match result {
+                    Batched::Run { guard, items, .. } => Some((guard, items)),
+                    _ => None,
+                }
+            })
+        };
+        let leader = spawn(1);
+        settle("the batch opens", || {
+            !locks.batches.lock().unwrap().is_empty()
+        })
+        .await;
+        let joiners: Vec<_> = (2..=MAX_WAITING).map(spawn).collect();
+        settle("all joined", || {
+            locks
+                .batches
+                .lock()
+                .unwrap()
+                .values()
+                .next()
+                .and_then(|b| b.clone().downcast::<Batch<usize, &str>>().ok())
+                .is_some_and(|b| b.items.lock().unwrap().len() == MAX_WAITING)
+        })
+        .await;
+        gate.notify_one();
+        for joiner in joiners {
+            assert!(joiner.await.unwrap().is_none());
+        }
+        let shown = edits.lock().unwrap().clone();
+        assert_eq!(shown.last(), Some(&MAX_WAITING), "{shown:?}");
+        assert!(shown.windows(2).all(|w| w[0] < w[1]), "{shown:?}");
+        drop(running);
+        let (_guard, items) = leader.await.unwrap().unwrap();
+        assert_eq!(items, (1..=MAX_WAITING).collect::<Vec<_>>());
     }
 
     #[test]

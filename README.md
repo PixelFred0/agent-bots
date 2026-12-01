@@ -675,8 +675,11 @@ wrote) and goes away when the batch starts. A bare `new` in the batch resets
 the conversation at that point: the messages before it are dropped (one short
 notice says how many) and the ones after it start the fresh conversation. A
 batch holds at most 10 messages; a further one is not queued and gets a short
-reply saying so. In channels that need a mention nothing changes: each mention
-is its own run and queues behind the one before.
+reply saying so. A batch of two or more continues the conversation's stored run,
+even if one of its messages was a Discord reply to an older bot message, and
+`unregister` inside such a batch is task text, not a command. A batch still
+waiting is lost if the daemon stops. In channels that need a mention nothing
+changes: each mention is its own run and queues behind the one before.
 
 ```toml
 [[discord.channels]]
@@ -704,25 +707,26 @@ from bots or apps (as before); system messages (joins, pins, thread-created
 notices, edits and other Slack subtypes: only ordinary messages and replies
 count); messages with no text; and **messages that start with `//`**, also when
 they mention the bot (in any channel), so you can leave a note in the channel
-that is not for the bot.
+that is not for the bot. On Discord, in every channel, also messages a person
+did not type there: crossposts from a followed announcement channel, webhook
+and application messages, interaction responses and forwarded messages.
 
-On Slack, a message with a file or screenshot attached (subtype `file_share`)
-is a task like any other, with its text; one with a file and no text is
-ignored like an empty message. The bot does not download or read the files:
-the task gets one extra line saying how many were attached and that the bot
-cannot see them, so the agent can ask. A thread reply that is also sent to the
-channel (subtype `thread_broadcast`) is a message in its thread, handled once. On Discord, in every
-channel, also messages a person did not type there: crossposts from a followed
-announcement channel, webhook and application messages, interaction responses
-and forwarded messages.
+On Slack, a message with a file or screenshot attached (a `files` array, with
+or without the subtype `file_share`) is a task like any other, with its text;
+one with a file and no text is ignored like an empty message. Attachments are
+counted, never downloaded or read: the task gets one extra line saying how
+many were attached and that the bot cannot see them, so the agent can ask. A
+thread reply that is also sent to the channel (subtype `thread_broadcast`) is a
+message in its thread, handled once.
 
 On Slack, a message that another app posts with an allowlisted user's own user
 token carries that user's id and no app marker the bot can rely on; such a
 message is treated as the user's.
 
-**Queue limit.** At most 10 messages wait behind a running run in one
-conversation (with or without a mention, batched or not); a further one is not
-queued and gets a short reply saying so.
+**Queue limit.** In a channel that needs a mention, at most 10 messages wait
+behind a running run in one conversation. In a mention-free channel a batch
+holds at most 10 messages, the one that opened it and nine more. A
+further message is not queued and gets a short reply saying so.
 
 **Command words.** A sentence that merely begins with a command word does not
 trigger it. Without a mention, `new` resets only when it is the whole message,

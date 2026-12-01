@@ -557,6 +557,10 @@ impl EventHandler for Handler {
         else {
             return;
         };
+        // Looked up again on purpose: while this message waited, the run
+        // ahead of it held the lock and may have registered or unregistered
+        // the channel, and in a batch `msg` is the batch's last message. A
+        // thread's parent channel is cached from the first lookup.
         let Lookup {
             registered,
             parent,

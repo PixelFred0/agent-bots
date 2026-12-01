@@ -329,6 +329,11 @@ pub fn mention_from(
     let (Some(event_id), Some(ts), Some(text)) = (callback.event_id, event.ts, event.text) else {
         return Err(Ignored::Malformed);
     };
+    let task = task_text(&text, bot_user);
+    // A `//` note stays a note when it mentions the bot, here too.
+    if conversation::Incoming::new(true, false, true, true, &task).note {
+        return Err(Ignored::Plain(conversation::Ignore::Note));
+    }
     if !valid_ts(&ts) || event.thread_ts.as_deref().is_some_and(|t| !valid_ts(t)) {
         return Err(Ignored::Malformed);
     }
@@ -336,7 +341,7 @@ pub fn mention_from(
         event_id,
         channel,
         user,
-        task: task_text(&text, bot_user),
+        task,
         ts,
         thread_ts: event.thread_ts,
         mentions_bot: true,
@@ -390,7 +395,10 @@ fn plain_message(
     );
     intake(incoming, Some(route.require_mention)).map_err(Ignored::Plain)?;
     let attached = event.files.as_ref().map_or(0, Vec::len);
-    let task = if attached > 0 && event.subtype.as_deref() == Some("file_share") {
+    // Counted whether or not the event says `file_share`: Slack's
+    // `file_share` page says that subtype is no longer served, while the
+    // `message` page still lists it; a `files` array is what counts.
+    let task = if attached > 0 {
         format!("{task}\n\n{}", files_note(attached))
     } else {
         task
@@ -1994,6 +2002,33 @@ mod tests {
             ..mention.clone()
         };
         assert!(!first_delivery(&mut seen, &again));
+    }
+
+    #[test]
+    fn a_note_in_an_app_mention_is_a_note_where_a_mention_is_required() {
+        let config = slack_config(Some(TEAM), ConversationMode::Continue);
+        let note = envelope("E1", "Ev1", mention_event("// only for people", "1.1"));
+        assert_eq!(
+            filter(&note, &config),
+            Err(Ignored::Plain(conversation::Ignore::Note))
+        );
+        let task = envelope("E1", "Ev1", mention_event("fix it", "1.1"));
+        assert!(filter(&task, &config).is_ok());
+    }
+
+    #[test]
+    fn a_files_array_without_a_subtype_is_counted_too() {
+        let config = mention_free_config();
+        let mut event = file_share_event("what is this?");
+        event.as_object_mut().unwrap().remove("subtype");
+        let mention = filter(&envelope("E1", "Ev1", event), &config).unwrap();
+        assert_eq!(mention.task, format!("what is this?\n\n{}", files_note(1)));
+        let mut empty = file_share_event("");
+        empty.as_object_mut().unwrap().remove("subtype");
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", empty), &config),
+            Err(Ignored::Plain(conversation::Ignore::Empty))
+        );
     }
 
     #[test]
