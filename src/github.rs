@@ -21,9 +21,11 @@ use tokio::task::JoinSet;
 use crate::config::{ChannelRoute, Config};
 use crate::executor::{self, Executor, Executors, Job};
 use crate::poll::{
-    self, PollHealth, RunBudget, UntrustedBlock, cap_head, cap_tail, sanitize_header_field,
+    self, PollHealth, UntrustedBlock, WatchState, WatchStore, cap_head, cap_tail,
+    sanitize_header_field,
 };
 use crate::source::{self, Outcome, ProactiveRunner, SILENCE_SENTINEL, Source};
+use crate::store::Store;
 
 /// Default polling interval in seconds.
 pub const DEFAULT_POLL_SECS: u64 = 120;
@@ -330,6 +332,34 @@ pub fn parse_open_issues(json: &str) -> anyhow::Result<Vec<Issue>> {
 pub enum EventKey {
     CiFailure(u64),
     IssueOpened(u64),
+}
+
+impl poll::StoredKey for EventKey {
+    fn to_stored(&self) -> String {
+        match self {
+            EventKey::CiFailure(id) => format!("ci:{id}"),
+            EventKey::IssueOpened(number) => format!("issue:{number}"),
+        }
+    }
+
+    fn from_stored(text: &str) -> Option<Self> {
+        let (kind, id) = text.split_once(':')?;
+        let id = id.parse().ok()?;
+        match kind {
+            "ci" => Some(EventKey::CiFailure(id)),
+            "issue" => Some(EventKey::IssueOpened(id)),
+            _ => None,
+        }
+    }
+}
+
+impl GithubEvent {
+    pub fn key(&self) -> EventKey {
+        match self {
+            GithubEvent::CiFailure(r) => EventKey::CiFailure(r.database_id),
+            GithubEvent::IssueOpened(i) => EventKey::IssueOpened(i.number),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -815,11 +845,7 @@ struct GithubHandler<'a> {
 #[async_trait]
 impl poll::EventHandler<GithubEvent> for GithubHandler<'_> {
     fn describe(&self, event: &GithubEvent) -> String {
-        let key = match event {
-            GithubEvent::CiFailure(r) => EventKey::CiFailure(r.database_id),
-            GithubEvent::IssueOpened(i) => EventKey::IssueOpened(i.number),
-        };
-        format!("{key:?} in {}", self.route.project.display())
+        format!("{:?} in {}", event.key(), self.route.project.display())
     }
 
     async fn triage(&self, event: &GithubEvent) -> Outcome {
@@ -831,87 +857,138 @@ impl poll::EventHandler<GithubEvent> for GithubHandler<'_> {
     }
 }
 
+/// One poll of one watch at the clock's time: selects the new events, stores
+/// them as seen with the cutoff, and starts their runs under the cap. A
+/// failed poll is reported through `health`; only a missing route or
+/// executor (`resolve`) is an error.
+#[allow(clippy::too_many_arguments)]
+pub async fn poll_and_act<'a>(
+    gh: &dyn GhClient,
+    watch: &GithubWatch,
+    state: &mut WatchState<EventKey>,
+    health: &mut PollHealth,
+    cached_default_branch: &mut Option<String>,
+    now: &(dyn Fn() -> DateTime<Utc> + Sync),
+    resolve: impl FnOnce() -> anyhow::Result<(&'a ChannelRoute, &'a dyn Executor)>,
+    poster: &dyn poll::Poster,
+) -> anyhow::Result<()> {
+    let label = format!("github {}", watch.repo);
+    let polled_at = now();
+    let since = state.since(polled_at);
+    match poll_watch_events(
+        gh,
+        watch,
+        since,
+        state.seen.keys_mut(),
+        cached_default_branch,
+    )
+    .await
+    {
+        Ok(events) => {
+            health.on_success();
+            let keys: Vec<EventKey> = events.iter().map(GithubEvent::key).collect();
+            state.after_poll(&keys, polled_at).await;
+            if events.is_empty() {
+                return Ok(());
+            }
+            let (route, executor) =
+                resolve().with_context(|| format!("github watch for {}", watch.repo))?;
+            let handler = GithubHandler {
+                gh,
+                watch,
+                route,
+                executor,
+            };
+            let store = state.store().cloned();
+            poll::act_on_events_at(
+                events,
+                &mut state.budget,
+                store.as_ref(),
+                now,
+                watch.max_runs_per_hour,
+                &handler,
+                poster,
+                watch.channel_id,
+                &label,
+            )
+            .await;
+        }
+        Err(err) => {
+            poll::report_poll_failure(
+                health,
+                poster,
+                watch.channel_id,
+                &label,
+                &format!("GitHub polling for `{}`", watch.repo),
+                &err,
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
 /// The source that polls every `[[github.watch]]` entry.
 pub struct GithubSource {
     proactive: Arc<ProactiveRunner>,
     gh: Arc<dyn GhClient>,
+    store: Arc<Store>,
 }
 
 impl GithubSource {
-    pub fn new(token: &str, config: Arc<Config>, executors: Arc<Executors>) -> Self {
+    pub fn new(
+        token: &str,
+        config: Arc<Config>,
+        executors: Arc<Executors>,
+        store: Arc<Store>,
+    ) -> Self {
         let gh = Arc::new(GhCli::new(config.github.command.clone()));
         Self {
             proactive: Arc::new(ProactiveRunner::new(token, config, executors)),
             gh,
+            store,
         }
     }
 
     async fn follow_watch(
         proactive: Arc<ProactiveRunner>,
         gh: Arc<dyn GhClient>,
+        store: Arc<Store>,
         watch: GithubWatch,
     ) -> anyhow::Result<()> {
-        let started_at = Utc::now();
-        let mut seen = HashSet::new();
+        let label = format!("github {}", watch.repo);
+        // The repo is validated config, never response text.
+        let store = WatchStore::new(store, "github", watch.repo.clone(), label.clone());
+        let mut state = WatchState::start(Some(store), watch.max_runs_per_hour, Utc::now()).await;
         let mut health = PollHealth::default();
-        let mut budget = RunBudget::new(watch.max_runs_per_hour);
         let mut cached_default_branch = None;
         let interval = Duration::from_secs(watch.poll_secs);
 
         eprintln!(
-            "github {}: polling every {}s for {:?} (cap {} runs/hour)",
-            watch.repo, watch.poll_secs, watch.events, watch.max_runs_per_hour
+            "{label}: polling every {}s for {:?} (cap {} runs/hour), events since {}",
+            watch.poll_secs,
+            watch.events,
+            watch.max_runs_per_hour,
+            state.since(Utc::now()).to_rfc3339()
         );
 
         loop {
             tokio::time::sleep(interval).await;
-            match poll_watch_events(
+            poll_and_act(
                 gh.as_ref(),
                 &watch,
-                started_at,
-                &mut seen,
+                &mut state,
+                &mut health,
                 &mut cached_default_branch,
-            )
-            .await
-            {
-                Ok(events) => {
-                    health.on_success();
-                    if events.is_empty() {
-                        continue;
-                    }
-                    let (route, executor) = proactive
+                &Utc::now,
+                || {
+                    proactive
                         .route_and_executor(watch.channel_id)
-                        .with_context(|| format!("github watch for {}", watch.repo))?;
-                    let label = format!("github {}", watch.repo);
-                    let handler = GithubHandler {
-                        gh: gh.as_ref(),
-                        watch: &watch,
-                        route,
-                        executor: executor.as_ref(),
-                    };
-                    poll::act_on_events(
-                        events,
-                        &mut budget,
-                        watch.max_runs_per_hour,
-                        &handler,
-                        proactive.as_ref(),
-                        watch.channel_id,
-                        &label,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    poll::report_poll_failure(
-                        &mut health,
-                        proactive.as_ref(),
-                        watch.channel_id,
-                        &format!("github {}", watch.repo),
-                        &format!("GitHub polling for `{}`", watch.repo),
-                        &err,
-                    )
-                    .await;
-                }
-            }
+                        .map(|(route, executor)| (route, executor.as_ref()))
+                },
+                proactive.as_ref(),
+            )
+            .await?;
         }
     }
 }
@@ -927,7 +1004,8 @@ impl Source for GithubSource {
         for watch in self.proactive.config.github.watch.clone() {
             let proactive = self.proactive.clone();
             let gh = self.gh.clone();
-            loops.spawn(async move { Self::follow_watch(proactive, gh, watch).await });
+            let store = self.store.clone();
+            loops.spawn(async move { Self::follow_watch(proactive, gh, store, watch).await });
         }
         match loops.join_next().await {
             Some(ended) => ended.context("a github watch loop crashed")?,
@@ -990,7 +1068,7 @@ mod tests {
     use crate::config::ExecutorKind;
     use crate::discord;
     use crate::executor::{ProgressSender, RunOutput};
-    use crate::poll::partition_by_budget;
+    use crate::poll::{RunBudget, partition_by_budget};
 
     const REPO_VIEW_FIXTURE: &str = r#"{
         "defaultBranchRef": {
@@ -1596,5 +1674,184 @@ exit 1
         assert!(msg.ends_with("\n…and 2 more."), "{msg}");
         assert!(!msg.contains('`'), "{msg}");
         assert_eq!(discord::continuation_in(&msg), None, "{msg}");
+    }
+
+    // --- State across restarts -------------------------------------------
+
+    use crate::poll::tests::RecordingPoster;
+
+    /// `gh issue list` JSON for issues `(number, created at)`.
+    fn issues_json(issues: &[(u64, DateTime<Utc>)]) -> &'static str {
+        let items: Vec<String> = issues
+            .iter()
+            .map(|(n, at)| {
+                format!(
+                    r#"{{"number": {n}, "title": "Issue {n}", "body": "", "url": "https://github.com/owner/name/issues/{n}", "createdAt": "{}", "author": {{"login": "stranger"}}}}"#,
+                    at.to_rfc3339()
+                )
+            })
+            .collect();
+        Box::leak(format!("[{}]", items.join(",")).into_boxed_str())
+    }
+
+    fn issue_watch(cap: usize) -> GithubWatch {
+        GithubWatch {
+            repo: "owner/name".into(),
+            channel_id: 1002,
+            events: vec![GithubEventKind::IssueOpened],
+            branches: None,
+            poll_secs: 120,
+            max_runs_per_hour: cap,
+        }
+    }
+
+    fn issue_route() -> ChannelRoute {
+        ChannelRoute {
+            channel_id: 1002,
+            conversation: crate::config::ConversationMode::Continue,
+            project: PathBuf::from("/code/my-app"),
+            executor: ExecutorKind::Claude,
+            worktree: None,
+        }
+    }
+
+    /// Starts a watch the way the daemon does after a restart: a new `Store`
+    /// on the same file and new in-memory state.
+    async fn start_watch(
+        dir: &tempfile::TempDir,
+        cap: usize,
+        now: DateTime<Utc>,
+    ) -> WatchState<EventKey> {
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let store = WatchStore::new(store, "github", "owner/name".into(), "test".into());
+        WatchState::start(Some(store), cap, now).await
+    }
+
+    /// One poll at `now` of issues `issues`; returns the issue numbers run.
+    async fn poll_issues_at(
+        state: &mut WatchState<EventKey>,
+        cap: usize,
+        issues: &[(u64, DateTime<Utc>)],
+        now: DateTime<Utc>,
+        poster: &RecordingPoster,
+    ) -> Vec<String> {
+        let gh = FakeGh {
+            default_branch: REPO_VIEW_FIXTURE,
+            runs_json: "[]",
+            issues_json: issues_json(issues),
+            failed_log: "",
+        };
+        let executor = RecordingExecutor {
+            reply: "Looked at it.".into(),
+            reference: None,
+            jobs: Mutex::new(Vec::new()),
+        };
+        let route = issue_route();
+        poll_and_act(
+            &gh,
+            &issue_watch(cap),
+            state,
+            &mut PollHealth::default(),
+            &mut None,
+            &|| now,
+            || Ok((&route, &executor as &dyn Executor)),
+            poster,
+        )
+        .await
+        .unwrap();
+        executor
+            .jobs
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|job| job.title)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_only_the_unseen_event_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        let poster = RecordingPoster::default();
+
+        let mut state = start_watch(&dir, 2, t0).await;
+        let three = [(1, at(2)), (2, at(3)), (3, at(4))];
+        let ran = poll_issues_at(&mut state, 2, &three, at(5), &poster).await;
+        assert_eq!(ran, vec!["Issue #1: owner/name", "Issue #2: owner/name"]);
+        let posts = poster.posts.lock().unwrap().clone();
+        assert!(
+            posts
+                .last()
+                .unwrap()
+                .1
+                .starts_with("⏭️ Skipped 1 GitHub event")
+        );
+
+        // The daemon restarts two hours later (the hour's cap is free again).
+        drop(state);
+        let mut state = start_watch(&dir, 2, at(120)).await;
+        let four = [(1, at(2)), (2, at(3)), (3, at(4)), (4, at(90))];
+        let ran = poll_issues_at(&mut state, 2, &four, at(122), &poster).await;
+        assert_eq!(ran, vec!["Issue #4: owner/name"]);
+    }
+
+    #[tokio::test]
+    async fn catch_up_after_a_restart_respects_the_cap_and_lists_the_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        let poster = RecordingPoster::default();
+
+        let mut state = start_watch(&dir, 2, t0).await;
+        // An issue from before the first start is never acted on.
+        let before = [(9, t0 - TimeDelta::minutes(1))];
+        assert!(
+            poll_issues_at(&mut state, 2, &before, at(1), &poster)
+                .await
+                .is_empty()
+        );
+        drop(state);
+
+        // Down for five hours; three issues opened meanwhile.
+        let mut state = start_watch(&dir, 2, at(300)).await;
+        let missed = [
+            (9, t0 - TimeDelta::minutes(1)),
+            (10, at(60)),
+            (11, at(120)),
+            (12, at(180)),
+        ];
+        let ran = poll_issues_at(&mut state, 2, &missed, at(302), &poster).await;
+        assert_eq!(ran, vec!["Issue #10: owner/name", "Issue #11: owner/name"]);
+        let posts = poster.posts.into_inner().unwrap();
+        let notice = &posts.last().unwrap().1;
+        assert!(
+            notice.starts_with(
+                "⏭️ Skipped 1 GitHub event in owner/name (reached cap of 2 runs/hour):"
+            )
+        );
+        assert!(notice.contains("/issues/12"));
+    }
+
+    #[tokio::test]
+    async fn poll_github_once_writes_no_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // A stand-in for `gh` that answers every list with an empty array.
+        let gh = dir.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\necho '[]'\n").unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config: Config =
+            toml::from_str("prompt_template = \"{task}\"\n[discord]\nallowed_user_ids = [1]")
+                .unwrap();
+        config.state_path = dir.path().join("state/state.db");
+        config.github.command = gh.to_str().unwrap().into();
+        let mut watch = issue_watch(2);
+        watch.events = vec![GithubEventKind::IssueOpened, GithubEventKind::CiFailure];
+        watch.branches = Some(vec!["main".into()]);
+        config.github.watch = vec![watch];
+        poll_once(&config).await.unwrap();
+        assert!(!config.state_path.exists());
+        assert!(!dir.path().join("state").exists());
     }
 }
