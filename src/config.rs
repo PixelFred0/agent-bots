@@ -113,6 +113,10 @@ pub struct SlackChannel {
     pub executor: ExecutorKind,
     #[serde(default)]
     pub worktree: Option<String>,
+    /// `false`: every ordinary message from an allowlisted user here (and in
+    /// its threads) is a task, without mentioning the bot.
+    #[serde(default = "default_true")]
+    pub require_mention: bool,
 }
 
 impl crate::conversation::Route for SlackChannel {
@@ -168,6 +172,9 @@ pub struct AutoRegister {
     /// When set, only channels in this category qualify.
     #[serde(default)]
     pub category_id: Option<u64>,
+    /// The `require_mention` a new registration gets (stored with it).
+    #[serde(default = "default_true")]
+    pub require_mention: bool,
 }
 
 impl DiscordConfig {
@@ -190,6 +197,14 @@ pub struct ChannelRoute {
     /// t3 only: run in a new git worktree based on this branch, tag or commit.
     #[serde(default)]
     pub worktree: Option<String>,
+    /// `false`: every ordinary message from an allowlisted user here (and in
+    /// its threads) is a task, without mentioning the bot.
+    #[serde(default = "default_true")]
+    pub require_mention: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_state_path() -> PathBuf {
@@ -481,6 +496,7 @@ const KEYS: &[&str] = &[
     "min_occurrences",
     "min_users",
     "window_hours",
+    "require_mention",
 ];
 
 /// The values a key with a fixed set of choices accepts.
@@ -488,6 +504,7 @@ fn allowed_values(key: &str) -> Option<&'static str> {
     Some(match key {
         "executor" => "`t3` or `claude`",
         "conversation" => "`continue` or `fresh`",
+        "require_mention" => "`true` or `false`",
         "permission_mode" => {
             "`acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk` or `plan`"
         }
@@ -600,6 +617,14 @@ fn validate_slack(slack: &mut SlackConfig, at: &Locator) -> anyhow::Result<()> {
     {
         bail!(
             "{} is not a Slack workspace id (T…)",
+            at.at("slack", None, "team_id")
+        );
+    }
+    // With plain messages as tasks, channel and user ids alone are too
+    // loose across workspaces.
+    if slack.team_id.is_none() && slack.channels.iter().any(|c| !c.require_mention) {
+        bail!(
+            "{} must be set when a Slack channel has `require_mention = false`",
             at.at("slack", None, "team_id")
         );
     }
@@ -1260,6 +1285,87 @@ model = "sonnet"
         assert_eq!(config.executors.t3.command, "t3");
         assert_eq!(config.executors.t3.timeout_secs, 3600);
         assert_eq!(config.render_prompt("fix it"), "From Discord:\nfix it");
+    }
+
+    #[test]
+    fn require_mention_defaults_to_true_and_can_be_turned_off_everywhere() {
+        let config = Config::parse(&sample()).unwrap();
+        assert!(config.discord.channels.iter().all(|c| c.require_mention));
+        let text = sample().replace(
+            "channel_id = 1002",
+            "channel_id = 1002\nrequire_mention = false",
+        );
+        let config = Config::parse(&text).unwrap();
+        assert!(config.discord.channels[0].require_mention);
+        assert!(!config.discord.channels[1].require_mention);
+
+        let auto = |extra: &str| {
+            sample().replace(
+                "[executors.claude]",
+                &format!(
+                    "[discord.auto_register]\nguild_id = 1\nprojects_root = \"{}\"\nexecutor = \"claude\"\n{extra}\n\n[executors.claude]",
+                    repo_dir()
+                ),
+            )
+        };
+        let on = Config::parse(&auto(""))
+            .unwrap()
+            .discord
+            .auto_register
+            .unwrap();
+        assert!(on.require_mention);
+        let off = Config::parse(&auto("require_mention = false"))
+            .unwrap()
+            .discord
+            .auto_register
+            .unwrap();
+        assert!(!off.require_mention);
+
+        let slack = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\nteam_id = \"T0EXAMPLE01\"\n{}{}",
+            slack_channel("C0EXAMPLE01", ""),
+            slack_channel("C0EXAMPLE02", "require_mention = false")
+        ));
+        let slack = Config::parse(&slack).unwrap().slack.unwrap();
+        assert!(slack.route("C0EXAMPLE01").unwrap().require_mention);
+        assert!(!slack.route("C0EXAMPLE02").unwrap().require_mention);
+
+        // A wrong value names the key and what it accepts, never the value.
+        let err = Config::parse(&sample().replace(
+            "channel_id = 1002",
+            "channel_id = 1002\nrequire_mention = \"s3cret-value\"",
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("require_mention"), "{err}");
+        assert!(err.contains("`true` or `false`"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    #[test]
+    fn a_mention_free_slack_channel_needs_the_workspace_id() {
+        let channels = format!(
+            "{}{}",
+            slack_channel("C0EXAMPLE01", ""),
+            slack_channel("C0EXAMPLE02", "require_mention = false")
+        );
+        let without = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\n{channels}"
+        ));
+        let err = Config::parse(&without).unwrap_err().to_string();
+        assert!(err.contains("team_id"), "{err}");
+        assert!(err.contains("require_mention = false"), "{err}");
+        assert!(!err.contains("C0EXAMPLE02"), "{err}");
+        let with = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\nteam_id = \"T0EXAMPLE01\"\n{channels}"
+        ));
+        assert!(Config::parse(&with).is_ok());
+        // Channels that all need a mention do not need it.
+        let mentions_only = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\n{}",
+            slack_channel("C0EXAMPLE01", "")
+        ));
+        assert!(Config::parse(&mentions_only).is_ok());
     }
 
     #[test]

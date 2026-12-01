@@ -65,6 +65,105 @@ impl Route for ChannelRoute {
     }
 }
 
+/// What a platform knows about an incoming message, before routing. Holds no
+/// text: only what the intake decision needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Incoming {
+    pub allowlisted: bool,
+    pub from_bot: bool,
+    /// An ordinary message or a reply; not a join, a pin, a thread-created
+    /// notice, an edit or any other system or subtype message.
+    pub ordinary: bool,
+    pub mentions_bot: bool,
+    /// Whether the text (mention removed) is empty after trimming.
+    pub empty: bool,
+    /// Whether the text starts with `//`: a note not meant for the bot.
+    pub note: bool,
+}
+
+impl Incoming {
+    /// Fills `empty` and `note` from the text (mention removed). The text
+    /// itself is not kept.
+    pub fn new(
+        allowlisted: bool,
+        from_bot: bool,
+        ordinary: bool,
+        mentions_bot: bool,
+        text: &str,
+    ) -> Self {
+        let text = text.trim_start();
+        Self {
+            allowlisted,
+            from_bot,
+            ordinary,
+            mentions_bot,
+            empty: text.is_empty(),
+            note: text.starts_with("//"),
+        }
+    }
+}
+
+/// Why a message is dropped. Carries no message text, so neither does any
+/// log line built from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ignore {
+    FromABot,
+    NotAllowlisted,
+    NotOrdinary,
+    /// A plain message where the route needs a mention, or with no route.
+    NoMention,
+    Empty,
+    Note,
+}
+
+/// Whether a message in a channel is a task. `require_mention` is the
+/// route's setting, `None` when the channel (and its parent) has no route:
+/// there only a mention counts, for auto-registration.
+///
+/// A mention counts as today. Without one, in a route with
+/// `require_mention = false`, every ordinary, non-empty message from an
+/// allowlisted human counts, except one starting with `//`.
+pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ignore> {
+    if message.from_bot {
+        return Err(Ignore::FromABot);
+    }
+    if !message.allowlisted {
+        return Err(Ignore::NotAllowlisted);
+    }
+    if !message.ordinary {
+        return Err(Ignore::NotOrdinary);
+    }
+    if message.mentions_bot {
+        return Ok(());
+    }
+    if require_mention != Some(false) {
+        return Err(Ignore::NoMention);
+    }
+    if message.empty {
+        return Err(Ignore::Empty);
+    }
+    if message.note {
+        return Err(Ignore::Note);
+    }
+    Ok(())
+}
+
+/// Whether a message resets the conversation. With a mention, the first
+/// word `new` does (`@bot new <task>`); without one, only a message that is
+/// exactly `new`, so a sentence that begins with "new" stays a task.
+pub fn is_reset_for(task: &str, mentions_bot: bool) -> bool {
+    if mentions_bot {
+        is_reset(task)
+    } else {
+        task.trim().eq_ignore_ascii_case("new")
+    }
+}
+
+/// Whether a message is the `unregister` command: only with a mention.
+pub fn is_unregister_for(task: &str, mentions_bot: bool) -> bool {
+    mentions_bot && crate::register::is_unregister(task)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Run {
@@ -86,13 +185,26 @@ pub fn is_reset(task: &str) -> bool {
 /// Decides what a mention becomes. `reply` is a run the platform found in
 /// the message the user answered (Discord only); `stored` is the
 /// conversation's run from the store, already filtered to this project.
+#[cfg(test)]
 pub fn decide(
     route: &impl Route,
     task: &str,
     reply: Option<&Conversation>,
     stored: Option<&Conversation>,
 ) -> Decision {
-    let reset = is_reset(task);
+    decide_message(route, task, true, reply, stored)
+}
+
+/// [`decide`] for a message that may not mention the bot: without a
+/// mention, only the whole message `new` resets (see [`is_reset_for`]).
+pub fn decide_message(
+    route: &impl Route,
+    task: &str,
+    mentions_bot: bool,
+    reply: Option<&Conversation>,
+    stored: Option<&Conversation>,
+) -> Decision {
+    let reset = is_reset_for(task, mentions_bot);
     let task = if reset {
         task.trim_start()[3..].trim()
     } else {
@@ -256,20 +368,70 @@ impl ConversationLocks {
 pub const QUEUED_NOTE: &str =
     "⏳ Queued behind the current run in this conversation; it starts when that one ends.";
 
+/// At most this many messages wait behind a running run in one
+/// conversation; a further one is turned away with [`QUEUE_FULL_NOTE`].
+pub const MAX_WAITING: usize = 10;
+
+/// The reply to a message that found the queue full. Echoes nothing.
+pub const QUEUE_FULL_NOTE: &str = "Not queued: 10 messages are already waiting in this conversation. Send it again once the current run has finished.";
+
+/// Messages waiting per conversation lock, keyed by the lock's address (an
+/// entry exists only while someone waits, so the address cannot be reused
+/// under it).
+static WAITING: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// One waiting message; leaves the count when dropped, also when the wait is
+/// cancelled.
+struct Waiting(usize);
+
+impl Waiting {
+    fn join(key: usize) -> Option<Self> {
+        let mut waiting = WAITING.lock().unwrap();
+        let count = waiting
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_insert(0);
+        if *count >= MAX_WAITING {
+            return None;
+        }
+        *count += 1;
+        Some(Self(key))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut waiting = WAITING.lock().unwrap();
+        if let Some(map) = waiting.as_mut()
+            && let Some(count) = map.get_mut(&self.0)
+        {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// Takes the conversation's lock. When another run holds it, `queued` posts
 /// the note first (it returns a handle to remove the note by), then waits.
+/// `None` when [`MAX_WAITING`] messages already wait: nothing is posted, the
+/// caller says [`QUEUE_FULL_NOTE`].
 pub async fn lock_or_queue<N, Fut>(
     lock: &Arc<tokio::sync::Mutex<()>>,
     queued: impl FnOnce() -> Fut,
-) -> (tokio::sync::OwnedMutexGuard<()>, Option<N>)
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, Option<N>)>
 where
     Fut: Future<Output = Option<N>>,
 {
     if let Ok(guard) = lock.clone().try_lock_owned() {
-        return (guard, None);
+        return Some((guard, None));
     }
+    let waiting = Waiting::join(Arc::as_ptr(lock) as usize)?;
     let note = queued().await;
-    (lock.clone().lock_owned().await, note)
+    let guard = lock.clone().lock_owned().await;
+    drop(waiting);
+    Some((guard, note))
 }
 
 /// What the queued note becomes when it cannot be deleted.
@@ -426,7 +588,9 @@ mod tests {
     async fn a_busy_conversation_posts_the_queued_note_before_waiting() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         // Free: no note.
-        let (guard, note) = lock_or_queue(&lock, || async { Some("note") }).await;
+        let (guard, note) = lock_or_queue(&lock, || async { Some("note") })
+            .await
+            .unwrap();
         assert_eq!(note, None);
         // Busy: the note is posted while the first run still holds the lock.
         let posted = Arc::new(Mutex::new(Vec::new()));
@@ -437,7 +601,8 @@ mod tests {
                     posted.lock().unwrap().push(QUEUED_NOTE);
                     Some("note-id")
                 })
-                .await;
+                .await
+                .unwrap();
                 note
             })
         };
@@ -447,6 +612,61 @@ mod tests {
         assert!(!waiting.is_finished(), "waits for the running run");
         drop(guard);
         assert_eq!(waiting.await.unwrap(), Some("note-id"));
+    }
+
+    #[tokio::test]
+    async fn at_most_ten_messages_wait_and_the_eleventh_is_turned_away() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (running, _) = lock_or_queue(&lock, || async { None::<()> }).await.unwrap();
+        let mut waiters = Vec::new();
+        for _ in 0..MAX_WAITING {
+            let lock = lock.clone();
+            waiters.push(tokio::spawn(async move {
+                lock_or_queue(&lock, || async { Some(()) }).await.is_some()
+            }));
+        }
+        // Let all ten reach the wait.
+        while WAITING
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|map| map.get(&(Arc::as_ptr(&lock) as usize)).copied())
+            != Some(MAX_WAITING)
+        {
+            tokio::task::yield_now().await;
+        }
+        let posted = Arc::new(Mutex::new(false));
+        let flag = posted.clone();
+        let turned_away = lock_or_queue(&lock, || async move {
+            *flag.lock().unwrap() = true;
+            Some(())
+        })
+        .await;
+        assert!(turned_away.is_none());
+        assert!(
+            !*posted.lock().unwrap(),
+            "no queued note for a refused message"
+        );
+        assert!(QUEUE_FULL_NOTE.contains(&MAX_WAITING.to_string()));
+        // Once the run ends, the ten run one after another and the count
+        // goes back to nothing.
+        drop(running);
+        for waiter in waiters {
+            assert!(waiter.await.unwrap());
+        }
+        assert!(
+            WAITING
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|map| !map.contains_key(&(Arc::as_ptr(&lock) as usize)))
+        );
+        // Room again.
+        assert!(
+            lock_or_queue(&lock, || async { None::<()> })
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -501,6 +721,148 @@ mod tests {
         assert!(!locks.is_forgotten(Platform::Discord, "C1"));
         locks.saved(Platform::Slack, "C1");
         assert!(!locks.is_forgotten(Platform::Slack, "C1"));
+    }
+
+    /// The secret text the ignore tests feed in; it must never come back.
+    const SECRET: &str = "s3cret-text-not-for-the-bot";
+
+    fn plain(text: &str) -> Incoming {
+        Incoming::new(true, false, true, false, text)
+    }
+
+    #[test]
+    fn a_plain_message_is_a_task_only_where_the_route_is_mention_free() {
+        // Mention-free route (a channel, or a thread under it: the route is
+        // the parent's), a normal route, and no route.
+        assert_eq!(intake(plain("fix the build"), Some(false)), Ok(()));
+        assert_eq!(
+            intake(plain("fix the build"), Some(true)),
+            Err(Ignore::NoMention)
+        );
+        assert_eq!(intake(plain("fix the build"), None), Err(Ignore::NoMention));
+    }
+
+    #[test]
+    fn a_mention_counts_everywhere_as_before() {
+        let mention = Incoming::new(true, false, true, true, "fix the build");
+        for require in [Some(true), Some(false), None] {
+            assert_eq!(intake(mention, require), Ok(()), "{require:?}");
+        }
+        // An empty mention still reaches the decision ("Mention me together
+        // with a task"), as today.
+        let empty = Incoming::new(true, false, true, true, " ");
+        assert_eq!(intake(empty, Some(false)), Ok(()));
+    }
+
+    #[test]
+    fn who_and_what_is_ignored_in_a_mention_free_channel() {
+        let cases = [
+            (
+                Incoming::new(false, false, true, false, "hi"),
+                Ignore::NotAllowlisted,
+            ),
+            (
+                Incoming::new(false, false, true, true, "hi"),
+                Ignore::NotAllowlisted,
+            ),
+            (
+                Incoming::new(true, true, true, false, "hi"),
+                Ignore::FromABot,
+            ),
+            (
+                Incoming::new(true, true, true, true, "hi"),
+                Ignore::FromABot,
+            ),
+            // A join, a pin, a thread-created notice: not ordinary.
+            (
+                Incoming::new(true, false, false, false, "hi"),
+                Ignore::NotOrdinary,
+            ),
+            (
+                Incoming::new(true, false, false, true, "hi"),
+                Ignore::NotOrdinary,
+            ),
+            (plain(""), Ignore::Empty),
+            (plain("  \n "), Ignore::Empty),
+            (plain("// a note for people"), Ignore::Note),
+            (plain("  //no space"), Ignore::Note),
+        ];
+        for (incoming, why) in cases {
+            assert_eq!(intake(incoming, Some(false)), Err(why), "{incoming:?}");
+        }
+        // A single slash is a task.
+        assert_eq!(intake(plain("/tmp is full"), Some(false)), Ok(()));
+    }
+
+    #[test]
+    fn the_ignore_path_keeps_and_returns_no_text() {
+        // Every way a message is dropped: the result, the facts kept about
+        // the message, and the log line any adapter could build from them
+        // carry nothing of the text.
+        let texts = [
+            SECRET.to_string(),
+            format!("// {SECRET}"),
+            format!("new {SECRET}"),
+        ];
+        for text in &texts {
+            for (allow, bot, ordinary) in [
+                (false, false, true),
+                (true, true, true),
+                (true, false, false),
+                (true, false, true),
+            ] {
+                let incoming = Incoming::new(allow, bot, ordinary, false, text);
+                for require in [Some(true), None, Some(false)] {
+                    let result = intake(incoming, require);
+                    let shown = format!("{incoming:?} {result:?}");
+                    assert!(!shown.contains("s3cret"), "{shown}");
+                    if let Err(why) = result {
+                        let line = format!("ignored: {why:?}");
+                        assert!(!line.contains("s3cret"), "{line}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_words_without_a_mention_need_the_whole_message() {
+        // With a mention, as today: the first word.
+        assert!(is_reset_for("new", true));
+        assert!(is_reset_for("new fix the build", true));
+        assert!(is_unregister_for("unregister", true));
+        // Without one: only the whole message `new`; a sentence that begins
+        // with a command word stays a task; `unregister` never counts.
+        assert!(is_reset_for("  New ", false));
+        assert!(!is_reset_for("new tests are failing", false));
+        assert!(!is_unregister_for("unregister", false));
+        assert!(!is_unregister_for("Unregister the webhook", false));
+
+        let route = TestRoute(PathBuf::from("/projects/example"));
+        let stored = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread:example-1".into(),
+        };
+        assert_eq!(
+            decide_message(&route, "new", false, None, Some(&stored)),
+            Decision::Reset
+        );
+        assert_eq!(
+            decide_message(&route, "new tests fail", false, None, Some(&stored)),
+            Decision::Run {
+                task: "new tests fail".into(),
+                continuation: Some(stored.clone()),
+                reset: false,
+            }
+        );
+        assert_eq!(
+            decide_message(&route, "new tests fail", true, None, Some(&stored)),
+            Decision::Run {
+                task: "tests fail".into(),
+                continuation: None,
+                reset: true,
+            }
+        );
     }
 
     struct TestRoute(PathBuf);
@@ -581,6 +943,7 @@ mod tests {
         std::fs::write(&blocker, "not a folder").unwrap();
         let store = Store::open_or_unavailable(&blocker.join("state.db"));
         let route = ChannelRoute {
+            require_mention: true,
             channel_id: 100,
             conversation: ConversationMode::Continue,
             project: PathBuf::from("/projects/a"),
