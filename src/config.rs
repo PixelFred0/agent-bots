@@ -198,9 +198,19 @@ pub struct ChannelRoute {
     #[serde(default)]
     pub worktree: Option<String>,
     /// `false`: every ordinary message from an allowlisted user here (and in
-    /// its threads) is a task, without mentioning the bot.
-    #[serde(default = "default_true")]
-    pub require_mention: bool,
+    /// its threads) is a task, without mentioning the bot. Unset: by the
+    /// channel's kind ([`ChannelRoute::needs_mention`]).
+    #[serde(default)]
+    pub require_mention: Option<bool>,
+}
+
+impl ChannelRoute {
+    /// Whether a message under this route must mention the bot: the
+    /// explicit `require_mention` when set, else `true` for a text channel
+    /// (and its threads) and `false` for a forum channel (its posts).
+    pub fn needs_mention(&self, forum: bool) -> bool {
+        self.require_mention.unwrap_or(!forum)
+    }
 }
 
 fn default_true() -> bool {
@@ -1288,16 +1298,26 @@ model = "sonnet"
     }
 
     #[test]
-    fn require_mention_defaults_to_true_and_can_be_turned_off_everywhere() {
+    fn require_mention_defaults_by_channel_kind_and_can_be_set_everywhere() {
         let config = Config::parse(&sample()).unwrap();
-        assert!(config.discord.channels.iter().all(|c| c.require_mention));
-        let text = sample().replace(
-            "channel_id = 1002",
-            "channel_id = 1002\nrequire_mention = false",
-        );
+        let unset = &config.discord.channels[0];
+        assert_eq!(unset.require_mention, None);
+        // Unset: a text channel needs a mention, a forum does not.
+        assert!(unset.needs_mention(false));
+        assert!(!unset.needs_mention(true));
+        let text = sample()
+            .replace(
+                "channel_id = 1002",
+                "channel_id = 1002\nrequire_mention = false",
+            )
+            .replace(
+                "channel_id = 1001",
+                "channel_id = 1001\nrequire_mention = true",
+            );
         let config = Config::parse(&text).unwrap();
-        assert!(config.discord.channels[0].require_mention);
-        assert!(!config.discord.channels[1].require_mention);
+        // Explicit values win in both directions.
+        assert!(config.discord.channels[0].needs_mention(true));
+        assert!(!config.discord.channels[1].needs_mention(false));
 
         let auto = |extra: &str| {
             sample().replace(

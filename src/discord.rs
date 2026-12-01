@@ -1,7 +1,7 @@
 //! Discord source: a gateway bot that turns an @mention from an allowed user in
 //! a configured channel into a job, and replies with the agent's answer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,13 +36,23 @@ const STATUS_EDIT_EVERY: Duration = Duration::from_secs(3);
 /// `GUILD_MESSAGES` delivers message events; Discord fills in `content` for
 /// messages that mention the bot without the privileged `MESSAGE_CONTENT`
 /// intent. That intent is requested only when some route takes messages
-/// without a mention: a configured channel, `[discord.auto_register]` (for
-/// new registrations) or a registration in effect
+/// without a mention: a configured channel (with `require_mention = false`,
+/// or unset on a forum: `forums` holds the configured channels found to be
+/// forums before connecting, [`configured_forums`]), `[discord.auto_register]`
+/// (for new text-channel registrations) or a registration in effect
 /// ([`effective_registrations`]) with `require_mention = false`. Decided at
-/// startup.
-pub fn intents(config: &DiscordConfig, stored_require_mention: &[bool]) -> GatewayIntents {
+/// startup. Without a forum route and without any `false`, nothing changes:
+/// the intent stays off.
+pub fn intents(
+    config: &DiscordConfig,
+    forums: &HashSet<u64>,
+    stored_require_mention: &[bool],
+) -> GatewayIntents {
     let base = GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES;
-    let mention_free = config.channels.iter().any(|route| !route.require_mention)
+    let mention_free = config
+        .channels
+        .iter()
+        .any(|route| !route.needs_mention(forums.contains(&route.channel_id)))
         || config
             .auto_register
             .as_ref()
@@ -53,6 +63,50 @@ pub fn intents(config: &DiscordConfig, stored_require_mention: &[bool]) -> Gatew
     } else {
         base
     }
+}
+
+/// The configured channels that are forums, from each channel's kind:
+/// `kinds` holds what Discord answered for the channels with an unset
+/// `require_mention` (the only ones whose kind matters). A channel whose
+/// kind could not be fetched counts as a text channel: it needs a mention.
+pub fn configured_forums(
+    config: &DiscordConfig,
+    kinds: &HashMap<u64, ChannelType>,
+) -> HashSet<u64> {
+    config
+        .channels
+        .iter()
+        .filter(|route| route.require_mention.is_none())
+        .filter(|route| kinds.get(&route.channel_id) == Some(&ChannelType::Forum))
+        .map(|route| route.channel_id)
+        .collect()
+}
+
+/// Asks Discord (one HTTP request per channel, before the gateway connects)
+/// for the kind of each configured channel whose `require_mention` is
+/// unset. A failure is logged and leaves the channel out: it then counts as
+/// a text channel.
+async fn fetch_kinds(token: &str, config: &DiscordConfig) -> HashMap<u64, ChannelType> {
+    let http = Http::new(token);
+    let mut kinds = HashMap::new();
+    for route in config
+        .channels
+        .iter()
+        .filter(|r| r.require_mention.is_none())
+    {
+        match http.get_channel(ChannelId::new(route.channel_id)).await {
+            Ok(channel) => {
+                if let Some(channel) = channel.guild() {
+                    kinds.insert(route.channel_id, channel.kind);
+                }
+            }
+            Err(err) => eprintln!(
+                "discord: could not look up channel {} (treated as a text channel, mention needed): {err}",
+                route.channel_id
+            ),
+        }
+    }
+    kinds
 }
 
 /// Messages that carry a person's id but were not typed by them in this
@@ -109,7 +163,7 @@ pub fn effective_registrations(
 }
 
 /// Logged once when Discord refuses the Message Content intent.
-pub const INTENT_REFUSED: &str = "discord: Discord refused the connection because the Message Content intent is not enabled for this application, which `require_mention = false` needs. Turn it on in the Discord Developer Portal: your application, Bot, Privileged Gateway Intents, Message Content Intent. Then restart agent-bots. Discord stays off until then; everything else keeps running.";
+pub const INTENT_REFUSED: &str = "discord: Discord refused the connection because the Message Content intent is not enabled for this application, which a forum channel or `require_mention = false` needs. Turn it on in the Discord Developer Portal: your application, Bot, Privileged Gateway Intents, Message Content Intent. Then restart agent-bots. Discord stays off until then; everything else keeps running.";
 
 /// What to do when the gateway client stops: a refused privileged intent
 /// keeps the source parked (logged once, no retry) so the rest of the
@@ -183,11 +237,16 @@ impl Source for DiscordSource {
         };
         let stored: Vec<bool> = loaded
             .iter()
-            .flat_map(|routes| routes.values().map(|route| route.require_mention))
+            .flat_map(|routes| routes.values().map(|route| route.needs_mention(false)))
             .collect();
-        let intents = intents(&self.config.discord, &stored);
+        let forums = configured_forums(
+            &self.config.discord,
+            &fetch_kinds(&self.token, &self.config.discord).await,
+        );
+        let intents = intents(&self.config.discord, &forums, &stored);
         let handler = Handler {
             registered: Mutex::new(loaded),
+            forums,
             mention_free: intents.contains(GatewayIntents::MESSAGE_CONTENT),
             config: self.config,
             executors: self.executors,
@@ -213,6 +272,8 @@ struct Handler {
     /// Channels that registered themselves, loaded from the store at startup
     /// or, when it could not be opened then, once it opens.
     registered: Mutex<Option<HashMap<u64, ChannelRoute>>>,
+    /// Configured channels that are forums (unset `require_mention`).
+    forums: HashSet<u64>,
     /// Whether any route may take messages without a mention (the Message
     /// Content intent was requested). Without, plain messages are dropped
     /// before any lookup.
@@ -255,16 +316,17 @@ impl Handler {
     }
 
     /// The route for a message (a configured or registered channel, or the
-    /// parent of a thread), and for a guild text channel without a route its
-    /// name, guild and category (for auto-registration).
+    /// parent of a thread), and for a guild text channel or the forum of a
+    /// post without a route what auto-registration needs.
     async fn lookup(&self, ctx: &Ctx, msg: &Message) -> Lookup {
         let channel = msg.channel_id.get();
         let registered = self.registered().await;
-        let routed =
-            self.config.discord.route(channel).is_some() || registered.contains_key(&channel);
+        let is_routed =
+            |id: u64| self.config.discord.route(id).is_some() || registered.contains_key(&id);
+        let routed = is_routed(channel);
         let cached = self.parents.lock().unwrap().get(&channel).copied();
-        // A text channel without a route: (name, guild, category) for auto-register.
-        let mut unrouted_text = None;
+        // A channel without a route, for auto-register.
+        let mut unrouted = None;
         let parent = if routed {
             None
         } else if let Some(parent) = cached {
@@ -289,20 +351,26 @@ impl Handler {
                 parent
             } else {
                 // Not cached: a channel's name or category can change.
-                unrouted_text = found.filter(|c| c.kind == ChannelType::Text).map(|c| {
-                    (
-                        c.name.clone(),
-                        c.guild_id.get(),
-                        c.parent_id.map(|id| id.get()),
-                    )
-                });
+                unrouted = found
+                    .filter(|c| c.kind == ChannelType::Text)
+                    .map(|c| Unrouted::of(&c));
                 None
             }
         };
+        // A post in a forum without a route: the forum may register itself.
+        // Not cached: a channel's name or category can change.
+        if let Some(forum) = parent.filter(|&id| !is_routed(id))
+            && let Ok(found) = ChannelId::new(forum).to_channel(ctx).await
+        {
+            unrouted = found
+                .guild()
+                .filter(|c| c.kind == ChannelType::Forum)
+                .map(|c| Unrouted::of(&c));
+        }
         Lookup {
             registered,
             parent,
-            unrouted_text,
+            unrouted,
         }
     }
 
@@ -404,7 +472,7 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
-                let say = registration_notice(say, route.require_mention, self.mention_free);
+                let say = registration_notice(say, route.needs_mention(false), self.mention_free);
                 self.update_registered(|registered| {
                     registered.insert(route.channel_id, route);
                 });
@@ -417,7 +485,7 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
-                let say = registration_notice(say, route.require_mention, self.mention_free);
+                let say = registration_notice(say, route.needs_mention(false), self.mention_free);
                 let added = route.clone();
                 self.update_registered(|registered| {
                     registered.insert(added.channel_id, added);
@@ -525,6 +593,7 @@ impl EventHandler for Handler {
             && routed_task(
                 &self.config.discord,
                 &found.registered,
+                &self.forums,
                 incoming,
                 msg.author.id.get(),
                 msg.channel_id.get(),
@@ -537,6 +606,7 @@ impl EventHandler for Handler {
         let early_route = route_for(
             &self.config.discord,
             &found.registered,
+            &self.forums,
             msg.author.id.get(),
             msg.author.bot,
             msg.channel_id.get(),
@@ -564,11 +634,12 @@ impl EventHandler for Handler {
         let Lookup {
             registered,
             parent,
-            unrouted_text,
+            unrouted,
         } = self.lookup(&ctx, &msg).await;
         let routed = route_for(
             &self.config.discord,
             &registered,
+            &self.forums,
             msg.author.id.get(),
             msg.author.bot,
             channel,
@@ -584,14 +655,15 @@ impl EventHandler for Handler {
                 route
             }
             None => {
-                let Some((name, guild, category)) = unrouted_text else {
+                let Some(unrouted) = unrouted else {
                     return;
                 };
                 let facts = Facts {
-                    channel_id: channel,
-                    channel_name: Some(name),
-                    guild_id: Some(guild),
-                    category_id: category,
+                    channel_id: unrouted.channel_id,
+                    channel_name: Some(unrouted.name),
+                    guild_id: Some(unrouted.guild_id),
+                    category_id: unrouted.category_id,
+                    forum: unrouted.forum,
                     allowlisted: true,
                     author_is_bot: msg.author.bot,
                     mentions_bot,
@@ -1042,7 +1114,8 @@ impl Handler {
 /// Whether messages under this route are batched while a run goes: only
 /// under a mention-free route (mentions there included).
 fn batches(route: Option<&ChannelRoute>) -> bool {
-    route.is_some_and(|route| !route.require_mention)
+    // Routes from `route_for` carry the resolved value.
+    route.is_some_and(|route| !route.needs_mention(false))
 }
 
 /// What a message that found the queue full is told: nothing in a channel
@@ -1148,8 +1221,29 @@ struct Lookup {
     registered: HashMap<u64, ChannelRoute>,
     /// The parent channel when the message is in a thread.
     parent: Option<u64>,
-    /// A guild text channel without a route: (name, guild, category).
-    unrouted_text: Option<(String, u64, Option<u64>)>,
+    /// A guild text channel, or the forum of a post, without a route.
+    unrouted: Option<Unrouted>,
+}
+
+/// A channel without a route that may register itself.
+struct Unrouted {
+    channel_id: u64,
+    name: String,
+    guild_id: u64,
+    category_id: Option<u64>,
+    forum: bool,
+}
+
+impl Unrouted {
+    fn of(channel: &serenity::all::GuildChannel) -> Self {
+        Self {
+            channel_id: channel.id.get(),
+            name: channel.name.clone(),
+            guild_id: channel.guild_id.get(),
+            category_id: channel.parent_id.map(|id| id.get()),
+            forum: channel.kind == ChannelType::Forum,
+        }
+    }
 }
 
 /// The whole decision whether a message is a task in a routed channel: the
@@ -1160,6 +1254,7 @@ struct Lookup {
 pub fn routed_task(
     config: &DiscordConfig,
     registered: &HashMap<u64, ChannelRoute>,
+    forums: &HashSet<u64>,
     incoming: Incoming,
     author_id: u64,
     channel_id: u64,
@@ -1169,13 +1264,14 @@ pub fn routed_task(
     let route = route_for(
         config,
         registered,
+        forums,
         author_id,
         incoming.from_bot,
         channel_id,
         incoming.mentions_bot,
         parent_id,
     );
-    conversation::intake(incoming, route.as_ref().map(|r| r.require_mention))?;
+    conversation::intake(incoming, route.as_ref().map(|r| r.needs_mention(false)))?;
     route.ok_or(conversation::Ignore::NoMention)
 }
 
@@ -1183,12 +1279,17 @@ pub fn routed_task(
 ///
 /// Acts only on human messages from an allowlisted user in a configured
 /// channel (or a thread under one) that mention the bot, or that arrive
-/// where the route has `require_mention = false`. An empty allowlist allows nobody.
+/// where the route needs no mention: `require_mention = false`, or unset on
+/// a forum (in `forums`), whose posts are threads under it. An empty
+/// allowlist allows nobody.
 ///
-/// A channel in the config wins over a registration for the same id.
+/// A channel in the config wins over a registration for the same id. The
+/// returned route carries the resolved `require_mention` (always `Some`).
+#[allow(clippy::too_many_arguments)]
 pub fn route_for(
     config: &DiscordConfig,
     registered: &HashMap<u64, ChannelRoute>,
+    forums: &HashSet<u64>,
     author_id: u64,
     author_is_bot: bool,
     channel_id: u64,
@@ -1199,10 +1300,12 @@ pub fn route_for(
         return None;
     }
     let lookup = |id: u64| config.route(id).or_else(|| registered.get(&id));
-    lookup(channel_id)
-        .or_else(|| parent_id.and_then(lookup))
-        .filter(|route| mentions_bot || !route.require_mention)
-        .cloned()
+    let route = lookup(channel_id).or_else(|| parent_id.and_then(lookup))?;
+    let needs_mention = route.needs_mention(forums.contains(&route.channel_id));
+    (mentions_bot || !needs_mention).then(|| ChannelRoute {
+        require_mention: Some(needs_mention),
+        ..route.clone()
+    })
 }
 
 /// Removes every mention of the bot (`<@id>` and the older `<@!id>`) and trims.
@@ -1489,7 +1592,7 @@ mod tests {
         DiscordConfig {
             allowed_user_ids: allowed,
             channels: vec![ChannelRoute {
-                require_mention: true,
+                require_mention: Some(true),
                 channel_id: 10,
                 conversation: ConversationMode::Continue,
                 project: PathBuf::from("/p"),
@@ -1687,22 +1790,79 @@ mod tests {
     fn threads_inherit_only_a_configured_parent_and_keep_filters() {
         let config = discord(vec![1]);
         assert_eq!(
-            route_for(&config, &HashMap::new(), 1, false, 11, true, Some(10))
-                .unwrap()
-                .channel_id,
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                false,
+                11,
+                true,
+                Some(10)
+            )
+            .unwrap()
+            .channel_id,
             10
         );
-        assert!(route_for(&config, &HashMap::new(), 1, false, 11, true, Some(12)).is_none());
-        assert!(route_for(&config, &HashMap::new(), 1, false, 11, false, Some(10)).is_none());
-        assert!(route_for(&config, &HashMap::new(), 2, false, 11, true, Some(10)).is_none());
-        assert!(route_for(&config, &HashMap::new(), 1, true, 11, true, Some(10)).is_none());
+        assert!(
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                false,
+                11,
+                true,
+                Some(12)
+            )
+            .is_none()
+        );
+        assert!(
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                false,
+                11,
+                false,
+                Some(10)
+            )
+            .is_none()
+        );
+        assert!(
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                2,
+                false,
+                11,
+                true,
+                Some(10)
+            )
+            .is_none()
+        );
+        assert!(
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                true,
+                11,
+                true,
+                Some(10)
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn registrations_route_channels_and_threads_but_config_wins() {
         let config = discord(vec![1]);
         let registered_route = |id: u64| ChannelRoute {
-            require_mention: true,
+            require_mention: Some(true),
             channel_id: id,
             conversation: ConversationMode::Continue,
             project: PathBuf::from("/registered"),
@@ -1711,22 +1871,86 @@ mod tests {
         };
         let registered: HashMap<u64, ChannelRoute> =
             [(10, registered_route(10)), (20, registered_route(20))].into();
-        let route = route_for(&config, &registered, 1, false, 10, true, None).unwrap();
+        let route = route_for(
+            &config,
+            &registered,
+            &HashSet::new(),
+            1,
+            false,
+            10,
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(route.project, PathBuf::from("/p"), "config wins");
         assert_eq!(register::unregister(&config, 10), Unregister::InConfig);
-        let route = route_for(&config, &registered, 1, false, 20, true, None).unwrap();
+        let route = route_for(
+            &config,
+            &registered,
+            &HashSet::new(),
+            1,
+            false,
+            20,
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(route.project, PathBuf::from("/registered"));
-        let thread = route_for(&config, &registered, 1, false, 21, true, Some(20)).unwrap();
+        let thread = route_for(
+            &config,
+            &registered,
+            &HashSet::new(),
+            1,
+            false,
+            21,
+            true,
+            Some(20),
+        )
+        .unwrap();
         assert_eq!(thread.channel_id, 20);
         assert_eq!(
             register::unregister(&config, thread.channel_id),
             Unregister::Remove(20)
         );
-        assert!(route_for(&config, &registered, 2, false, 20, true, None).is_none());
-        assert!(route_for(&config, &registered, 1, false, 20, false, None).is_none());
+        assert!(
+            route_for(
+                &config,
+                &registered,
+                &HashSet::new(),
+                2,
+                false,
+                20,
+                true,
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            route_for(
+                &config,
+                &registered,
+                &HashSet::new(),
+                1,
+                false,
+                20,
+                false,
+                None
+            )
+            .is_none()
+        );
         // A registered channel behaves like a configured one from then on.
         let config = test_config();
-        let route = route_for(&config.discord, &registered, 1, false, 20, true, None).unwrap();
+        let route = route_for(
+            &config.discord,
+            &registered,
+            &HashSet::new(),
+            1,
+            false,
+            20,
+            true,
+            None,
+        )
+        .unwrap();
         let Decision::Run {
             task, continuation, ..
         } = decide(&route, "first", None, None)
@@ -1743,7 +1967,7 @@ mod tests {
         let config = test_config();
         let store = Store::open_in_memory().unwrap();
         let route = |project: &str| ChannelRoute {
-            require_mention: true,
+            require_mention: Some(true),
             channel_id: 20,
             conversation: ConversationMode::Continue,
             project: PathBuf::from(project),
@@ -1789,19 +2013,37 @@ mod tests {
     fn only_a_mention_free_route_batches_and_no_route_gets_no_not_queued_note() {
         let mut config = test_config();
         let route = config.discord.channels[0].clone();
-        assert!(route.require_mention);
+        assert!(route.needs_mention(false));
         assert!(!batches(Some(&route)), "a mention stays its own run");
         assert!(!batches(None));
-        config.discord.channels[0].require_mention = false;
+        config.discord.channels[0].require_mention = Some(false);
         // A mention in a mention-free channel batches like a plain message.
-        let free = route_for(&config.discord, &HashMap::new(), 1, false, 10, true, None);
+        let free = route_for(
+            &config.discord,
+            &HashMap::new(),
+            &HashSet::new(),
+            1,
+            false,
+            10,
+            true,
+            None,
+        );
         assert!(batches(free.as_ref()));
         assert_eq!(
             queue_full_reply(Some(&route)),
             Some(conversation::QUEUE_FULL_NOTE)
         );
         // A mention in a channel without a route: silent when full.
-        let none = route_for(&config.discord, &HashMap::new(), 1, false, 99, true, None);
+        let none = route_for(
+            &config.discord,
+            &HashMap::new(),
+            &HashSet::new(),
+            1,
+            false,
+            99,
+            true,
+            None,
+        );
         assert!(none.is_none());
         assert_eq!(queue_full_reply(none.as_ref()), None);
     }
@@ -1888,7 +2130,7 @@ mod tests {
     fn mention_free_discord() -> DiscordConfig {
         let mut config = discord(vec![OWNER]);
         config.channels.push(ChannelRoute {
-            require_mention: false,
+            require_mention: Some(false),
             channel_id: FREE,
             ..config.channels[0].clone()
         });
@@ -1917,6 +2159,7 @@ mod tests {
         routed_task(
             config,
             &HashMap::new(),
+            &HashSet::new(),
             message.0,
             message.1,
             channel,
@@ -1930,11 +2173,11 @@ mod tests {
     fn the_message_content_intent_is_requested_only_for_a_mention_free_route() {
         let base = GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES;
         let mut config = discord(vec![OWNER]);
-        assert_eq!(intents(&config, &[]), base);
-        assert_eq!(intents(&config, &[true, true]), base);
+        assert_eq!(intents(&config, &HashSet::new(), &[]), base);
+        assert_eq!(intents(&config, &HashSet::new(), &[true, true]), base);
         // A stored registration without a mention.
         assert_eq!(
-            intents(&config, &[true, false]),
+            intents(&config, &HashSet::new(), &[true, false]),
             base | GatewayIntents::MESSAGE_CONTENT
         );
         // New registrations without a mention.
@@ -1947,19 +2190,173 @@ mod tests {
             category_id: None,
         });
         assert_eq!(
-            intents(&config, &[]),
+            intents(&config, &HashSet::new(), &[]),
             base | GatewayIntents::MESSAGE_CONTENT
         );
         config.auto_register.as_mut().unwrap().require_mention = true;
-        assert_eq!(intents(&config, &[]), base);
+        assert_eq!(intents(&config, &HashSet::new(), &[]), base);
         // A configured channel without a mention.
         assert_eq!(
-            intents(&mention_free_discord(), &[]),
+            intents(&mention_free_discord(), &HashSet::new(), &[]),
             base | GatewayIntents::MESSAGE_CONTENT
         );
         // Never anything but these three.
-        let all = intents(&mention_free_discord(), &[false]);
+        let all = intents(&mention_free_discord(), &HashSet::new(), &[false]);
         assert_eq!(all, base | GatewayIntents::MESSAGE_CONTENT);
+    }
+
+    // ---- forum channels: mention-free unless set ----
+
+    const TEXT: u64 = 40;
+    const FORUM: u64 = 41;
+    const FORUM_WITH_MENTION: u64 = 42;
+    const TEXT_WITHOUT_MENTION: u64 = 43;
+    const POST: u64 = 99;
+
+    /// Routes with `require_mention` unset on a text channel and a forum,
+    /// and set against the kind on another of each; the kinds as Discord
+    /// reports them before connecting.
+    fn kinds_discord() -> (DiscordConfig, HashMap<u64, ChannelType>) {
+        let mut config = discord(vec![OWNER]);
+        let route = |id, require_mention| ChannelRoute {
+            require_mention,
+            channel_id: id,
+            ..config.channels[0].clone()
+        };
+        config.channels = vec![
+            route(TEXT, None),
+            route(FORUM, None),
+            route(FORUM_WITH_MENTION, Some(true)),
+            route(TEXT_WITHOUT_MENTION, Some(false)),
+        ];
+        let kinds = [
+            (TEXT, ChannelType::Text),
+            (FORUM, ChannelType::Forum),
+            (FORUM_WITH_MENTION, ChannelType::Forum),
+            (TEXT_WITHOUT_MENTION, ChannelType::Text),
+        ]
+        .into();
+        (config, kinds)
+    }
+
+    fn handled_in(
+        config: &DiscordConfig,
+        forums: &HashSet<u64>,
+        message: (Incoming, u64),
+        channel: u64,
+        parent: Option<u64>,
+    ) -> Option<u64> {
+        routed_task(
+            config,
+            &HashMap::new(),
+            forums,
+            message.0,
+            message.1,
+            channel,
+            parent,
+        )
+        .ok()
+        .map(|route| route.channel_id)
+    }
+
+    #[test]
+    fn text_channels_need_a_mention_and_forum_posts_do_not_unless_set() {
+        let (config, kinds) = kinds_discord();
+        let forums = configured_forums(&config, &kinds);
+        // Only the forum with an unset value counts as a forum route.
+        assert_eq!(forums, HashSet::from([FORUM]));
+        let plain = msg(OWNER, false, MessageType::Regular, false, "fix the build");
+        let mention = msg(OWNER, false, MessageType::Regular, true, "fix the build");
+        let reply = msg(OWNER, false, MessageType::InlineReply, false, "and tests");
+        let run = |message, channel, parent| handled_in(&config, &forums, message, channel, parent);
+
+        // Text channel: unmentioned ignored, mentioned a task.
+        assert_eq!(run(plain, TEXT, None), None);
+        assert_eq!(run(reply, TEXT, None), None, "a reply without a ping");
+        assert_eq!(run(mention, TEXT, None), Some(TEXT));
+        // A thread under a text channel follows the text channel.
+        assert_eq!(run(plain, POST, Some(TEXT)), None);
+        assert_eq!(run(mention, POST, Some(TEXT)), Some(TEXT));
+        // A post in a forum: a task without a mention, and with one.
+        assert_eq!(run(plain, POST, Some(FORUM)), Some(FORUM));
+        assert_eq!(run(reply, POST, Some(FORUM)), Some(FORUM));
+        assert_eq!(run(mention, POST, Some(FORUM)), Some(FORUM));
+        // A forum with `require_mention = true`: unmentioned ignored.
+        assert_eq!(run(plain, POST, Some(FORUM_WITH_MENTION)), None);
+        assert_eq!(
+            run(mention, POST, Some(FORUM_WITH_MENTION)),
+            Some(FORUM_WITH_MENTION)
+        );
+        // A text channel with `require_mention = false`: a task.
+        assert_eq!(
+            run(plain, TEXT_WITHOUT_MENTION, None),
+            Some(TEXT_WITHOUT_MENTION)
+        );
+        // Strangers and bots stay out of forums too.
+        let stranger = msg(STRANGER, false, MessageType::Regular, false, "hi");
+        assert_eq!(run(stranger, POST, Some(FORUM)), None);
+        let bot = msg(OWNER, true, MessageType::Regular, false, "hi");
+        assert_eq!(run(bot, POST, Some(FORUM)), None);
+
+        // The route carries the resolved value: forum posts batch, a
+        // mention in a text channel does not.
+        let route = |channel, parent, mentions| {
+            route_for(
+                &config,
+                &HashMap::new(),
+                &forums,
+                OWNER,
+                false,
+                channel,
+                mentions,
+                parent,
+            )
+        };
+        let forum = route(POST, Some(FORUM), false);
+        assert_eq!(forum.as_ref().unwrap().require_mention, Some(false));
+        assert!(batches(forum.as_ref()));
+        let text = route(TEXT, None, true);
+        assert_eq!(text.as_ref().unwrap().require_mention, Some(true));
+        assert!(!batches(text.as_ref()));
+    }
+
+    #[test]
+    fn a_channel_whose_kind_is_unknown_counts_as_a_text_channel() {
+        let (config, _) = kinds_discord();
+        // The lookup failed for every channel.
+        let forums = configured_forums(&config, &HashMap::new());
+        assert!(forums.is_empty());
+        let plain = msg(OWNER, false, MessageType::Regular, false, "fix the build");
+        assert_eq!(handled_in(&config, &forums, plain, POST, Some(FORUM)), None);
+    }
+
+    #[test]
+    fn the_intent_is_requested_for_a_mention_free_forum_and_never_without_one() {
+        let base = GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES;
+        // Text channels only, all unset (the setup before forums): exactly
+        // as before, no Message Content intent.
+        let mut text_only = discord(vec![OWNER]);
+        text_only.channels[0].require_mention = None;
+        let kinds = HashMap::from([(10, ChannelType::Text)]);
+        let forums = configured_forums(&text_only, &kinds);
+        assert_eq!(intents(&text_only, &forums, &[]), base);
+        assert_eq!(intents(&text_only, &forums, &[true]), base);
+        // Kind lookup failed: still no intent.
+        assert_eq!(intents(&text_only, &HashSet::new(), &[]), base);
+
+        // A forum with an unset value: the intent is requested.
+        let mut with_forum = discord(vec![OWNER]);
+        with_forum.channels[0].require_mention = None;
+        let kinds = HashMap::from([(10, ChannelType::Forum)]);
+        let forums = configured_forums(&with_forum, &kinds);
+        assert_eq!(
+            intents(&with_forum, &forums, &[]),
+            base | GatewayIntents::MESSAGE_CONTENT
+        );
+        // The same forum with `require_mention = true`: no intent.
+        with_forum.channels[0].require_mention = Some(true);
+        let forums = configured_forums(&with_forum, &kinds);
+        assert_eq!(intents(&with_forum, &forums, &[]), base);
     }
 
     #[test]
@@ -2031,8 +2428,16 @@ mod tests {
         // no agent run): routed_task, then the conversation decision.
         let job = |channel: u64, text: &str| -> Option<Job> {
             let message = msg(OWNER, false, MessageType::Regular, false, text);
-            let route =
-                routed_task(&config, &HashMap::new(), message.0, OWNER, channel, None).ok()?;
+            let route = routed_task(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                message.0,
+                OWNER,
+                channel,
+                None,
+            )
+            .ok()?;
             let stored = store
                 .conversation("discord", &channel.to_string(), &route.project)
                 .unwrap();
@@ -2228,13 +2633,13 @@ mod tests {
         let flags = |config: &DiscordConfig| -> Vec<bool> {
             effective_registrations(config, register::load_routes_with_mention(config, &stored))
                 .values()
-                .map(|route| route.require_mention)
+                .map(|route| route.needs_mention(false))
                 .collect()
         };
         // auto_register removed: the stored mention-free registration is
         // rejected, so no intent.
         let config = discord(vec![OWNER]);
-        assert_eq!(intents(&config, &flags(&config)), base);
+        assert_eq!(intents(&config, &HashSet::new(), &flags(&config)), base);
         // auto_register present (with require_mention = true): channel 30 is
         // in effect and mention-free, so the intent is requested.
         let mut config = discord(vec![OWNER]);
@@ -2247,7 +2652,7 @@ mod tests {
             category_id: None,
         });
         assert_eq!(
-            intents(&config, &flags(&config)),
+            intents(&config, &HashSet::new(), &flags(&config)),
             base | GatewayIntents::MESSAGE_CONTENT
         );
         // Only the stale registration under a config channel (10, which
@@ -2258,7 +2663,7 @@ mod tests {
             register::load_routes_with_mention(&config, &only_stale),
         );
         assert!(effective.is_empty());
-        assert_eq!(intents(&config, &[]), base);
+        assert_eq!(intents(&config, &HashSet::new(), &[]), base);
     }
 
     #[test]
@@ -2275,7 +2680,17 @@ mod tests {
     #[test]
     fn allowed_user_mentioning_bot_in_configured_channel_is_routed() {
         let config = discord(vec![1]);
-        let route = route_for(&config, &HashMap::new(), 1, false, 10, true, None).unwrap();
+        let route = route_for(
+            &config,
+            &HashMap::new(),
+            &HashSet::new(),
+            1,
+            false,
+            10,
+            true,
+            None,
+        )
+        .unwrap();
         assert_eq!(route.channel_id, 10);
     }
 
@@ -2283,19 +2698,59 @@ mod tests {
     fn everything_else_is_ignored() {
         let config = discord(vec![1]);
         assert!(
-            route_for(&config, &HashMap::new(), 2, false, 10, true, None).is_none(),
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                2,
+                false,
+                10,
+                true,
+                None
+            )
+            .is_none(),
             "user not on allowlist"
         );
         assert!(
-            route_for(&config, &HashMap::new(), 1, false, 11, true, None).is_none(),
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                false,
+                11,
+                true,
+                None
+            )
+            .is_none(),
             "channel not configured"
         );
         assert!(
-            route_for(&config, &HashMap::new(), 1, false, 10, false, None).is_none(),
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                false,
+                10,
+                false,
+                None
+            )
+            .is_none(),
             "bot not mentioned where the route needs it"
         );
         assert!(
-            route_for(&config, &HashMap::new(), 1, true, 10, true, None).is_none(),
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                true,
+                10,
+                true,
+                None
+            )
+            .is_none(),
             "author is a bot"
         );
     }
@@ -2303,8 +2758,32 @@ mod tests {
     #[test]
     fn empty_allowlist_allows_nobody() {
         let config = discord(vec![]);
-        assert!(route_for(&config, &HashMap::new(), 1, false, 10, true, None).is_none());
-        assert!(route_for(&config, &HashMap::new(), 0, false, 10, true, None).is_none());
+        assert!(
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                1,
+                false,
+                10,
+                true,
+                None
+            )
+            .is_none()
+        );
+        assert!(
+            route_for(
+                &config,
+                &HashMap::new(),
+                &HashSet::new(),
+                0,
+                false,
+                10,
+                true,
+                None
+            )
+            .is_none()
+        );
     }
 
     #[test]

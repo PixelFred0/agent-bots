@@ -26,6 +26,10 @@ pub struct Facts {
     pub channel_name: Option<String>,
     pub guild_id: Option<u64>,
     pub category_id: Option<u64>,
+    /// The channel is a forum (the message is in one of its posts): it
+    /// registers as mention-free, whatever `[discord.auto_register]
+    /// require_mention` says (that is for text channels).
+    pub forum: bool,
     pub allowlisted: bool,
     pub author_is_bot: bool,
     pub mentions_bot: bool,
@@ -117,8 +121,9 @@ pub fn handle_unrouted(
             executor: auto.executor,
             worktree: auto.worktree.clone(),
         };
-        store.register_channel_with_mention(PLATFORM, &registration, auto.require_mention)?;
-        Ok(route_with_mention(&registration, auto.require_mention))
+        let require_mention = auto.require_mention && !facts.forum;
+        store.register_channel_with_mention(PLATFORM, &registration, require_mention)?;
+        Ok(route_with_mention(&registration, require_mention))
     };
     Ok(match decide_unrouted(facts, discord, pending) {
         Step::Ignore => Outcome::Ignore,
@@ -169,7 +174,7 @@ pub fn handle_unrouted(
 /// `require_mention`.
 pub fn route_with_mention(registration: &Registration, require_mention: bool) -> ChannelRoute {
     ChannelRoute {
-        require_mention,
+        require_mention: Some(require_mention),
         channel_id: registration.channel_id,
         conversation: ConversationMode::Continue,
         project: registration.project.clone(),
@@ -395,7 +400,7 @@ mod tests {
         DiscordConfig {
             allowed_user_ids: vec![1],
             channels: vec![ChannelRoute {
-                require_mention: true,
+                require_mention: Some(true),
                 channel_id: 10,
                 conversation: ConversationMode::Continue,
                 project: "/configured".into(),
@@ -419,6 +424,7 @@ mod tests {
             channel_name: Some(name.into()),
             guild_id: Some(GUILD),
             category_id: Some(CATEGORY),
+            forum: false,
             allowlisted: true,
             author_is_bot: false,
             mentions_bot: true,
@@ -558,12 +564,74 @@ mod tests {
         else {
             panic!("expected a start");
         };
-        assert!(!route.require_mention);
+        assert_eq!(route.require_mention, Some(false));
         let stored = store.registrations_with_mention("discord").unwrap();
         assert_eq!(stored.len(), 1);
         assert!(!stored[0].1);
         let routes = load_routes_with_mention(&config, &stored);
-        assert!(!routes[0].require_mention);
+        assert_eq!(routes[0].require_mention, Some(false));
+    }
+
+    #[test]
+    fn a_forum_registers_mention_free_and_a_text_channel_keeps_the_setting() {
+        let temp = root();
+        // `require_mention = true` for new registrations (the default).
+        let config = discord(temp.path(), Some(CATEGORY));
+        std::fs::create_dir(temp.path().join("example-project")).unwrap();
+        std::fs::create_dir(temp.path().join("example-forum")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        // A mention in a post of a forum named like a folder.
+        let forum = Facts {
+            channel_id: CHANNEL + 1,
+            forum: true,
+            ..facts("example-forum", "fix the build")
+        };
+        let Outcome::Start { route, .. } = handle_unrouted(&forum, &config, &store).unwrap() else {
+            panic!("expected a start");
+        };
+        assert_eq!(route.channel_id, CHANNEL + 1);
+        assert_eq!(route.require_mention, Some(false));
+        // A text channel gets `[discord.auto_register] require_mention`.
+        let text = facts("example-project", "fix the build");
+        let Outcome::Start { route, .. } = handle_unrouted(&text, &config, &store).unwrap() else {
+            panic!("expected a start");
+        };
+        assert_eq!(route.require_mention, Some(true));
+        let stored = store.registrations_with_mention("discord").unwrap();
+        let mention: std::collections::HashMap<u64, bool> = stored
+            .iter()
+            .map(|(registration, require)| (registration.channel_id, *require))
+            .collect();
+        assert_eq!(mention, [(CHANNEL + 1, false), (CHANNEL, true)].into());
+
+        // The same category rule as for text channels: a forum elsewhere
+        // is ignored, and so is a plain message in a post.
+        let elsewhere = Facts {
+            channel_id: CHANNEL + 2,
+            category_id: None,
+            ..forum.clone()
+        };
+        assert_eq!(decide_unrouted(&elsewhere, &config, false), Step::Ignore);
+        let plain = Facts {
+            channel_id: CHANNEL + 2,
+            mentions_bot: false,
+            ..forum.clone()
+        };
+        assert_eq!(decide_unrouted(&plain, &config, false), Step::Ignore);
+        // A forum named unlike any folder asks, as a text channel does.
+        let unknown = Facts {
+            channel_id: CHANNEL + 3,
+            ..facts("no-such-folder", "fix the build")
+        };
+        let unknown = Facts {
+            forum: true,
+            ..unknown
+        };
+        assert!(matches!(
+            handle_unrouted(&unknown, &config, &store).unwrap(),
+            Outcome::Say(_)
+        ));
     }
 
     #[test]
