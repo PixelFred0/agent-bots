@@ -17,10 +17,11 @@ use tokio::task::JoinSet;
 
 #[cfg(test)]
 use crate::config::ExecutorKind;
-use crate::config::{ChannelRoute, Config};
+use crate::config::Destination;
+use crate::conversation::Route;
 use crate::discord;
-use crate::executor::{Executor, Executors, Job};
-use crate::source::{self, Outcome, ProactiveRunner, SILENCE_SENTINEL, Source};
+use crate::executor::{Executor, Job};
+use crate::source::{self, Message, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source};
 
 /// A tick noticed later than this (the Mac was asleep, the bot was down) is
 /// skipped instead of run late.
@@ -123,8 +124,8 @@ impl FromStr for QuietHours {
 pub struct Schedule {
     /// Shown in the message and used with `--run-schedule`.
     pub name: String,
-    /// A channel from `discord.channels`: it gives the project and the executor.
-    pub channel_id: u64,
+    /// Where it posts; the channel's route gives the project and the executor.
+    pub target: Destination,
     pub when: When,
     /// Empty means every day.
     pub weekdays: Vec<Weekday>,
@@ -137,7 +138,8 @@ pub struct Schedule {
 #[serde(deny_unknown_fields)]
 struct RawSchedule {
     name: String,
-    channel_id: u64,
+    channel_id: Option<u64>,
+    slack_channel_id: Option<String>,
     /// Daily at this local time, `HH:MM`.
     at: Option<String>,
     /// Every N minutes, counted from local midnight.
@@ -192,9 +194,14 @@ impl TryFrom<RawSchedule> for Schedule {
         if raw.prompt.trim().is_empty() {
             bail!("schedule `{name}` has an empty prompt");
         }
+        let target = crate::config::destination(
+            &format!("schedule `{name}`"),
+            raw.channel_id,
+            raw.slack_channel_id.as_deref(),
+        )?;
         let schedule = Schedule {
             name,
-            channel_id: raw.channel_id,
+            target,
             when,
             weekdays,
             quiet_hours,
@@ -307,13 +314,9 @@ pub fn checkin_message(
 }
 
 /// Runs one check-in to its end. Posting is the caller's job.
-pub async fn check_in(
-    schedule: &Schedule,
-    route: &ChannelRoute,
-    executor: &dyn Executor,
-) -> Outcome {
+pub async fn check_in(schedule: &Schedule, route: &(dyn Route + Sync), executor: &dyn Executor) -> Outcome {
     let job = Job {
-        project: route.project.clone(),
+        project: route.project().to_path_buf(),
         prompt: checkin_prompt(schedule),
         title: format!("Check-in: {}", schedule.name),
         // A check-in looks, it does not build: it runs in the project folder
@@ -321,61 +324,100 @@ pub async fn check_in(
         worktree: None,
         continue_from: None,
     };
-    let project = discord::project_name(&route.project);
+    let project = discord::project_name(route.project());
+    let header = |prefix: &str, suffix: &str| {
+        Rich::new()
+            .text(prefix)
+            .bold(&schedule.name)
+            .text(" in ")
+            .code(&project)
+            .text(suffix)
+    };
     source::run_proactive_job(
         &job,
-        route.executor,
+        route.executor(),
         executor,
-        &format!("🔔 Check-in **{}** in `{project}`", schedule.name),
-        &format!("⚠️ Check-in **{}** in `{project}` failed", schedule.name),
+        &header("🔔 Check-in ", ""),
+        &header("⚠️ Check-in ", " failed"),
     )
     .await
 }
 
 /// Everything needed to run a check-in and post its result.
 struct Runner {
-    proactive: ProactiveRunner,
+    proactive: Arc<ProactiveRunner>,
 }
 
 impl Runner {
-    fn new(token: &str, config: Arc<Config>, executors: Arc<Executors>) -> Self {
-        Self {
-            proactive: ProactiveRunner::new(token, config, executors),
-        }
-    }
-
-    async fn run(&self, schedule: &Schedule) -> anyhow::Result<Outcome> {
-        let (route, executor) = self
+    /// Runs the check-in in its target's route; `None` while the target is
+    /// a Discord channel that is not registered (the tick is skipped).
+    async fn run(
+        &self,
+        schedule: &Schedule,
+        presence: &mut Presence,
+    ) -> anyhow::Result<Option<Outcome>> {
+        let label = format!("schedule {}", schedule.name);
+        let Some(target) = self
             .proactive
-            .route_and_executor(schedule.channel_id)
-            .context("the schedule's channel is not configured")?;
+            .target_for(&schedule.target, &label, false, presence)
+            .await
+        else {
+            return Ok(None);
+        };
+        let executor = self.proactive.executor(target.route.executor())?.clone();
         eprintln!(
-            "schedule {}: running {} in {}",
-            schedule.name,
-            route.executor,
-            route.project.display()
+            "{label}: running {} in {} for {}",
+            target.route.executor(),
+            target.route.project().display(),
+            schedule.target
         );
-        let outcome = check_in(schedule, route, executor.as_ref()).await;
+        let outcome = check_in(schedule, &target.route, executor.as_ref()).await;
         eprintln!(
-            "schedule {}: {}",
-            schedule.name,
+            "{label}: {}",
             match &outcome {
                 Outcome::Silent => "nothing to report",
                 Outcome::Report(_) => "something to report",
                 Outcome::Failed(_) => "the run failed",
             }
         );
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
-    async fn post(&self, schedule: &Schedule, message: &str) {
+    async fn post(&self, schedule: &Schedule, message: &Message) {
         self.proactive
             .post(
-                schedule.channel_id,
+                &schedule.target,
                 &format!("schedule {}", schedule.name),
                 message,
             )
             .await;
+    }
+
+    /// One due tick: runs the check-in and posts what it found. A check-in
+    /// that keeps failing (T3 Code is closed, say) reports the first failure
+    /// only, not one per tick.
+    async fn run_tick(
+        &self,
+        schedule: &Schedule,
+        presence: &mut Presence,
+        last_failed: &mut bool,
+    ) -> anyhow::Result<()> {
+        match self.run(schedule, presence).await? {
+            None => {}
+            Some(Outcome::Silent) => *last_failed = false,
+            Some(Outcome::Report(message)) => {
+                *last_failed = false;
+                self.post(schedule, &message).await;
+            }
+            Some(Outcome::Failed(message)) => {
+                eprintln!("schedule {}: {}", schedule.name, message.discord);
+                if !*last_failed {
+                    self.post(schedule, &message).await;
+                }
+                *last_failed = true;
+            }
+        }
+        Ok(())
     }
 
     /// Follows one schedule forever. The run is awaited in the loop, so a
@@ -385,8 +427,16 @@ impl Runner {
             .next_after(local_now())
             .with_context(|| format!("schedule {} has no next run", schedule.name))?;
         eprintln!("schedule {}: next run {due}", schedule.name);
-        // A check-in that keeps failing (T3 Code is closed, say) reports the
-        // first failure only, not one per tick.
+        let mut presence = Presence::default();
+        // Says at startup when the channel is not there yet (issue #17).
+        self.proactive
+            .target_for(
+                &schedule.target,
+                &format!("schedule {}", schedule.name),
+                false,
+                &mut presence,
+            )
+            .await;
         let mut last_failed = false;
         loop {
             let wait = (due - local_now()).to_std().unwrap_or_default();
@@ -399,20 +449,10 @@ impl Runner {
                         schedule.name
                     )
                 }
-                Tick::Run => match self.run(schedule).await? {
-                    Outcome::Silent => last_failed = false,
-                    Outcome::Report(message) => {
-                        last_failed = false;
-                        self.post(schedule, &message).await;
-                    }
-                    Outcome::Failed(message) => {
-                        eprintln!("schedule {}: {message}", schedule.name);
-                        if !last_failed {
-                            self.post(schedule, &message).await;
-                        }
-                        last_failed = true;
-                    }
-                },
+                Tick::Run => {
+                    self.run_tick(schedule, &mut presence, &mut last_failed)
+                        .await?
+                }
             }
             due = schedule
                 .next_after_consumed(due, local_now())
@@ -432,9 +472,9 @@ pub struct ScheduleSource {
 }
 
 impl ScheduleSource {
-    pub fn new(token: &str, config: Arc<Config>, executors: Arc<Executors>) -> Self {
+    pub fn new(proactive: Arc<ProactiveRunner>) -> Self {
         Self {
-            runner: Arc::new(Runner::new(token, config, executors)),
+            runner: Arc::new(Runner { proactive }),
         }
     }
 }
@@ -462,13 +502,9 @@ impl Source for ScheduleSource {
 
 /// Runs the named schedule once, now, whatever its clock says, and posts the
 /// result like a scheduled run would. For trying a schedule out by hand.
-pub async fn run_once(
-    token: &str,
-    config: Arc<Config>,
-    executors: Arc<Executors>,
-    name: &str,
-) -> anyhow::Result<()> {
-    let runner = Runner::new(token, config.clone(), executors);
+pub async fn run_once(proactive: Arc<ProactiveRunner>, name: &str) -> anyhow::Result<()> {
+    let config = proactive.config.clone();
+    let runner = Runner { proactive };
     let schedule = config
         .schedules
         .iter()
@@ -480,18 +516,23 @@ pub async fn run_once(
                 known.join(", ")
             )
         })?;
-    match runner.run(schedule).await? {
-        Outcome::Silent => Ok(()),
-        Outcome::Report(message) => {
-            discord::post(&runner.proactive.http, schedule.channel_id, &message)
-                .await
-                .context("could not post the check-in")
-        }
-        Outcome::Failed(message) => {
-            discord::post(&runner.proactive.http, schedule.channel_id, &message)
+    let mut presence = Presence::default();
+    let label = format!("schedule {name}");
+    match runner.run(schedule, &mut presence).await? {
+        None => bail!("{}: the channel is not registered", schedule.target),
+        Some(Outcome::Silent) => Ok(()),
+        Some(Outcome::Report(message)) => runner
+            .proactive
+            .try_post(&schedule.target, &label, &message)
+            .await
+            .context("could not post the check-in"),
+        Some(Outcome::Failed(message)) => {
+            runner
+                .proactive
+                .try_post(&schedule.target, &label, &message)
                 .await
                 .context("could not post the failure")?;
-            bail!("{message}")
+            bail!("{}", message.discord)
         }
     }
 }
@@ -502,6 +543,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::config::ChannelRoute;
     use crate::executor::{ProgressSender, RunOutput};
     use crate::source::is_silent;
 
@@ -740,6 +782,7 @@ mod tests {
         let Outcome::Report(message) = outcome else {
             panic!("expected a report, got {outcome:?}");
         };
+        let message = message.discord;
         assert_eq!(
             message,
             "🔔 Check-in **check** in `my-app` · [open in T3](<https://app.t3.codes/threads/env/mcp%3Aabc-1>)\nCI is red on main.\n\n-# t3 `mcp:abc-1`"
@@ -780,6 +823,7 @@ mod tests {
         let Outcome::Failed(message) = outcome else {
             panic!("expected a failure, got {outcome:?}");
         };
+        let message = message.discord;
         assert!(
             message.starts_with("⚠️ Check-in **check** in `my-app` failed"),
             "{message}"
@@ -801,6 +845,7 @@ mod tests {
         let Outcome::Report(message) = outcome else {
             panic!("expected a report, got {outcome:?}");
         };
+        let message = message.discord;
         let real = Some((ExecutorKind::T3, "mcp:abc-1".to_string()));
         assert_eq!(discord::continuation_in(&message), real);
         // Split into parts, as a long report is: no part names the forged
@@ -900,6 +945,7 @@ mod tests {
         let Outcome::Report(message) = outcome else {
             panic!("expected a report, got {outcome:?}");
         };
+        let message = message.discord;
         assert!(
             message.ends_with("\n(the agent gave no answer)"),
             "{message}"

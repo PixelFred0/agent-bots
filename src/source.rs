@@ -1,17 +1,31 @@
 //! Event sources turn something from the outside world (a chat mention, a
 //! clock, GitHub polling, later a webhook) into executor jobs, and report the
 //! result back where it came from.
+//!
+//! Proactive sources (check-ins, GitHub and Sentry events, follow-ups) post to
+//! a [`Target`]: a Discord channel from the config, a Discord channel that
+//! registered itself, or a Slack channel from the config. Their messages are
+//! built once as [`Message`], rendered for each platform.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context;
 use async_trait::async_trait;
 use serenity::all::Http;
 use tokio::sync::watch;
 
-use crate::config::{ChannelRoute, Config, ExecutorKind};
+use crate::config::{
+    ChannelRoute, Config, ConversationMode, Destination, ExecutorKind, PermissionMode,
+    SlackChannel,
+};
+use crate::conversation::{Platform, Route};
 use crate::discord;
 use crate::executor::{Executor, Executors, Job, Progress, RunOutput};
+use crate::register;
+use crate::slack::{self, SlackApi};
+use crate::store::{Conversation, Registration, Store, valid_reference};
 
 #[async_trait]
 pub trait Source: Send {
@@ -36,20 +50,125 @@ pub fn is_silent(reply: &str) -> bool {
         .eq(SILENCE_SENTINEL)
 }
 
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// One piece of bot-written text. `Text`, `Bold` and `Code` may hold outside
+/// text (already cut and cleaned for Discord by the caller); a link holds a
+/// URL the caller checked (`poll::clean_link`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Part {
+    Text(String),
+    Bold(String),
+    Code(String),
+    Link(String),
+}
+
+/// Bot-written text with its outside parts marked, so each platform can
+/// render it by its own rules: Discord as before, Slack escaped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rich(Vec<Part>);
+
+impl Rich {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.0.push(Part::Text(text.into()));
+        self
+    }
+    pub fn bold(mut self, text: impl Into<String>) -> Self {
+        self.0.push(Part::Bold(text.into()));
+        self
+    }
+    pub fn code(mut self, text: impl Into<String>) -> Self {
+        self.0.push(Part::Code(text.into()));
+        self
+    }
+    /// A bare link: `<url>` on both platforms (no embed on Discord).
+    pub fn link(mut self, url: impl Into<String>) -> Self {
+        self.0.push(Part::Link(url.into()));
+        self
+    }
+    pub fn append(mut self, other: Rich) -> Self {
+        self.0.extend(other.0);
+        self
+    }
+
+    pub fn discord(&self) -> String {
+        self.0
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => text.clone(),
+                Part::Bold(text) => format!("**{text}**"),
+                Part::Code(text) => format!("`{text}`"),
+                Part::Link(url) => format!("<{url}>"),
+            })
+            .collect()
+    }
+
+    /// Slack's form: every text part escaped, links as `<url>` with the
+    /// characters Slack reads inside a link made harmless.
+    pub fn slack(&self) -> String {
+        self.0
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => slack::escape(text),
+                Part::Bold(text) => format!("*{}*", slack::escape(text)),
+                Part::Code(text) => format!("`{}`", slack::escape(text)),
+                Part::Link(url) => format!("<{}>", slack_url(url)),
+            })
+            .collect()
+    }
+}
+
+/// A URL inside Slack's `<...>`: `&` escaped, and `|`, `<`, `>` (which would
+/// end the link or start a label) percent-encoded.
+fn slack_url(url: &str) -> String {
+    url.replace('&', "&amp;")
+        .replace('|', "%7C")
+        .replace('<', "%3C")
+        .replace('>', "%3E")
+}
+
+/// A message a proactive source posts, rendered for each platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    /// One Discord message (`discord::post` splits it if needed).
+    pub discord: String,
+    /// The Slack messages, in order, each below Slack's limit.
+    pub slack: Vec<String>,
+    /// The run behind the message and its project. On Slack, posting makes it
+    /// the channel's current conversation (Slack has no reply footer).
+    pub run: Option<(Conversation, PathBuf)>,
+}
+
+impl Message {
+    /// A notice without a run.
+    pub fn notice(text: &Rich) -> Self {
+        Self {
+            discord: text.discord(),
+            slack: slack::split_escaped(&text.slack(), slack::MESSAGE_LIMIT),
+            run: None,
+        }
+    }
+}
+
 /// How one proactive run (scheduled check-in or external event) ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Nothing needs the owner: post nothing.
     Silent,
     /// The message to post.
-    Report(String),
+    Report(Message),
     /// The run failed; the message says how.
-    Failed(String),
+    Failed(Message),
 }
 
-/// Formats a proactive message (check-in or external event) with its header,
-/// neutralized answer (or error) and continuation footer so a Discord reply
-/// resumes the same run (`discord::continuation_in`).
+/// Formats a proactive message (check-in or external event) for Discord with
+/// its header, neutralized answer (or error) and continuation footer so a
+/// Discord reply resumes the same run (`discord::continuation_in`).
 pub fn format_proactive_message(
     header: &str,
     failed_header: &str,
@@ -82,39 +201,220 @@ pub fn format_proactive_message(
     }
 }
 
-/// Runs one proactive job to its end and formats the message. Posting is the
+/// The same message for Slack: the escaped header, the escaped answer (or
+/// error) split below Slack's limit, and on an answer Slack's small last line
+/// (executor, time, T3 link). No run reference is shown: the run is stored as
+/// the channel's conversation instead.
+pub fn format_proactive_slack(
+    header: &Rich,
+    failed_header: &Rich,
+    executor: ExecutorKind,
+    progress: &Progress,
+    elapsed: std::time::Duration,
+    result: &anyhow::Result<RunOutput>,
+) -> Vec<String> {
+    let (header, mut messages) = match result {
+        Ok(out) => {
+            let header = header.slack();
+            let body = match out.reply.trim() {
+                "" => "(the agent gave no answer)",
+                _ => out.reply.as_str(),
+            };
+            let footer = slack::render_footer(executor, elapsed, progress);
+            let limit = slack::MESSAGE_LIMIT - header.chars().count() - 1;
+            (header, slack::answer_messages(body, &footer, limit))
+        }
+        Err(err) => {
+            let header = failed_header.slack();
+            let limit = slack::MESSAGE_LIMIT - header.chars().count() - 1;
+            let body = slack::escape(&err.to_string());
+            (header, slack::split_escaped(&body, limit))
+        }
+    };
+    messages[0] = format!("{header}\n{}", messages[0]);
+    messages
+}
+
+/// Runs one proactive job to its end and builds the message. Posting is the
 /// caller's job.
 pub async fn run_proactive_job(
     job: &Job,
     executor_kind: ExecutorKind,
     executor: &dyn Executor,
-    header: &str,
-    failed_header: &str,
+    header: &Rich,
+    failed_header: &Rich,
 ) -> Outcome {
     let (progress_tx, progress_rx) = watch::channel(Progress::default());
+    let started = Instant::now();
     let result = executor.run(job, &progress_tx).await;
     if let Ok(out) = &result
         && is_silent(&out.reply)
     {
         return Outcome::Silent;
     }
-    let message = format_proactive_message(
-        header,
-        failed_header,
-        executor_kind,
-        progress_rx.borrow().link.as_deref(),
-        &result,
-    );
+    let progress = progress_rx.borrow().clone();
+    let message = Message {
+        discord: format_proactive_message(
+            &header.discord(),
+            &failed_header.discord(),
+            executor_kind,
+            progress.link.as_deref(),
+            &result,
+        ),
+        slack: format_proactive_slack(
+            header,
+            failed_header,
+            executor_kind,
+            &progress,
+            started.elapsed(),
+            &result,
+        ),
+        run: result
+            .as_ref()
+            .ok()
+            .and_then(|out| out.reference.clone())
+            .filter(|reference| valid_reference(reference))
+            .map(|reference| {
+                (
+                    Conversation {
+                        executor: executor_kind,
+                        reference,
+                    },
+                    job.project.clone(),
+                )
+            }),
+    };
     match result {
         Ok(_) => Outcome::Report(message),
         Err(_) => Outcome::Failed(message),
     }
 }
 
-/// Shared Discord REST client and executor lookup for proactive sources
-/// (schedules, GitHub events, and future external sources).
+// ---------------------------------------------------------------------------
+// Targets
+// ---------------------------------------------------------------------------
+
+/// The route a target runs under.
+#[derive(Debug, Clone)]
+pub enum TargetRoute {
+    Discord(ChannelRoute),
+    Slack(SlackChannel),
+}
+
+impl Route for TargetRoute {
+    fn project(&self) -> &Path {
+        match self {
+            TargetRoute::Discord(route) => &route.project,
+            TargetRoute::Slack(route) => &route.project,
+        }
+    }
+    fn executor(&self) -> ExecutorKind {
+        match self {
+            TargetRoute::Discord(route) => route.executor,
+            TargetRoute::Slack(route) => route.executor,
+        }
+    }
+    fn worktree(&self) -> Option<&str> {
+        match self {
+            TargetRoute::Discord(route) => route.worktree.as_deref(),
+            TargetRoute::Slack(route) => route.worktree.as_deref(),
+        }
+    }
+    fn conversation(&self) -> ConversationMode {
+        match self {
+            TargetRoute::Discord(route) => route.conversation,
+            TargetRoute::Slack(route) => route.conversation,
+        }
+    }
+}
+
+/// A place the bot may post on its own, with the route that runs its jobs.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub route: TargetRoute,
+    /// A Discord channel that registered itself (`[discord.auto_register]`):
+    /// its executor comes from there, so it is checked at each use.
+    pub registered: bool,
+}
+
+/// Resolves a destination as things stand: a Discord channel from the config
+/// (which wins over a registration for the same id), else a registration that
+/// still passes every check (`register::load_routes`); a Slack channel from
+/// `[[slack.channels]]`. `None` means the Discord channel is not (or no
+/// longer) registered.
+pub fn resolve_target(
+    config: &Config,
+    destination: &Destination,
+    registrations: &[Registration],
+) -> Option<Target> {
+    let (route, registered) = match destination {
+        Destination::Discord(id) => match config.discord.route(*id) {
+            Some(route) => (TargetRoute::Discord(route.clone()), false),
+            None => {
+                config.discord.auto_register.as_ref()?;
+                let route = register::load_routes(&config.discord, registrations)
+                    .into_iter()
+                    .find(|route| route.channel_id == *id)?;
+                (TargetRoute::Discord(route), true)
+            }
+        },
+        Destination::Slack(id) => (
+            TargetRoute::Slack(config.slack.as_ref()?.route(id)?.clone()),
+            false,
+        ),
+    };
+    Some(Target {
+        route,
+        registered,
+    })
+}
+
+/// Why event runs (GitHub, Sentry: text from strangers, run unattended) may
+/// not use an executor, if they may not: only `claude` in plan mode is
+/// read-only.
+pub fn read_only_problem(config: &Config, executor: ExecutorKind) -> Option<String> {
+    let mode = config.executors.claude.permission_mode;
+    (executor != ExecutorKind::Claude || mode != PermissionMode::Plan).then(|| {
+        format!(
+            "event runs must use the `claude` executor with `executors.claude.permission_mode = \
+             \"plan\"` (this target uses `{executor}` with `{}`)",
+            mode.as_cli_arg()
+        )
+    })
+}
+
+/// Where one conversation's messages go: a Discord channel or thread, or a
+/// Slack channel with the thread, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Discord(u64),
+    Slack {
+        channel: String,
+        thread_ts: Option<String>,
+    },
+}
+
+/// What a source last knew about its target, so the log says once when the
+/// target goes idle and once when it comes back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Presence {
+    #[default]
+    Unknown,
+    Ready,
+    /// Not configured and not registered: idle.
+    Missing,
+    /// Registered with an executor event runs may not use: idle.
+    Refused,
+}
+
+/// Shared posting clients, store and executor lookup for proactive sources
+/// (schedules, GitHub and Sentry events, follow-ups).
 pub struct ProactiveRunner {
     pub http: Http,
+    /// Slack's Web API (paced); set when `[slack]` is configured.
+    pub slack: Option<Arc<dyn SlackApi>>,
+    /// Registrations are read here; a Slack post stores its run here.
+    pub store: Option<Arc<Store>>,
     pub config: Arc<Config>,
     pub executors: Arc<Executors>,
 }
@@ -122,33 +422,171 @@ pub struct ProactiveRunner {
 impl ProactiveRunner {
     pub fn new(token: &str, config: Arc<Config>, executors: Arc<Executors>) -> Self {
         Self {
-            // Posting needs only Discord's REST API, so proactive sources have
-            // their own client and do not depend on the gateway connection.
+            // Posting needs only the REST APIs, so proactive sources have
+            // their own client and do not depend on a gateway or socket.
             http: Http::new(token),
+            slack: None,
+            store: None,
             config,
             executors,
         }
     }
 
-    pub fn route_and_executor(
-        &self,
-        channel_id: u64,
-    ) -> anyhow::Result<(&ChannelRoute, &Arc<dyn Executor>)> {
-        let route = self
-            .config
-            .discord
-            .route(channel_id)
-            .with_context(|| format!("channel {channel_id} is not configured"))?;
-        let executor = self
-            .executors
-            .get(&route.executor)
-            .with_context(|| format!("no `{}` executor is available", route.executor))?;
-        Ok((route, executor))
+    pub fn with_slack(mut self, api: Option<Arc<dyn SlackApi>>) -> Self {
+        self.slack = api;
+        self
     }
 
-    pub async fn post(&self, channel_id: u64, label: &str, message: &str) {
-        if let Err(err) = discord::post(&self.http, channel_id, message).await {
-            eprintln!("{label}: could not post in {channel_id}: {err:#}");
+    pub fn with_store(mut self, store: Arc<Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    pub fn executor(&self, kind: ExecutorKind) -> anyhow::Result<&Arc<dyn Executor>> {
+        self.executors
+            .get(&kind)
+            .with_context(|| format!("no `{kind}` executor is available"))
+    }
+
+    /// The destination's target now; reads the registrations only when the
+    /// config does not settle it.
+    pub async fn resolve(&self, destination: &Destination) -> anyhow::Result<Option<Target>> {
+        if let Some(target) = resolve_target(&self.config, destination, &[]) {
+            return Ok(Some(target));
+        }
+        let needs_store = matches!(destination, Destination::Discord(_))
+            && self.config.discord.auto_register.is_some();
+        let Some(store) = self.store.clone().filter(|_| needs_store) else {
+            return Ok(None);
+        };
+        let registrations = tokio::task::spawn_blocking(move || {
+            store.registrations(Platform::Discord.store_name())
+        })
+        .await??;
+        Ok(resolve_target(&self.config, destination, &registrations))
+    }
+
+    /// Resolves the target before a run and logs once when it goes idle or
+    /// comes back. `events`: the run is an event run, so a registered
+    /// target must pass [`read_only_problem`] (a config target was checked
+    /// at startup).
+    pub async fn target_for(
+        &self,
+        destination: &Destination,
+        label: &str,
+        events: bool,
+        presence: &mut Presence,
+    ) -> Option<Target> {
+        let (now, target) = match self.resolve(destination).await {
+            Err(err) => {
+                eprintln!("{label}: could not read the channel registrations: {err:#}");
+                return None;
+            }
+            Ok(None) => (Presence::Missing, None),
+            Ok(Some(target)) => {
+                let problem = (events && target.registered)
+                    .then(|| read_only_problem(&self.config, target.route.executor()))
+                    .flatten();
+                match problem {
+                    Some(problem) => {
+                        if *presence != Presence::Refused {
+                            eprintln!("{label}: idle, {destination}: {problem}");
+                        }
+                        (Presence::Refused, None)
+                    }
+                    None => (Presence::Ready, Some(target)),
+                }
+            }
+        };
+        if now != *presence {
+            match (now, *presence) {
+                (Presence::Missing, Presence::Ready) => eprintln!(
+                    "{label}: {destination} is no longer registered; skipping runs until it \
+                     registers again"
+                ),
+                (Presence::Missing, _) => eprintln!(
+                    "{label}: {destination} is neither under discord.channels nor registered; \
+                     idle until it registers"
+                ),
+                (Presence::Ready, Presence::Missing | Presence::Refused) => {
+                    eprintln!("{label}: {destination} is usable now; resuming")
+                }
+                _ => {}
+            }
+            *presence = now;
+        }
+        target
+    }
+
+    /// Posts already rendered messages, in order, in one conversation; each
+    /// failure is logged and the rest are still tried.
+    pub async fn post_texts(&self, place: &Place, label: &str, texts: &[String]) {
+        for text in texts {
+            let result = match place {
+                Place::Discord(channel) => discord::post(&self.http, *channel, text).await,
+                Place::Slack { channel, thread_ts } => match &self.slack {
+                    Some(api) => api
+                        .post(slack::message_body(channel, text, thread_ts.as_deref(), None))
+                        .await
+                        .map(drop),
+                    None => Err(anyhow::anyhow!("[slack] is not set up")),
+                },
+            };
+            if let Err(err) = result {
+                eprintln!("{label}: could not post: {err:#}");
+            }
+        }
+    }
+
+    /// Posts a message where it belongs and logs a failure.
+    pub async fn post(&self, destination: &Destination, label: &str, message: &Message) {
+        if let Err(err) = self.try_post(destination, label, message).await {
+            eprintln!("{label}: could not post in {destination}: {err:#}");
+        }
+    }
+
+    /// Posts a message where it belongs. On Slack every part is tried (a lost
+    /// middle part beats a lost end), and an answer's run becomes the
+    /// channel's conversation, so the owner's next mention there continues it.
+    pub async fn try_post(
+        &self,
+        destination: &Destination,
+        label: &str,
+        message: &Message,
+    ) -> anyhow::Result<()> {
+        match destination {
+            Destination::Discord(id) => discord::post(&self.http, *id, &message.discord).await,
+            Destination::Slack(channel) => {
+                let api = self.slack.as_ref().context("[slack] is not set up")?;
+                let mut posted = false;
+                let mut failed = None;
+                for text in &message.slack {
+                    match api.post(slack::message_body(channel, text, None, None)).await {
+                        Ok(_) => posted = true,
+                        Err(err) => failed = Some(err),
+                    }
+                }
+                if let (true, Some((run, project)), Some(store)) =
+                    (posted, message.run.clone(), self.store.clone())
+                {
+                    let channel = channel.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        store.set_conversation(
+                            Platform::Slack.store_name(),
+                            &channel,
+                            &run,
+                            &project,
+                        )
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r);
+                    if let Err(err) = saved {
+                        eprintln!("{label}: could not save the conversation: {err:#}");
+                    }
+                }
+                failed.map_or(Ok(()), Err)
+            }
         }
     }
 }

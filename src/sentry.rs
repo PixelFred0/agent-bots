@@ -23,14 +23,15 @@ use reqwest::Url;
 use serde::Deserialize;
 use tokio::task::JoinSet;
 
-use crate::config::{ChannelRoute, Config};
-use crate::executor::{self, Executor, Executors, Job};
+use crate::config::{Config, Destination};
+use crate::conversation::Route;
+use crate::executor::{self, Executor, Job};
 use crate::http;
 use crate::poll::{
     self, PollHealth, UntrustedBlock, WatchState, WatchStore, cap_head, clean_link,
     sanitize_header_field,
 };
-use crate::source::{self, Outcome, ProactiveRunner, SILENCE_SENTINEL, Source};
+use crate::source::{self, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source};
 use crate::store::Store;
 
 /// Default polling interval in seconds.
@@ -124,8 +125,14 @@ pub struct SentryWatch {
     pub org: String,
     /// Project slug.
     pub project: String,
-    /// A channel from `discord.channels`: gives project folder and executor.
-    pub channel_id: u64,
+    /// A Discord channel (from `discord.channels`, or one that registers
+    /// itself): gives project and executor. Exactly one of this and
+    /// `slack_channel_id`.
+    #[serde(default)]
+    pub channel_id: Option<u64>,
+    /// A channel from `slack.channels`.
+    #[serde(default)]
+    pub slack_channel_id: Option<String>,
     /// Only issues seen in this environment.
     #[serde(default)]
     pub environment: Option<String>,
@@ -141,6 +148,12 @@ pub struct SentryWatch {
 }
 
 impl SentryWatch {
+    /// Where the watch posts; the config load checked the two fields.
+    pub fn destination(&self) -> Destination {
+        crate::config::destination("", self.channel_id, self.slack_channel_id.as_deref())
+            .expect("checked at config load")
+    }
+
     fn name(&self) -> String {
         format!("{}/{}", self.org, self.project)
     }
@@ -594,32 +607,36 @@ fn title_part(issue: &SentryIssue) -> String {
     }
 }
 
-fn link_part(issue: &SentryIssue, base: &Url) -> String {
-    sanitize_permalink(&issue.permalink, base)
-        .map(|u| format!(" · <{u}>"))
-        .unwrap_or_default()
+fn link_part(issue: &SentryIssue, base: &Url) -> Rich {
+    match sanitize_permalink(&issue.permalink, base) {
+        Some(url) => Rich::new().text(" · ").link(url),
+        None => Rich::new(),
+    }
+}
+
+fn issue_line(prefix: &str, watch: &SentryWatch, issue: &SentryIssue, base: &Url) -> Rich {
+    Rich::new()
+        .text(format!("{prefix} in {}{}", watch.name(), title_part(issue)))
+        .append(link_part(issue, base))
 }
 
 pub fn issue_header(watch: &SentryWatch, issue: &SentryIssue, base: &Url) -> String {
-    format!(
-        "🐞 New Sentry issue in {}{}{}",
-        watch.name(),
-        title_part(issue),
-        link_part(issue, base)
-    )
+    issue_line("🐞 New Sentry issue", watch, issue, base).discord()
 }
 
+#[cfg(test)]
 pub fn issue_failed_header(watch: &SentryWatch, issue: &SentryIssue, base: &Url) -> String {
-    format!(
-        "⚠️ Triage failed for Sentry issue in {}{}{}",
-        watch.name(),
-        title_part(issue),
-        link_part(issue, base)
-    )
+    issue_line("⚠️ Triage failed for Sentry issue", watch, issue, base).discord()
 }
 
 /// One notice for the issues skipped by `max_runs_per_hour`.
+#[cfg(test)]
 pub fn skipped_issues_message(watch: &SentryWatch, skipped: &[SentryIssue], base: &Url) -> String {
+    skipped_issues_rich(watch, skipped, base).discord()
+}
+
+/// The skipped-issues notice, for any platform.
+pub fn skipped_issues_rich(watch: &SentryWatch, skipped: &[SentryIssue], base: &Url) -> Rich {
     let count = skipped.len();
     let noun = if count == 1 { "issue" } else { "issues" };
     let first_line = format!(
@@ -627,7 +644,7 @@ pub fn skipped_issues_message(watch: &SentryWatch, skipped: &[SentryIssue], base
         watch.name(),
         watch.max_runs_per_hour
     );
-    let items: Vec<String> = skipped
+    let items: Vec<Rich> = skipped
         .iter()
         .map(|issue| {
             let title = sanitize_header_field(&issue.title, MAX_HEADER_TITLE_CHARS);
@@ -636,10 +653,12 @@ pub fn skipped_issues_message(watch: &SentryWatch, skipped: &[SentryIssue], base
             } else {
                 title
             };
-            format!("- {title}{}", link_part(issue, base))
+            Rich::new()
+                .text(format!("- {title}"))
+                .append(link_part(issue, base))
         })
         .collect();
-    poll::skipped_events_message(first_line, &items)
+    poll::skipped_events_message(Rich::new().text(first_line), &items)
 }
 
 /// Caps one untrusted field and breaks up any block delimiter in it.
@@ -1020,7 +1039,7 @@ pub async fn triage_issue(
     client: &SentryClient,
     watch: &SentryWatch,
     issue: &SentryIssue,
-    route: &ChannelRoute,
+    route: &(dyn Route + Sync),
     executor: &dyn Executor,
 ) -> Outcome {
     let event = match client
@@ -1039,7 +1058,7 @@ pub async fn triage_issue(
     };
     let base = client.base();
     let job = Job {
-        project: route.project.clone(),
+        project: route.project().to_path_buf(),
         prompt: issue_prompt(watch, issue, event.as_ref(), base),
         title: format!("Sentry issue {}: {}", issue.id, watch.name()),
         worktree: None,
@@ -1047,10 +1066,10 @@ pub async fn triage_issue(
     };
     source::run_proactive_job(
         &job,
-        route.executor,
+        route.executor(),
         executor,
-        &issue_header(watch, issue, base),
-        &issue_failed_header(watch, issue, base),
+        &issue_line("🐞 New Sentry issue", watch, issue, base),
+        &issue_line("⚠️ Triage failed for Sentry issue", watch, issue, base),
     )
     .await
 }
@@ -1058,22 +1077,22 @@ pub async fn triage_issue(
 struct SentryHandler<'a> {
     client: &'a SentryClient,
     watch: &'a SentryWatch,
-    route: &'a ChannelRoute,
+    route: &'a (dyn Route + Sync),
     executor: &'a dyn Executor,
 }
 
 #[async_trait]
 impl poll::EventHandler<SentryIssue> for SentryHandler<'_> {
     fn describe(&self, issue: &SentryIssue) -> String {
-        format!("issue {} in {}", issue.id, self.route.project.display())
+        format!("issue {} in {}", issue.id, self.route.project().display())
     }
 
     async fn triage(&self, issue: &SentryIssue) -> Outcome {
         triage_issue(self.client, self.watch, issue, self.route, self.executor).await
     }
 
-    fn skipped_notice(&self, skipped: &[SentryIssue]) -> String {
-        skipped_issues_message(self.watch, skipped, self.client.base())
+    fn skipped_notice(&self, skipped: &[SentryIssue]) -> Rich {
+        skipped_issues_rich(self.watch, skipped, self.client.base())
     }
 }
 
@@ -1099,8 +1118,9 @@ pub async fn poll_and_act<'a>(
     state: &mut WatchState<u64>,
     health: &mut PollHealth,
     now: &(dyn Fn() -> DateTime<Utc> + Sync),
-    resolve: impl FnOnce() -> anyhow::Result<(&'a ChannelRoute, &'a dyn Executor)>,
+    resolve: impl FnOnce() -> anyhow::Result<(&'a (dyn Route + Sync), &'a dyn Executor)>,
     poster: &dyn poll::Poster,
+    destination: &Destination,
 ) -> anyhow::Result<()> {
     let label = format!("sentry {}", watch.name());
     let polled_at = now();
@@ -1132,7 +1152,7 @@ pub async fn poll_and_act<'a>(
                 watch.max_runs_per_hour,
                 &handler,
                 poster,
-                watch.channel_id,
+                destination,
                 &label,
             )
             .await;
@@ -1142,9 +1162,9 @@ pub async fn poll_and_act<'a>(
             poll::report_poll_failure(
                 health,
                 poster,
-                watch.channel_id,
+                destination,
                 &label,
-                &format!("Sentry polling for `{}`", watch.name()),
+                Rich::new().text("Sentry polling for ").code(watch.name()),
                 &err,
             )
             .await;
@@ -1162,15 +1182,13 @@ pub struct SentrySource {
 
 impl SentrySource {
     pub fn new(
-        discord_token: &str,
+        proactive: Arc<ProactiveRunner>,
         sentry_token: String,
-        config: Arc<Config>,
-        executors: Arc<Executors>,
         store: Arc<Store>,
     ) -> anyhow::Result<Self> {
-        let client = Arc::new(client_for(&config, sentry_token)?);
+        let client = Arc::new(client_for(&proactive.config, sentry_token)?);
         Ok(Self {
-            proactive: Arc::new(ProactiveRunner::new(discord_token, config, executors)),
+            proactive,
             client,
             store,
         })
@@ -1197,20 +1215,32 @@ impl SentrySource {
             state.since(Utc::now()).to_rfc3339()
         );
 
+        let destination = watch.destination();
+        let mut presence = Presence::default();
+        // Says at startup when the target is not there yet (issue #17).
+        proactive
+            .target_for(&destination, &label, true, &mut presence)
+            .await;
         loop {
             tokio::time::sleep(interval).await;
+            // Idle while the target is missing or refused: nothing is polled,
+            // so the watch resumes from its cutoff once the channel is back.
+            let Some(target) = proactive
+                .target_for(&destination, &label, true, &mut presence)
+                .await
+            else {
+                continue;
+            };
+            let executor = proactive.executor(target.route.executor())?.clone();
             poll_and_act(
                 &client,
                 &watch,
                 &mut state,
                 &mut health,
                 &Utc::now,
-                || {
-                    proactive
-                        .route_and_executor(watch.channel_id)
-                        .map(|(route, executor)| (route, executor.as_ref()))
-                },
+                || Ok((&target.route as &(dyn Route + Sync), executor.as_ref())),
                 proactive.as_ref(),
+                &destination,
             )
             .await?;
         }
@@ -1267,9 +1297,9 @@ async fn poll_once_with(config: &Config, client: &SentryClient) -> anyhow::Resul
             .await
             .with_context(|| format!("polling {}", watch.name()))?;
         println!(
-            "Watch {} -> channel {} (issues first seen since {}):",
+            "Watch {} -> {} (issues first seen since {}):",
             watch.name(),
-            watch.channel_id,
+            watch.destination(),
             since.to_rfc3339()
         );
         if issues.is_empty() {
@@ -1290,6 +1320,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+    use crate::config::ChannelRoute;
     use crate::config::{ConversationMode, ExecutorKind};
     use crate::discord;
     use crate::executor::{ProgressSender, RunOutput};
@@ -1390,7 +1421,8 @@ mod tests {
         SentryWatch {
             org: "example-org".into(),
             project: "example-project".into(),
-            channel_id: 1002,
+            channel_id: Some(1002),
+            slack_channel_id: None,
             environment: None,
             min_level: SentryLevel::Error,
             poll_secs: 120,
@@ -2084,7 +2116,7 @@ mod tests {
             if let Outcome::Report(msg) =
                 triage_issue(&client, &watch(), issue, &route(), &executor).await
             {
-                messages.push(msg);
+                messages.push(msg.discord);
             }
         }
 
@@ -2207,8 +2239,9 @@ mod tests {
             state,
             &mut PollHealth::default(),
             &|| now,
-            || Ok((&route, &executor as &dyn Executor)),
+            || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
             &poster,
+            &Destination::Discord(1002),
         )
         .await
         .unwrap();

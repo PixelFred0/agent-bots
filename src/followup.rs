@@ -19,15 +19,47 @@ use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::config::{ChannelRoute, Config, ExecutorKind};
+use crate::conversation::{Platform, Route};
 use crate::discord::{self, ConversationLocks, MESSAGE_LIMIT};
 use crate::executor::{Executors, Job, Progress};
 use crate::register;
 use crate::schedule::QuietHours;
-use crate::source::{ProactiveRunner, SILENCE_SENTINEL, Source, is_silent};
+use crate::slack;
+use crate::source::{Place, ProactiveRunner, SILENCE_SENTINEL, Source, TargetRoute, is_silent};
 use crate::store::{Conversation, FollowUp, Store, valid_reference};
 
 /// The store's platform key for Discord conversations.
 const PLATFORM: &str = "discord";
+
+/// Where a follow-up's messages go, derived from its conversation key alone.
+/// A Discord key is the channel or thread id (and must equal the row's
+/// `channel_id`). A Slack key is `CHANNEL` for a channel conversation or
+/// `CHANNEL:THREAD_TS` for a thread (`slack::Mention::conversation_id`); its
+/// row stores 0 for both channel ids, which Slack's string ids do not fit.
+pub fn place_of(platform: Platform, follow_up: &FollowUp) -> Option<Place> {
+    let key = follow_up.conversation_id.as_str();
+    match platform {
+        Platform::Discord => {
+            let channel: u64 = key.parse().ok()?;
+            (channel == follow_up.channel_id).then_some(Place::Discord(channel))
+        }
+        Platform::Slack => {
+            if follow_up.channel_id != 0 || follow_up.route_channel_id != 0 {
+                return None;
+            }
+            let (channel, thread_ts) = match key.split_once(':') {
+                Some((channel, thread)) => (channel, Some(thread)),
+                None => (key, None),
+            };
+            let valid = crate::config::valid_slack_id(channel, "CG")
+                && thread_ts.is_none_or(slack::valid_ts);
+            valid.then(|| Place::Slack {
+                channel: channel.to_string(),
+                thread_ts: thread_ts.map(str::to_string),
+            })
+        }
+    }
+}
 
 /// The marker that starts the directive line.
 pub const DIRECTIVE: &str = "FOLLOW_UP_IN:";
@@ -289,6 +321,19 @@ pub fn after_answer(
     answer: &str,
     now: i64,
 ) -> Handled {
+    after_answer_on(Platform::Discord, settings, store, origin, answer, now)
+}
+
+/// [`after_answer`] for a conversation on `platform`. A Slack origin has 0
+/// for both channel ids: its place comes from the conversation key.
+pub fn after_answer_on(
+    platform: Platform,
+    settings: &FollowUpsConfig,
+    store: &Store,
+    origin: &Origin,
+    answer: &str,
+    now: i64,
+) -> Handled {
     let unchanged = || Handled {
         body: answer.to_string(),
         part: None,
@@ -299,7 +344,7 @@ pub fn after_answer(
     let Some((body, directive)) = split_directive(answer) else {
         return unchanged();
     };
-    let part = match schedule(settings, store, origin, &directive, now) {
+    let part = match schedule(platform, settings, store, origin, &directive, now) {
         Ok(part) => part,
         Err(err) => {
             eprintln!(
@@ -316,6 +361,7 @@ pub fn after_answer(
 }
 
 fn schedule(
+    platform: Platform,
     settings: &FollowUpsConfig,
     store: &Store,
     origin: &Origin,
@@ -325,7 +371,8 @@ fn schedule(
     let Some(reference) = origin.reference.as_ref().filter(|r| valid_reference(r)) else {
         return Ok("follow-up not scheduled: no run to continue".into());
     };
-    if store.fired_since(PLATFORM, &origin.conversation_id, now - DAY_SECS)? >= settings.max_per_day
+    if store.fired_since(platform.store_name(), &origin.conversation_id, now - DAY_SECS)?
+        >= settings.max_per_day
     {
         return Ok("follow-up not scheduled: daily limit".into());
     }
@@ -342,7 +389,7 @@ fn schedule(
         std::cmp::Ordering::Equal => String::new(),
     };
     store.set_follow_up(
-        PLATFORM,
+        platform.store_name(),
         &FollowUp {
             conversation_id: origin.conversation_id.clone(),
             channel_id: origin.channel_id,
@@ -415,10 +462,34 @@ pub enum Action {
 /// Decides one follow-up. `route` is the current route of the channel the
 /// conversation ran under; `fired_last_day` the follow-ups the conversation
 /// fired in the last 24 hours.
+#[cfg(test)]
 pub fn plan(
     config: &Config,
     follow_up: &FollowUp,
     route: Option<&ChannelRoute>,
+    fired_last_day: u32,
+    now: i64,
+    clock: &Clock,
+) -> Action {
+    let route = route.map(|route| route as &dyn Route);
+    plan_on(
+        Platform::Discord,
+        config,
+        follow_up,
+        route,
+        fired_last_day,
+        now,
+        clock,
+    )
+}
+
+/// [`plan`] for a conversation on `platform`, under the route it runs under
+/// now (a Discord channel's route, or a Slack channel's).
+pub fn plan_on(
+    platform: Platform,
+    config: &Config,
+    follow_up: &FollowUp,
+    route: Option<&dyn Route>,
     fired_last_day: u32,
     now: i64,
     clock: &Clock,
@@ -431,7 +502,7 @@ pub fn plan(
     let Some(route) = route else {
         return Action::Drop("its channel no longer has a route".into());
     };
-    if route.project != follow_up.project || route.executor != follow_up.run.executor {
+    if route.project() != follow_up.project || route.executor() != follow_up.run.executor {
         return Action::Drop("its channel now routes to another project or executor".into());
     }
     if !valid_reference(&follow_up.run.reference) {
@@ -440,17 +511,19 @@ pub fn plan(
     if fired_last_day >= config.follow_ups.max_per_day {
         return Action::Drop("daily limit".into());
     }
-    let mut job = discord::job_for(
-        config,
-        route,
-        &fired_prompt(&follow_up.note),
-        Some(follow_up.run.clone()),
-    );
-    job.title = format!(
-        "Follow-up: {}",
-        follow_up.note.chars().take(60).collect::<String>()
-    );
-    Action::Fire(job)
+    // A continued run, as `conversation::job_for` builds it: the bare
+    // prompt, no worktree.
+    let _ = (config, platform);
+    Action::Fire(Job {
+        project: route.project().to_path_buf(),
+        prompt: fired_prompt(&follow_up.note),
+        title: format!(
+            "Follow-up: {}",
+            follow_up.note.chars().take(60).collect::<String>()
+        ),
+        worktree: None,
+        continue_from: Some(follow_up.run.reference.clone()),
+    })
 }
 
 /// The message for a fired follow-up that has something to say: a header, the
@@ -496,6 +569,44 @@ pub fn failed_message(project: &str, progress: &Progress, error: &str) -> String
     format!(
         "⚠️ Follow-up in `{project}` failed{link}\n{}",
         discord::neutralize_footers(&short)
+    )
+}
+
+/// [`fired_message`] for Slack: the escaped header and answer split below
+/// Slack's limit, and Slack's small last line with the follow-up part. No run
+/// reference is shown; the run is the conversation's current run.
+pub fn fired_message_slack(
+    project: &str,
+    executor: ExecutorKind,
+    progress: &Progress,
+    elapsed: Duration,
+    body: &str,
+    part: Option<&str>,
+) -> Vec<String> {
+    let header = format!("⏰ Follow-up in `{}`", slack::escape(project));
+    let body = match body.trim() {
+        "" => "(the agent gave no answer)",
+        _ => body,
+    };
+    let footer = slack::render_footer(executor, elapsed, progress);
+    let footer = match part {
+        Some(part) => format!("{footer} · {}", slack::escape(part)),
+        None => footer,
+    };
+    let limit = slack::MESSAGE_LIMIT - header.chars().count() - 1;
+    let mut messages = slack::answer_messages(body, &footer, limit);
+    messages[0] = format!("{header}\n{}", messages[0]);
+    messages
+}
+
+/// [`failed_message`] for Slack.
+pub fn failed_message_slack(project: &str, error: &str) -> String {
+    let flat = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short: String = flat.chars().take(300).collect();
+    format!(
+        "⚠️ Follow-up in `{}` failed\n{}",
+        slack::escape(project),
+        slack::escape(&short)
     )
 }
 
@@ -592,69 +703,101 @@ impl Firing {
         .await
     }
 
+    /// The route the conversation runs under now.
+    async fn route_for(
+        &self,
+        follow_up: &FollowUp,
+        place: &Place,
+    ) -> anyhow::Result<Option<TargetRoute>> {
+        Ok(match place {
+            Place::Discord(_) => self
+                .current_route(follow_up.route_channel_id)
+                .await?
+                .map(TargetRoute::Discord),
+            Place::Slack { channel, .. } => self
+                .config
+                .slack
+                .as_ref()
+                .and_then(|slack| slack.route(channel))
+                .cloned()
+                .map(TargetRoute::Slack),
+        })
+    }
+
+    /// Fires one Discord follow-up; see [`Firing::fire_on`].
+    #[cfg(test)]
+    pub async fn fire_one(&self, chosen: FollowUp) -> anyhow::Result<Fired> {
+        self.fire_on(Platform::Discord, chosen).await
+    }
+
     /// Fires one follow-up: takes the conversation's lock (so it never runs
     /// beside a user's run there), reads its row again, decides, and runs it.
-    /// Posting is the caller's job.
-    pub async fn fire_one(&self, chosen: FollowUp) -> anyhow::Result<Fired> {
+    /// Posting is the caller's job; the messages are rendered for `platform`.
+    pub async fn fire_on(&self, platform: Platform, chosen: FollowUp) -> anyhow::Result<Fired> {
+        let name = platform.store_name();
         let conversation = chosen.conversation_id.clone();
-        let key: u64 = conversation
-            .parse()
-            .context("conversation id is not a channel id")?;
-        let lock = self.locks.for_key(key);
+        if platform == Platform::Discord {
+            conversation
+                .parse::<u64>()
+                .context("conversation id is not a channel id")?;
+        }
+        let lock = self.locks.for_conversation(platform, &conversation);
         let _guard = lock.lock().await;
 
         let store = self.store.clone();
         let id = conversation.clone();
-        let current = blocking(move || store.follow_up(PLATFORM, &id)).await?;
+        let current = blocking(move || store.follow_up(name, &id)).await?;
         if current.as_ref() != Some(&chosen) {
             return Ok(Fired::Skipped("replaced or cleared while waiting"));
         }
+        let clear = || async {
+            let store = self.store.clone();
+            let id = conversation.clone();
+            blocking(move || store.clear_follow_up(name, &id)).await
+        };
         // The follow-up must belong to the conversation as it is now: the same
         // run, executor and project, posting in the conversation itself.
         let store = self.store.clone();
         let (id, project) = (conversation.clone(), chosen.project.clone());
-        let stored = blocking(move || store.conversation(PLATFORM, &id, &project)).await;
-        let matches = matches!(&stored, Ok(Some(run)) if *run == chosen.run)
-            && chosen.channel_id.to_string() == conversation;
-        if !matches {
-            let store = self.store.clone();
-            let id = conversation.clone();
-            blocking(move || store.clear_follow_up(PLATFORM, &id)).await?;
+        let stored = blocking(move || store.conversation(name, &id, &project)).await;
+        let place = place_of(platform, &chosen);
+        let matches = matches!(&stored, Ok(Some(run)) if *run == chosen.run);
+        let Some(place) = place.filter(|_| matches) else {
+            clear().await?;
             return Ok(Fired::Dropped(
                 "it no longer matches the conversation's run or channel".into(),
             ));
-        }
+        };
         let now = (self.clock.now)();
-        let route = self.current_route(chosen.route_channel_id).await?;
+        let route = self.route_for(&chosen, &place).await?;
         let store = self.store.clone();
         let id = conversation.clone();
-        let fired = blocking(move || store.fired_since(PLATFORM, &id, now - DAY_SECS)).await?;
-        let action = plan(
+        let fired = blocking(move || store.fired_since(name, &id, now - DAY_SECS)).await?;
+        let action = plan_on(
+            platform,
             &self.config,
             &chosen,
-            route.as_ref(),
+            route.as_ref().map(|route| route as &dyn Route),
             fired,
             now,
             &self.clock,
         );
-        let drop = |why: String| async {
-            let store = self.store.clone();
-            let id = conversation.clone();
-            blocking(move || store.clear_follow_up(PLATFORM, &id)).await?;
-            Ok(Fired::Dropped(why))
-        };
         let job = match action {
             Action::Wait => return Ok(Fired::NotDue),
-            Action::Drop(why) => return drop(why).await,
+            Action::Drop(why) => {
+                clear().await?;
+                return Ok(Fired::Dropped(why));
+            }
             Action::Fire(job) => job,
         };
         let kind = chosen.run.executor;
         let Some(executor) = self.executors.get(&kind).cloned() else {
-            return drop(format!("no `{kind}` executor is available")).await;
+            clear().await?;
+            return Ok(Fired::Dropped(format!("no `{kind}` executor is available")));
         };
         let store = self.store.clone();
         let id = conversation.clone();
-        blocking(move || store.mark_fired(PLATFORM, &id, now)).await?;
+        blocking(move || store.mark_fired(name, &id, now)).await?;
 
         let project = discord::project_name(&chosen.project);
         let (progress_tx, progress_rx) = watch::channel(Progress::default());
@@ -664,11 +807,11 @@ impl Firing {
         let out = match result {
             Ok(out) => out,
             Err(err) => {
-                return Ok(Fired::Failed(failed_message(
-                    &project,
-                    &progress,
-                    &format!("{err:#}"),
-                )));
+                let error = format!("{err:#}");
+                return Ok(Fired::Failed(match platform {
+                    Platform::Discord => failed_message(&project, &progress, &error),
+                    Platform::Slack => failed_message_slack(&project, &error),
+                }));
             }
         };
         let reference = out
@@ -695,25 +838,37 @@ impl Firing {
         let handled = blocking(move || {
             // Remember the run first: storing another run drops the follow-up.
             if let Err(err) =
-                store.set_conversation(PLATFORM, &origin.conversation_id, &run, &origin.project)
+                store.set_conversation(name, &origin.conversation_id, &run, &origin.project)
             {
                 eprintln!("follow-up: could not save the conversation: {err:#}");
             }
-            Ok(after_answer(&settings, &store, &origin, &answer, later))
+            Ok(after_answer_on(
+                platform, &settings, &store, &origin, &answer, later,
+            ))
         })
         .await?;
         if is_silent(&handled.body) {
             return Ok(Fired::Silent);
         }
-        Ok(Fired::Post(fired_message(
-            &project,
-            kind,
-            &progress,
-            started.elapsed(),
-            Some(&reference),
-            &handled.body,
-            handled.part.as_deref(),
-        )))
+        Ok(Fired::Post(match platform {
+            Platform::Discord => fired_message(
+                &project,
+                kind,
+                &progress,
+                started.elapsed(),
+                Some(&reference),
+                &handled.body,
+                handled.part.as_deref(),
+            ),
+            Platform::Slack => fired_message_slack(
+                &project,
+                kind,
+                &progress,
+                started.elapsed(),
+                &handled.body,
+                handled.part.as_deref(),
+            ),
+        }))
     }
 }
 
@@ -725,44 +880,55 @@ pub struct FollowUpSource {
 
 impl FollowUpSource {
     pub fn new(
-        token: &str,
-        config: Arc<Config>,
-        executors: Arc<Executors>,
+        proactive: Arc<ProactiveRunner>,
         store: Arc<Store>,
         locks: Arc<ConversationLocks>,
     ) -> Self {
         Self {
-            proactive: Arc::new(ProactiveRunner::new(
-                token,
-                config.clone(),
-                executors.clone(),
-            )),
             firing: Arc::new(Firing {
-                config,
+                config: proactive.config.clone(),
                 store,
                 locks,
-                executors,
+                executors: proactive.executors.clone(),
                 clock: Clock::system(),
             }),
+            proactive,
         }
     }
 }
 
-/// The stored follow-ups whose time has come (or passed), dropping rows that
-/// fail the store's checks. One already firing is left out.
+/// The stored Discord follow-ups whose time has come (or passed); see
+/// [`candidates_on`].
+#[cfg(test)]
 pub fn candidates(
     store: &Store,
     config: &FollowUpsConfig,
     clock: &Clock,
     in_flight: &HashSet<String>,
 ) -> anyhow::Result<Vec<FollowUp>> {
+    candidates_on(Platform::Discord, store, config, clock, in_flight)
+}
+
+/// The stored follow-ups on `platform` whose time has come (or passed),
+/// dropping rows that fail the store's checks. One already firing is left
+/// out.
+pub fn candidates_on(
+    platform: Platform,
+    store: &Store,
+    config: &FollowUpsConfig,
+    clock: &Clock,
+    in_flight: &HashSet<String>,
+) -> anyhow::Result<Vec<FollowUp>> {
+    let name = platform.store_name();
     let now = (clock.now)();
     let mut due = Vec::new();
-    for (conversation, row) in store.follow_ups(PLATFORM)? {
+    for (conversation, row) in store.follow_ups(name)? {
         match row {
             Err(err) => {
-                eprintln!("follow-up: dropping invalid stored follow-up {conversation}: {err:#}");
-                store.clear_follow_up(PLATFORM, &conversation)?;
+                eprintln!(
+                    "follow-up: dropping invalid stored {name} follow-up {conversation}: {err:#}"
+                );
+                store.clear_follow_up(name, &conversation)?;
             }
             Ok(_) if in_flight.contains(&conversation) => {}
             Ok(row) => {
@@ -782,49 +948,88 @@ impl Source for FollowUpSource {
     }
 
     async fn run(self: Box<Self>) -> anyhow::Result<()> {
-        let in_flight = Arc::new(Mutex::new(HashSet::<String>::new()));
+        let platforms: &[Platform] = if self.firing.config.slack.is_some() {
+            &[Platform::Discord, Platform::Slack]
+        } else {
+            &[Platform::Discord]
+        };
+        // Per platform: the conversations firing now.
+        let in_flight = Arc::new(Mutex::new(HashSet::<(Platform, String)>::new()));
         loop {
-            let store = self.firing.store.clone();
-            let settings = self.firing.config.follow_ups.clone();
-            let clock = self.firing.clock.clone();
-            let busy = in_flight.lock().unwrap().clone();
-            let due = match blocking(move || candidates(&store, &settings, &clock, &busy)).await {
-                Ok(due) => due,
-                Err(err) => {
-                    eprintln!("follow-up: could not read the store: {err:#}");
-                    Vec::new()
-                }
-            };
-            for follow_up in due {
-                let conversation = follow_up.conversation_id.clone();
-                in_flight.lock().unwrap().insert(conversation.clone());
-                let (firing, proactive, in_flight) = (
-                    self.firing.clone(),
-                    self.proactive.clone(),
-                    in_flight.clone(),
-                );
-                tokio::spawn(async move {
-                    let channel = follow_up.channel_id;
-                    let label = format!("follow-up in {conversation}");
-                    match firing.fire_one(follow_up).await {
-                        Ok(Fired::NotDue) => {}
-                        Ok(Fired::Skipped(why)) => eprintln!("{label}: skipped, {why}"),
-                        Ok(Fired::Dropped(why)) => eprintln!("{label}: dropped, {why}"),
-                        Ok(Fired::Silent) => eprintln!("{label}: nothing to report"),
-                        Ok(Fired::Post(messages)) => {
-                            eprintln!("{label}: posting the answer");
-                            for message in messages {
-                                proactive.post(channel, &label, &message).await;
-                            }
-                        }
-                        Ok(Fired::Failed(message)) => {
-                            eprintln!("{label}: the run failed");
-                            proactive.post(channel, &label, &message).await;
-                        }
-                        Err(err) => eprintln!("{label}: {err:#}"),
+            for &platform in platforms {
+                let store = self.firing.store.clone();
+                let settings = self.firing.config.follow_ups.clone();
+                let clock = self.firing.clock.clone();
+                let busy: HashSet<String> = in_flight
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(p, _)| *p == platform)
+                    .map(|(_, id)| id.clone())
+                    .collect();
+                let due = match blocking(move || {
+                    candidates_on(platform, &store, &settings, &clock, &busy)
+                })
+                .await
+                {
+                    Ok(due) => due,
+                    Err(err) => {
+                        eprintln!("follow-up: could not read the store: {err:#}");
+                        Vec::new()
                     }
-                    in_flight.lock().unwrap().remove(&conversation);
-                });
+                };
+                for follow_up in due {
+                    let conversation = follow_up.conversation_id.clone();
+                    in_flight
+                        .lock()
+                        .unwrap()
+                        .insert((platform, conversation.clone()));
+                    let (firing, proactive, in_flight) = (
+                        self.firing.clone(),
+                        self.proactive.clone(),
+                        in_flight.clone(),
+                    );
+                    tokio::spawn(async move {
+                        let label = format!("follow-up in {} {conversation}", platform.store_name());
+                        let place = place_of(platform, &follow_up);
+                        let fired = firing.fire_on(platform, follow_up).await;
+                        let messages = match fired {
+                            Ok(Fired::NotDue) => Vec::new(),
+                            Ok(Fired::Skipped(why)) => {
+                                eprintln!("{label}: skipped, {why}");
+                                Vec::new()
+                            }
+                            Ok(Fired::Dropped(why)) => {
+                                eprintln!("{label}: dropped, {why}");
+                                Vec::new()
+                            }
+                            Ok(Fired::Silent) => {
+                                eprintln!("{label}: nothing to report");
+                                Vec::new()
+                            }
+                            Ok(Fired::Post(messages)) => {
+                                eprintln!("{label}: posting the answer");
+                                messages
+                            }
+                            Ok(Fired::Failed(message)) => {
+                                eprintln!("{label}: the run failed");
+                                vec![message]
+                            }
+                            Err(err) => {
+                                eprintln!("{label}: {err:#}");
+                                Vec::new()
+                            }
+                        };
+                        // A fired run had a valid place (`fire_on` checks it).
+                        if let Some(place) = place {
+                            proactive.post_texts(&place, &label, &messages).await;
+                        }
+                        in_flight
+                            .lock()
+                            .unwrap()
+                            .remove(&(platform, conversation));
+                    });
+                }
             }
             tokio::time::sleep(CLOCK_CHECK_EVERY).await;
         }
@@ -1482,13 +1687,14 @@ mod tests {
             &job,
             ExecutorKind::T3,
             &executor,
-            "🔔 header",
-            "⚠️ failed",
+            &crate::source::Rich::new().text("🔔 header"),
+            &crate::source::Rich::new().text("⚠️ failed"),
         )
         .await;
         let crate::source::Outcome::Report(message) = outcome else {
             panic!("expected a report");
         };
+        let message = message.discord;
         assert!(
             message.contains("FOLLOW_UP_IN: 2h | look again"),
             "{message}"

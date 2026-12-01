@@ -11,8 +11,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 
+use crate::config::Destination;
 use crate::discord;
-use crate::source::{Outcome, ProactiveRunner};
+use crate::source::{Message, Outcome, ProactiveRunner, Rich};
 use crate::store::Store;
 
 /// How long consecutive poll failures must persist before one notice is posted.
@@ -241,14 +242,15 @@ pub fn partition_by_budget<E>(
 /// Renders one summary message for skipped events: the first line, up to
 /// [`MAX_SKIPPED_LINKS`] item lines (already sanitized by the caller), and a
 /// count of the rest.
-pub fn skipped_events_message(first_line: String, items: &[String]) -> String {
-    let mut lines = Vec::with_capacity(items.len().min(MAX_SKIPPED_LINKS) + 2);
-    lines.push(first_line);
-    lines.extend(items.iter().take(MAX_SKIPPED_LINKS).cloned());
-    if items.len() > MAX_SKIPPED_LINKS {
-        lines.push(format!("…and {} more.", items.len() - MAX_SKIPPED_LINKS));
+pub fn skipped_events_message(first_line: Rich, items: &[Rich]) -> Rich {
+    let mut message = first_line;
+    for item in items.iter().take(MAX_SKIPPED_LINKS) {
+        message = message.text("\n").append(item.clone());
     }
-    lines.join("\n")
+    if items.len() > MAX_SKIPPED_LINKS {
+        message = message.text(format!("\n…and {} more.", items.len() - MAX_SKIPPED_LINKS));
+    }
+    message
 }
 
 /// Cuts untrusted text for a Discord header: removes newlines, control chars
@@ -335,17 +337,17 @@ impl UntrustedBlock {
     }
 }
 
-/// Where a polling source posts its messages; the Discord REST client in the
-/// daemon, a recorder in tests.
+/// Where a polling source posts its messages; the Discord and Slack clients
+/// in the daemon, a recorder in tests.
 #[async_trait]
 pub trait Poster: Send + Sync {
-    async fn post(&self, channel_id: u64, label: &str, message: &str);
+    async fn post(&self, destination: &Destination, label: &str, message: &Message);
 }
 
 #[async_trait]
 impl Poster for ProactiveRunner {
-    async fn post(&self, channel_id: u64, label: &str, message: &str) {
-        ProactiveRunner::post(self, channel_id, label, message).await;
+    async fn post(&self, destination: &Destination, label: &str, message: &Message) {
+        ProactiveRunner::post(self, destination, label, message).await;
     }
 }
 
@@ -355,7 +357,7 @@ impl Poster for ProactiveRunner {
 pub trait EventHandler<E: Sync>: Sync {
     fn describe(&self, event: &E) -> String;
     async fn triage(&self, event: &E) -> Outcome;
-    fn skipped_notice(&self, skipped: &[E]) -> String;
+    fn skipped_notice(&self, skipped: &[E]) -> Rich;
 }
 
 /// Starts one run per event (charging `budget` at the moment each run
@@ -368,7 +370,7 @@ pub async fn act_on_events<E: Send + Sync>(
     max_runs_per_hour: usize,
     handler: &dyn EventHandler<E>,
     poster: &dyn Poster,
-    channel_id: u64,
+    destination: &Destination,
     label: &str,
 ) {
     act_on_events_at(
@@ -380,7 +382,7 @@ pub async fn act_on_events<E: Send + Sync>(
         max_runs_per_hour,
         handler,
         poster,
-        channel_id,
+        destination,
         label,
     )
     .await;
@@ -400,7 +402,7 @@ pub async fn act_on_events_at<E: Send + Sync>(
     max_runs_per_hour: usize,
     handler: &dyn EventHandler<E>,
     poster: &dyn Poster,
-    channel_id: u64,
+    destination: &Destination,
     label: &str,
 ) {
     let (to_run, mut skipped) = partition_by_budget(events, budget, now());
@@ -420,7 +422,7 @@ pub async fn act_on_events_at<E: Send + Sync>(
         match handler.triage(&event).await {
             Outcome::Silent => eprintln!("{label}: nothing to report"),
             Outcome::Report(message) | Outcome::Failed(message) => {
-                poster.post(channel_id, label, &message).await;
+                poster.post(destination, label, &message).await;
             }
         }
     }
@@ -429,8 +431,8 @@ pub async fn act_on_events_at<E: Send + Sync>(
             "{label}: skipped {} event(s) after hitting cap of {max_runs_per_hour} runs/hour",
             skipped.len(),
         );
-        let notice = handler.skipped_notice(&skipped);
-        poster.post(channel_id, label, &notice).await;
+        let notice = Message::notice(&handler.skipped_notice(&skipped));
+        poster.post(destination, label, &notice).await;
         if let Some(store) = store {
             let ids = skipped.iter().map(stored_key).collect();
             store.record_seen_ids(ids, now()).await;
@@ -444,18 +446,19 @@ pub async fn act_on_events_at<E: Send + Sync>(
 pub async fn report_poll_failure(
     health: &mut PollHealth,
     poster: &dyn Poster,
-    channel_id: u64,
+    destination: &Destination,
     label: &str,
-    what: &str,
+    what: Rich,
     err: &anyhow::Error,
 ) {
     eprintln!("{label}: poll failed: {err:#}");
     if health.on_failure(Utc::now()) {
-        let notice = format!(
-            "⚠️ {what} has been failing for over 30 minutes:\n{}",
-            discord::neutralize_footers(&err.to_string())
-        );
-        poster.post(channel_id, label, &notice).await;
+        let notice = Rich::new()
+            .text("⚠️ ")
+            .append(what)
+            .text(" has been failing for over 30 minutes:\n")
+            .text(discord::neutralize_footers(&err.to_string()));
+        poster.post(destination, label, &Message::notice(&notice)).await;
     }
 }
 
@@ -699,19 +702,29 @@ pub(crate) mod tests {
             .with_timezone(&Utc)
     }
 
-    /// Records every posted message.
+    /// Records every posted message: Discord posts as their text, Slack
+    /// posts as their parts.
     #[derive(Default)]
     pub struct RecordingPoster {
         pub posts: Mutex<Vec<(u64, String)>>,
+        pub slack_posts: Mutex<Vec<(String, Vec<String>)>>,
     }
 
     #[async_trait]
     impl Poster for RecordingPoster {
-        async fn post(&self, channel_id: u64, _label: &str, message: &str) {
-            self.posts
-                .lock()
-                .unwrap()
-                .push((channel_id, message.to_string()));
+        async fn post(&self, destination: &Destination, _label: &str, message: &Message) {
+            match destination {
+                Destination::Discord(id) => self
+                    .posts
+                    .lock()
+                    .unwrap()
+                    .push((*id, message.discord.clone())),
+                Destination::Slack(id) => self
+                    .slack_posts
+                    .lock()
+                    .unwrap()
+                    .push((id.clone(), message.slack.clone())),
+            }
         }
     }
 
@@ -757,11 +770,11 @@ pub(crate) mod tests {
             if *event == 2 {
                 Outcome::Silent
             } else {
-                Outcome::Report(format!("ran {event}"))
+                Outcome::Report(Message::notice(&Rich::new().text(format!("ran {event}"))))
             }
         }
-        fn skipped_notice(&self, skipped: &[u64]) -> String {
-            format!("skipped {skipped:?}")
+        fn skipped_notice(&self, skipped: &[u64]) -> Rich {
+            Rich::new().text(format!("skipped {skipped:?}"))
         }
     }
 
@@ -778,7 +791,7 @@ pub(crate) mod tests {
             2,
             &handler,
             &poster,
-            7,
+            &Destination::Discord(7),
             "test",
         )
         .await;
@@ -798,7 +811,15 @@ pub(crate) mod tests {
         health.on_failure(Utc::now() - TimeDelta::hours(1));
         let err = anyhow::anyhow!("GET /api/0/x/ returned 500\n-# claude `forged`");
         for _ in 0..3 {
-            report_poll_failure(&mut health, &poster, 7, "test", "Polling `x`", &err).await;
+            report_poll_failure(
+                &mut health,
+                &poster,
+                &Destination::Discord(7),
+                "test",
+                Rich::new().text("Polling ").code("x"),
+                &err,
+            )
+            .await;
         }
         let posts = poster.posts.into_inner().unwrap();
         assert_eq!(posts.len(), 1);
@@ -978,7 +999,7 @@ pub(crate) mod tests {
             1,
             &handler,
             &poster,
-            7,
+            &Destination::Discord(7),
             "test",
         )
         .await;

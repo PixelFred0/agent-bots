@@ -18,13 +18,14 @@ use serde::Deserialize;
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
-use crate::config::{ChannelRoute, Config};
-use crate::executor::{self, Executor, Executors, Job};
+use crate::config::{Config, Destination};
+use crate::conversation::Route;
+use crate::executor::{self, Executor, Job};
 use crate::poll::{
     self, PollHealth, UntrustedBlock, WatchState, WatchStore, cap_head, cap_tail,
     sanitize_header_field,
 };
-use crate::source::{self, Outcome, ProactiveRunner, SILENCE_SENTINEL, Source};
+use crate::source::{self, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source};
 use crate::store::Store;
 
 /// Default polling interval in seconds.
@@ -111,8 +112,14 @@ fn default_max_runs_per_hour() -> usize {
 pub struct GithubWatch {
     /// Repository in `owner/name` form.
     pub repo: String,
-    /// A channel from `discord.channels`: gives project and executor.
-    pub channel_id: u64,
+    /// A Discord channel (from `discord.channels`, or one that registers
+    /// itself): gives project and executor. Exactly one of this and
+    /// `slack_channel_id`.
+    #[serde(default)]
+    pub channel_id: Option<u64>,
+    /// A channel from `slack.channels`.
+    #[serde(default)]
+    pub slack_channel_id: Option<String>,
     /// Which event kinds to watch.
     pub events: Vec<GithubEventKind>,
     /// Branches to watch for CI failures. Omitted means the repo's default branch.
@@ -124,6 +131,14 @@ pub struct GithubWatch {
     /// Maximum triage runs this watch may start in any rolling hour (default 6, minimum 1).
     #[serde(default = "default_max_runs_per_hour")]
     pub max_runs_per_hour: usize,
+}
+
+impl GithubWatch {
+    /// Where the watch posts; the config load checked the two fields.
+    pub fn destination(&self) -> Destination {
+        crate::config::destination("", self.channel_id, self.slack_channel_id.as_deref())
+            .expect("checked at config load")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -420,17 +435,27 @@ pub fn select_new_issues(
 
 /// Renders one summary message for events skipped by `max_runs_per_hour`,
 /// using the same header sanitization rules and listing up to 10 GitHub links.
+#[cfg(test)]
 pub fn skipped_events_message(
     repo: &str,
     max_runs_per_hour: usize,
     skipped: &[GithubEvent],
 ) -> String {
+    skipped_events_rich(repo, max_runs_per_hour, skipped).discord()
+}
+
+/// The skipped-events notice, for any platform.
+pub fn skipped_events_rich(
+    repo: &str,
+    max_runs_per_hour: usize,
+    skipped: &[GithubEvent],
+) -> Rich {
     let count = skipped.len();
     let noun = if count == 1 { "event" } else { "events" };
-    let first_line = format!(
+    let first_line = Rich::new().text(format!(
         "⏭️ Skipped {count} GitHub {noun} in {repo} (reached cap of {max_runs_per_hour} runs/hour):"
-    );
-    let items: Vec<String> = skipped
+    ));
+    let items: Vec<Rich> = skipped
         .iter()
         .map(|event| match event {
             GithubEvent::CiFailure(run) => {
@@ -441,26 +466,55 @@ pub fn skipped_events_message(
                 } else {
                     workflow
                 };
-                let url = sanitize_github_url(&run.url)
-                    .map(|u| format!(" · <{u}>"))
-                    .unwrap_or_default();
-                format!("- CI failed on {branch}: {workflow}{url}")
+                Rich::new()
+                    .text(format!("- CI failed on {branch}: {workflow}"))
+                    .append(url_part(&run.url))
             }
-            GithubEvent::IssueOpened(issue) => {
-                let title = sanitize_header_field(&issue.title, MAX_HEADER_TITLE_CHARS);
-                let title_part = if title.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {title}")
-                };
-                let url = sanitize_github_url(&issue.url)
-                    .map(|u| format!(" · <{u}>"))
-                    .unwrap_or_default();
-                format!("- Issue #{}{title_part}{url}", issue.number)
-            }
+            GithubEvent::IssueOpened(issue) => Rich::new()
+                .text(format!("- Issue #{}", issue.number))
+                .text(title_part(&issue.title))
+                .append(url_part(&issue.url)),
         })
         .collect();
     poll::skipped_events_message(first_line, &items)
+}
+
+/// ` · <url>` for a GitHub URL that passes the checks, else nothing.
+fn url_part(url: &str) -> Rich {
+    match sanitize_github_url(url) {
+        Some(url) => Rich::new().text(" · ").link(url),
+        None => Rich::new(),
+    }
+}
+
+/// `: title` for a non-empty cleaned title.
+fn title_part(title: &str) -> String {
+    let title = sanitize_header_field(title, MAX_HEADER_TITLE_CHARS);
+    if title.is_empty() {
+        String::new()
+    } else {
+        format!(": {title}")
+    }
+}
+
+fn ci_failure_line(prefix: &str, repo: &str, run: &WorkflowRun) -> Rich {
+    let branch = sanitize_header_field(&run.head_branch, MAX_HEADER_BRANCH_CHARS);
+    let workflow = sanitize_header_field(&run.workflow_name, MAX_HEADER_WORKFLOW_CHARS);
+    let workflow = if workflow.is_empty() {
+        "(unknown workflow)".to_string()
+    } else {
+        workflow
+    };
+    Rich::new()
+        .text(format!("{prefix} in {repo} on {branch}: {workflow}"))
+        .append(url_part(&run.url))
+}
+
+fn issue_line(prefix: &str, repo: &str, issue: &Issue) -> Rich {
+    Rich::new()
+        .text(format!("{prefix} #{} in {repo}", issue.number))
+        .text(title_part(&issue.title))
+        .append(url_part(&issue.url))
 }
 
 // ---------------------------------------------------------------------------
@@ -475,60 +529,11 @@ fn sanitize_github_url(url: &str) -> Option<String> {
 }
 
 pub fn ci_failure_header(repo: &str, run: &WorkflowRun) -> String {
-    let branch = sanitize_header_field(&run.head_branch, MAX_HEADER_BRANCH_CHARS);
-    let workflow = sanitize_header_field(&run.workflow_name, MAX_HEADER_WORKFLOW_CHARS);
-    let workflow = if workflow.is_empty() {
-        "(unknown workflow)".to_string()
-    } else {
-        workflow
-    };
-    let url = sanitize_github_url(&run.url)
-        .map(|u| format!(" · <{u}>"))
-        .unwrap_or_default();
-    format!("🚨 CI failed in {repo} on {branch}: {workflow}{url}")
-}
-
-pub fn ci_failure_failed_header(repo: &str, run: &WorkflowRun) -> String {
-    let branch = sanitize_header_field(&run.head_branch, MAX_HEADER_BRANCH_CHARS);
-    let workflow = sanitize_header_field(&run.workflow_name, MAX_HEADER_WORKFLOW_CHARS);
-    let workflow = if workflow.is_empty() {
-        "(unknown workflow)".to_string()
-    } else {
-        workflow
-    };
-    let url = sanitize_github_url(&run.url)
-        .map(|u| format!(" · <{u}>"))
-        .unwrap_or_default();
-    format!("⚠️ Triage failed for CI failure in {repo} on {branch}: {workflow}{url}")
+    ci_failure_line("🚨 CI failed", repo, run).discord()
 }
 
 pub fn issue_opened_header(repo: &str, issue: &Issue) -> String {
-    let title = sanitize_header_field(&issue.title, MAX_HEADER_TITLE_CHARS);
-    let title_part = if title.is_empty() {
-        String::new()
-    } else {
-        format!(": {title}")
-    };
-    let url = sanitize_github_url(&issue.url)
-        .map(|u| format!(" · <{u}>"))
-        .unwrap_or_default();
-    format!("📝 New issue #{} in {repo}{title_part}{url}", issue.number)
-}
-
-pub fn issue_opened_failed_header(repo: &str, issue: &Issue) -> String {
-    let title = sanitize_header_field(&issue.title, MAX_HEADER_TITLE_CHARS);
-    let title_part = if title.is_empty() {
-        String::new()
-    } else {
-        format!(": {title}")
-    };
-    let url = sanitize_github_url(&issue.url)
-        .map(|u| format!(" · <{u}>"))
-        .unwrap_or_default();
-    format!(
-        "⚠️ Triage failed for issue #{} in {repo}{title_part}{url}",
-        issue.number
-    )
+    issue_line("📝 New issue", repo, issue).discord()
 }
 
 /// Builds the read-only triage prompt for a failed CI workflow run.
@@ -802,7 +807,7 @@ pub async fn triage_event(
     gh: &dyn GhClient,
     repo: &str,
     event: &GithubEvent,
-    route: &ChannelRoute,
+    route: &(dyn Route + Sync),
     executor: &dyn Executor,
 ) -> Outcome {
     let (job, header, failed_header) = match event {
@@ -818,7 +823,7 @@ pub async fn triage_event(
                 }
             };
             let job = Job {
-                project: route.project.clone(),
+                project: route.project().to_path_buf(),
                 prompt: ci_failure_prompt(repo, run, &log),
                 title: format!("CI failed: {repo} #{}", run.database_id),
                 worktree: None,
@@ -826,13 +831,13 @@ pub async fn triage_event(
             };
             (
                 job,
-                ci_failure_header(repo, run),
-                ci_failure_failed_header(repo, run),
+                ci_failure_line("🚨 CI failed", repo, run),
+                ci_failure_line("⚠️ Triage failed for CI failure", repo, run),
             )
         }
         GithubEvent::IssueOpened(issue) => {
             let job = Job {
-                project: route.project.clone(),
+                project: route.project().to_path_buf(),
                 prompt: issue_opened_prompt(repo, issue),
                 title: format!("Issue #{}: {repo}", issue.number),
                 worktree: None,
@@ -840,34 +845,34 @@ pub async fn triage_event(
             };
             (
                 job,
-                issue_opened_header(repo, issue),
-                issue_opened_failed_header(repo, issue),
+                issue_line("📝 New issue", repo, issue),
+                issue_line("⚠️ Triage failed for issue", repo, issue),
             )
         }
     };
 
-    source::run_proactive_job(&job, route.executor, executor, &header, &failed_header).await
+    source::run_proactive_job(&job, route.executor(), executor, &header, &failed_header).await
 }
 
 struct GithubHandler<'a> {
     gh: &'a dyn GhClient,
     watch: &'a GithubWatch,
-    route: &'a ChannelRoute,
+    route: &'a (dyn Route + Sync),
     executor: &'a dyn Executor,
 }
 
 #[async_trait]
 impl poll::EventHandler<GithubEvent> for GithubHandler<'_> {
     fn describe(&self, event: &GithubEvent) -> String {
-        format!("{:?} in {}", event.key(), self.route.project.display())
+        format!("{:?} in {}", event.key(), self.route.project().display())
     }
 
     async fn triage(&self, event: &GithubEvent) -> Outcome {
         triage_event(self.gh, &self.watch.repo, event, self.route, self.executor).await
     }
 
-    fn skipped_notice(&self, skipped: &[GithubEvent]) -> String {
-        skipped_events_message(&self.watch.repo, self.watch.max_runs_per_hour, skipped)
+    fn skipped_notice(&self, skipped: &[GithubEvent]) -> Rich {
+        skipped_events_rich(&self.watch.repo, self.watch.max_runs_per_hour, skipped)
     }
 }
 
@@ -883,8 +888,9 @@ pub async fn poll_and_act<'a>(
     health: &mut PollHealth,
     cached_default_branch: &mut Option<String>,
     now: &(dyn Fn() -> DateTime<Utc> + Sync),
-    resolve: impl FnOnce() -> anyhow::Result<(&'a ChannelRoute, &'a dyn Executor)>,
+    resolve: impl FnOnce() -> anyhow::Result<(&'a (dyn Route + Sync), &'a dyn Executor)>,
     poster: &dyn poll::Poster,
+    destination: &Destination,
 ) -> anyhow::Result<()> {
     let label = format!("github {}", watch.repo);
     let polled_at = now();
@@ -924,7 +930,7 @@ pub async fn poll_and_act<'a>(
                 watch.max_runs_per_hour,
                 &handler,
                 poster,
-                watch.channel_id,
+                destination,
                 &label,
             )
             .await;
@@ -934,9 +940,9 @@ pub async fn poll_and_act<'a>(
             poll::report_poll_failure(
                 health,
                 poster,
-                watch.channel_id,
+                destination,
                 &label,
-                &format!("GitHub polling for `{}`", watch.repo),
+                Rich::new().text("GitHub polling for ").code(&watch.repo),
                 &err,
             )
             .await;
@@ -953,18 +959,9 @@ pub struct GithubSource {
 }
 
 impl GithubSource {
-    pub fn new(
-        token: &str,
-        config: Arc<Config>,
-        executors: Arc<Executors>,
-        store: Arc<Store>,
-    ) -> Self {
-        let gh = Arc::new(GhCli::new(config.github.command.clone()));
-        Self {
-            proactive: Arc::new(ProactiveRunner::new(token, config, executors)),
-            gh,
-            store,
-        }
+    pub fn new(proactive: Arc<ProactiveRunner>, store: Arc<Store>) -> Self {
+        let gh = Arc::new(GhCli::new(proactive.config.github.command.clone()));
+        Self { proactive, gh, store }
     }
 
     async fn follow_watch(
@@ -989,8 +986,23 @@ impl GithubSource {
             state.since(Utc::now()).to_rfc3339()
         );
 
+        let destination = watch.destination();
+        let mut presence = Presence::default();
+        // Says at startup when the target is not there yet (issue #17).
+        proactive
+            .target_for(&destination, &label, true, &mut presence)
+            .await;
         loop {
             tokio::time::sleep(interval).await;
+            // Idle while the target is missing or refused: nothing is polled,
+            // so the watch resumes from its cutoff once the channel is back.
+            let Some(target) = proactive
+                .target_for(&destination, &label, true, &mut presence)
+                .await
+            else {
+                continue;
+            };
+            let executor = proactive.executor(target.route.executor())?.clone();
             poll_and_act(
                 gh.as_ref(),
                 &watch,
@@ -998,12 +1010,9 @@ impl GithubSource {
                 &mut health,
                 &mut cached_default_branch,
                 &Utc::now,
-                || {
-                    proactive
-                        .route_and_executor(watch.channel_id)
-                        .map(|(route, executor)| (route, executor.as_ref()))
-                },
+                || Ok((&target.route as &(dyn Route + Sync), executor.as_ref())),
                 proactive.as_ref(),
+                &destination,
             )
             .await?;
         }
@@ -1050,9 +1059,9 @@ pub async fn poll_once(config: &Config) -> anyhow::Result<()> {
             .with_context(|| format!("polling {}", watch.repo))?;
 
         println!(
-            "Watch {} -> channel {} (events since {}):",
+            "Watch {} -> {} (events since {}):",
             watch.repo,
-            watch.channel_id,
+            watch.destination(),
             since.to_rfc3339()
         );
         if events.is_empty() {
@@ -1082,6 +1091,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::config::ChannelRoute;
     use crate::config::ExecutorKind;
     use crate::discord;
     use crate::executor::{ProgressSender, RunOutput};
@@ -1384,7 +1394,8 @@ mod tests {
         };
         let watch = GithubWatch {
             repo: "owner/name".into(),
-            channel_id: 1002,
+            channel_id: Some(1002),
+            slack_channel_id: None,
             events: vec![GithubEventKind::CiFailure],
             branches: None,
             poll_secs: 120,
@@ -1418,7 +1429,7 @@ mod tests {
             if let Outcome::Report(msg) =
                 triage_event(&gh, &watch.repo, event, &route, &executor).await
             {
-                messages.push(msg);
+                messages.push(msg.discord);
             }
         }
 
@@ -1581,7 +1592,8 @@ exit 1
         let cli = GhCli::new(script.to_string_lossy().into_owned());
         let watch = GithubWatch {
             repo: "owner/name".into(),
-            channel_id: 1002,
+            channel_id: Some(1002),
+            slack_channel_id: None,
             events: vec![GithubEventKind::CiFailure],
             branches: None,
             poll_secs: 120,
@@ -1716,7 +1728,8 @@ exit 1
     fn issue_watch(cap: usize) -> GithubWatch {
         GithubWatch {
             repo: "owner/name".into(),
-            channel_id: 1002,
+            channel_id: Some(1002),
+            slack_channel_id: None,
             events: vec![GithubEventKind::IssueOpened],
             branches: None,
             poll_secs: 120,
@@ -1773,8 +1786,9 @@ exit 1
             &mut PollHealth::default(),
             &mut None,
             &|| now,
-            || Ok((&route, &executor as &dyn Executor)),
+            || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
             poster,
+            &Destination::Discord(1002),
         )
         .await
         .unwrap();
@@ -1931,8 +1945,9 @@ exit 1
             &mut health,
             &mut branch,
             &clock,
-            || Ok((&route, &executor as &dyn Executor)),
+            || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
             &poster,
+            &Destination::Discord(1002),
         );
         // The daemon dies while the first run is in progress.
         tokio::select! {
@@ -2000,8 +2015,9 @@ exit 1
             &mut PollHealth::default(),
             &mut None,
             &|| now,
-            || Ok((&route, &executor as &dyn Executor)),
+            || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
             &RecordingPoster::default(),
+            &Destination::Discord(1002),
         )
         .await
         .unwrap();

@@ -29,7 +29,7 @@ use crate::github::GithubSource;
 use crate::schedule::ScheduleSource;
 use crate::sentry::SentrySource;
 use crate::slack::SlackSource;
-use crate::source::Source;
+use crate::source::{ProactiveRunner, Source};
 
 const USAGE: &str =
     "usage: agent-bots [CONFIG] [--run-schedule NAME | --poll-github-once | --poll-sentry-once]
@@ -128,38 +128,38 @@ async fn main() -> anyhow::Result<()> {
     };
     let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
     let executors = Arc::new(executor::from_config(&config));
+    let store = Arc::new(store::Store::open(&config.state_path)?);
+    let slack_api = slack_tokens.map(slack::web_api).transpose()?;
+    // One client for every proactive post: Discord over REST, Slack over the
+    // Web API, so they go out even while a gateway or socket is down.
+    let proactive = Arc::new(
+        ProactiveRunner::new(&token, config.clone(), executors.clone())
+            .with_slack(slack_api.as_ref().map(|(_, paced)| paced.clone()))
+            .with_store(store.clone()),
+    );
 
     if let Some(name) = run_schedule {
-        return schedule::run_once(&token, config, executors, &name).await;
+        return schedule::run_once(proactive, &name).await;
     }
 
     if config.discord.allowed_user_ids.is_empty() {
         eprintln!("warning: discord.allowed_user_ids is empty, so the bot will ignore everyone");
     }
 
-    let store = Arc::new(store::Store::open(&config.state_path)?);
     let mut sources: Vec<Box<dyn Source>> = Vec::new();
     if !config.schedules.is_empty() {
-        sources.push(Box::new(ScheduleSource::new(
-            &token,
-            config.clone(),
-            executors.clone(),
-        )));
+        sources.push(Box::new(ScheduleSource::new(proactive.clone())));
     }
     if !config.github.watch.is_empty() {
         sources.push(Box::new(GithubSource::new(
-            &token,
-            config.clone(),
-            executors.clone(),
+            proactive.clone(),
             store.clone(),
         )));
     }
     if let Some(sentry_token) = sentry_token {
         sources.push(Box::new(SentrySource::new(
-            &token,
+            proactive.clone(),
             sentry_token,
-            config.clone(),
-            executors.clone(),
             store.clone(),
         )?));
     }
@@ -167,14 +167,12 @@ async fn main() -> anyhow::Result<()> {
     let locks = Arc::new(discord::ConversationLocks::default());
     if config.follow_ups.enabled {
         sources.push(Box::new(followup::FollowUpSource::new(
-            &token,
-            config.clone(),
-            executors.clone(),
+            proactive.clone(),
             store.clone(),
             locks.clone(),
         )));
     }
-    if let Some(tokens) = slack_tokens {
+    if let Some((api, paced)) = slack_api {
         if config
             .slack
             .as_ref()
@@ -183,12 +181,13 @@ async fn main() -> anyhow::Result<()> {
             eprintln!("warning: slack.allowed_user_ids is empty, so Slack mentions are ignored");
         }
         sources.push(Box::new(SlackSource::new(
-            tokens,
+            api,
+            paced,
             config.clone(),
             executors.clone(),
             store.clone(),
             locks.clone(),
-        )?));
+        )));
     }
     sources.push(Box::new(DiscordSource::new(
         token, config, executors, store, locks,

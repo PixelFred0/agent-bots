@@ -35,6 +35,7 @@ use crate::conversation::{
     self, ConversationLocks, Decision, Platform, clock, decide, is_reset, one_line, project_name,
 };
 use crate::executor::{self, Executors, Progress};
+use crate::followup;
 use crate::http;
 use crate::source::Source;
 use crate::store::{Conversation, Store, valid_reference};
@@ -207,7 +208,7 @@ struct RawEvent {
 }
 
 /// A Slack message timestamp: digits, a dot, digits.
-fn valid_ts(ts: &str) -> bool {
+pub(crate) fn valid_ts(ts: &str) -> bool {
     ts.split_once('.').is_some_and(|(a, b)| {
         !a.is_empty()
             && !b.is_empty()
@@ -1095,7 +1096,19 @@ impl MentionHandler for SlackBot {
                 .await;
             return;
         };
-        let job = conversation::job_for(&self.config, &route, &task, continuation, PLATFORM);
+        let mut job = conversation::job_for(&self.config, &route, &task, continuation, PLATFORM);
+        // Follow-ups work in Slack conversations too: a new run learns the
+        // directive (unless the shared code already added the paragraph).
+        if job.continue_from.is_none()
+            && self.config.follow_ups.enabled
+            && !PLATFORM.supports_follow_ups()
+        {
+            job.prompt = format!(
+                "{}\n\n{}",
+                job.prompt,
+                followup::prompt_paragraph(&self.config.follow_ups)
+            );
+        }
         if let Some(reference) = job.continue_from.clone() {
             let run = Conversation {
                 executor: kind,
@@ -1153,12 +1166,15 @@ impl MentionHandler for SlackBot {
             self.update(&mention, ts, &text).await;
         }
 
+        let mut reference = job.continue_from.clone();
+        let mut part: Option<String> = None;
         let answer = match result {
             Ok(out) => {
-                if let Some(reference) = out.reference.filter(|r| valid_reference(r)) {
+                if let Some(new) = out.reference.filter(|r| valid_reference(r)) {
+                    reference = Some(new.clone());
                     let run = Conversation {
                         executor: kind,
-                        reference,
+                        reference: new,
                     };
                     if let Err(err) = self.remember(&id, run, &route).await {
                         let text =
@@ -1166,10 +1182,40 @@ impl MentionHandler for SlackBot {
                         self.say(&mention, &text).await;
                     }
                 }
-                if out.reply.trim().is_empty() {
+                // A directive on the last line is stripped and stored, and
+                // the small last line says so.
+                let origin = followup::Origin {
+                    conversation_id: id.clone(),
+                    channel_id: 0,
+                    route_channel_id: 0,
+                    executor: kind,
+                    reference,
+                    project: route.project.clone(),
+                };
+                let settings = self.config.follow_ups.clone();
+                let reply = out.reply;
+                let now = chrono::Utc::now().timestamp();
+                let handled = self
+                    .store_call(move |store| {
+                        Ok(followup::after_answer_on(
+                            PLATFORM, &settings, store, &origin, &reply, now,
+                        ))
+                    })
+                    .await;
+                let reply = match handled {
+                    Ok(handled) => {
+                        part = handled.part;
+                        handled.body
+                    }
+                    Err(err) => {
+                        eprintln!("slack: follow-up handling failed: {err:#}");
+                        String::new()
+                    }
+                };
+                if reply.trim().is_empty() {
                     "(the agent gave no answer)".to_string()
                 } else {
-                    out.reply
+                    reply
                 }
             }
             Err(err) => {
@@ -1184,7 +1230,10 @@ impl MentionHandler for SlackBot {
                 )
             }
         };
-        let footer = render_footer(kind, elapsed, &progress);
+        let mut footer = render_footer(kind, elapsed, &progress);
+        if let Some(part) = part {
+            footer.push_str(&format!(" · {}", escape(&part)));
+        }
         let messages = answer_messages(&answer, &footer, MESSAGE_LIMIT);
         let count = messages.len();
         for (i, message) in messages.iter().enumerate() {
@@ -1215,24 +1264,39 @@ pub struct SlackSource {
     store: Arc<Store>,
     locks: Arc<ConversationLocks>,
     api: Arc<WebApi>,
+    /// The same paced client proactive posts use, so both share the pace.
+    paced: Arc<dyn SlackApi>,
 }
 
 impl SlackSource {
     pub fn new(
-        tokens: Tokens,
+        api: Arc<WebApi>,
+        paced: Arc<dyn SlackApi>,
         config: Arc<Config>,
         executors: Arc<Executors>,
         store: Arc<Store>,
         locks: Arc<ConversationLocks>,
-    ) -> anyhow::Result<Self> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             config,
             executors,
             store,
             locks,
-            api: Arc::new(WebApi::new(tokens)?),
-        })
+            api,
+            paced,
+        }
     }
+}
+
+/// The Web API client and its paced wrapper, for the socket and for every
+/// post (mentions and proactive messages alike).
+pub fn web_api(tokens: Tokens) -> anyhow::Result<(Arc<WebApi>, Arc<dyn SlackApi>)> {
+    let api = Arc::new(WebApi::new(tokens)?);
+    let paced: Arc<dyn SlackApi> = Arc::new(Paced::new(
+        api.clone(),
+        Arc::new(TokioClock::default()),
+    ));
+    Ok((api, paced))
 }
 
 #[async_trait]
@@ -1254,16 +1318,12 @@ impl Source for SlackSource {
             "slack: watching {} channel(s) as {bot_user}",
             slack.channels.len()
         );
-        let paced = Arc::new(Paced::new(
-            self.api.clone(),
-            Arc::new(TokioClock::default()),
-        ));
         let bot = SlackBot {
             config: self.config.clone(),
             executors: self.executors,
             store: self.store,
             locks: self.locks,
-            api: paced,
+            api: self.paced,
         };
         SocketMode {
             api: self.api,
@@ -2114,8 +2174,8 @@ mod tests {
         assert_eq!(jobs[0].continue_from, None);
         assert!(jobs[0].prompt.starts_with("Template: first task"));
         assert!(
-            !jobs[0].prompt.contains("FOLLOW_UP_IN"),
-            "no follow-ups on Slack"
+            jobs[0].prompt.contains("FOLLOW_UP_IN"),
+            "follow-ups work on Slack too"
         );
         assert_eq!(jobs[0].worktree.as_deref(), Some("main"));
         assert_eq!(jobs[0].title, "Slack: first task");
@@ -2126,7 +2186,7 @@ mod tests {
             "a thread is its own conversation"
         );
         assert_eq!(jobs[3].continue_from, None, "new resets");
-        assert_eq!(jobs[3].prompt, "Template: start over");
+        assert!(jobs[3].prompt.starts_with("Template: start over\n\n"));
         let stored = |id: &str| {
             store
                 .conversation("slack", id, std::path::Path::new("/example"))
