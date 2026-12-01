@@ -688,7 +688,18 @@ intents the bot asks for.
 from bots or apps (as before); system messages (joins, pins, thread-created
 notices, edits and other Slack subtypes: only ordinary messages and replies
 count); messages with no text; and **messages that start with `//`**, so you can
-leave a note in the channel that is not for the bot.
+leave a note in the channel that is not for the bot. On Discord, in every
+channel, also messages a person did not type there: crossposts from a followed
+announcement channel, webhook and application messages, interaction responses
+and forwarded messages.
+
+On Slack, a message that another app posts with an allowlisted user's own user
+token carries that user's id and no app marker the bot can rely on; such a
+message is treated as the user's.
+
+**Queue limit.** At most 10 messages wait behind a running run in one
+conversation (with or without a mention); a further one is not queued and gets
+a short reply saying so.
 
 **Command words.** A sentence that merely begins with a command word does not
 trigger it. Without a mention, `new` resets only when it is the whole message,
@@ -720,6 +731,12 @@ registration) has `require_mention = false`.
    private bot does not.)
 3. Set `require_mention = false` and restart agent-bots.
 
+The intent is decided at startup, from the config and the registrations in
+effect then (registrations the config overrides or that no longer pass the
+checks do not count). A channel that registers itself as mention-free while the
+bot runs without the intent takes plain messages after the next restart; its
+registration notice says so.
+
 If the intent is not turned on, Discord refuses the connection. The bot logs
 one line that names the setting and this portal path, and Discord stays off
 until you turn it on and restart; Slack, schedules and the event sources keep
@@ -747,12 +764,16 @@ event pages):
 3. Slack asks you to **reinstall the app** to the workspace after a scope
    change: do it (**Install App** → **Reinstall to Workspace**). The bot token
    usually stays the same; if Slack shows a new one, update `SLACK_BOT_TOKEN`.
-4. Set `require_mention = false` and restart agent-bots.
+4. Set `team_id` under `[slack]` (required as soon as a Slack channel has
+   `require_mention = false`), set `require_mention = false` and restart
+   agent-bots.
 
 Without those events and scopes, mentions keep working as before and plain
-messages simply never arrive. A mention arrives twice (as `app_mention` and as
-a message event); the bot acts on it once, keyed on the channel and the
-message's timestamp as well as the event id.
+messages simply never arrive. A mention arrives twice, as `app_mention` and as
+a message event. In a channel with `require_mention = false` the bot acts on the
+message event only (it carries the same text, mention included); elsewhere on
+the `app_mention` only. Slack's own redeliveries are dropped by event id and by
+channel and timestamp.
 
 ## Slack
 

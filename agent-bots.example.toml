@@ -139,8 +139,9 @@ the owner's review or answer? Do not change anything.
 # executor = "t3"
 # # worktree = "main"          # t3 only
 # # conversation = "continue"  # default; or "fresh"
-# # require_mention = false    # default true; needs the message.* events and
-# #                            # *:history scopes, see README "Channels without a mention"
+# # require_mention = false    # default true; needs team_id above, the message.*
+# #                            # events and *:history scopes, see README
+# #                            # "Channels without a mention"
 
 # Follow-ups the agent schedules for itself: it may end an answer with
 # `FOLLOW_UP_IN: 2h | check the deploy`, and the bot continues the same run in

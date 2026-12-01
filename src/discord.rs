@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use serenity::Client;
 use serenity::all::{
     ChannelId, ChannelType, Context as Ctx, CreateAllowedMentions, CreateMessage, EditMessage,
-    EventHandler, GatewayIntents, Http, Message, MessageType, Ready, UserId,
+    EventHandler, GatewayIntents, Http, Message, MessageFlags, MessageReferenceKind, MessageType,
+    Ready, UserId,
 };
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -36,7 +37,9 @@ const STATUS_EDIT_EVERY: Duration = Duration::from_secs(3);
 /// messages that mention the bot without the privileged `MESSAGE_CONTENT`
 /// intent. That intent is requested only when some route takes messages
 /// without a mention: a configured channel, `[discord.auto_register]` (for
-/// new registrations) or a stored registration with `require_mention = false`.
+/// new registrations) or a registration in effect
+/// ([`effective_registrations`]) with `require_mention = false`. Decided at
+/// startup.
 pub fn intents(config: &DiscordConfig, stored_require_mention: &[bool]) -> GatewayIntents {
     let base = GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES;
     let mention_free = config.channels.iter().any(|route| !route.require_mention)
@@ -52,10 +55,57 @@ pub fn intents(config: &DiscordConfig, stored_require_mention: &[bool]) -> Gatew
     }
 }
 
+/// Messages that carry a person's id but were not typed by them in this
+/// channel, ignored in every channel: a crosspost from a followed
+/// announcement channel (`IS_CROSSPOST`), a webhook's or an application's
+/// message, an interaction's response, and a forwarded message (a forward
+/// reference or message snapshots).
+#[allow(deprecated)] // `interaction` is still sent on older messages.
+pub fn not_typed_here(msg: &Message) -> bool {
+    msg.flags
+        .is_some_and(|flags| flags.contains(MessageFlags::IS_CROSSPOST))
+        || msg.webhook_id.is_some()
+        || msg.application_id.is_some()
+        || msg.interaction_metadata.is_some()
+        || msg.interaction.is_some()
+        || msg
+            .message_reference
+            .as_ref()
+            .is_some_and(|reference| reference.kind == MessageReferenceKind::Forward)
+        || !msg.message_snapshots.is_empty()
+}
+
 /// Only ordinary messages and replies can be tasks: joins, pins,
 /// thread-created notices and other system messages never are.
 pub fn is_ordinary(kind: MessageType) -> bool {
     matches!(kind, MessageType::Regular | MessageType::InlineReply)
+}
+
+/// Added to a registration notice when the channel takes plain messages but
+/// the bot started without the Message Content intent (decided at startup).
+pub const AFTER_RESTART_NOTE: &str = "Messages without a mention work here after the next restart of agent-bots; until then, mention me.";
+
+/// The registration notice, with [`AFTER_RESTART_NOTE`] when it applies.
+pub fn registration_notice(say: String, require_mention: bool, intent_on: bool) -> String {
+    if require_mention || intent_on {
+        say
+    } else {
+        format!("{say} {AFTER_RESTART_NOTE}")
+    }
+}
+
+/// The registered routes in effect: those that passed the checks
+/// (`register::load_routes_with_mention`) and are not overridden by a channel
+/// in the config.
+pub fn effective_registrations(
+    config: &DiscordConfig,
+    routes: Vec<ChannelRoute>,
+) -> HashMap<u64, ChannelRoute> {
+    routes
+        .into_iter()
+        .filter(|route| config.route(route.channel_id).is_none())
+        .map(|route| (route.channel_id, route))
+        .collect()
 }
 
 /// Logged once when Discord refuses the Message Content intent.
@@ -110,24 +160,34 @@ impl Source for DiscordSource {
     }
 
     async fn run(self: Box<Self>) -> anyhow::Result<()> {
-        // Registrations stored without a mention need the intent too. Without
-        // an open store only the config counts.
-        let stored: Vec<bool> = if self.store.is_open() {
-            let store = self.store.clone();
+        // Registrations in effect (valid, not overridden by the config)
+        // without a mention need the intent too. Loaded here once, so the
+        // handler starts with them. Without an open store only the config
+        // counts, and the handler loads them once the store opens.
+        let loaded = if self.store.is_open() {
+            let (store, config) = (self.store.clone(), self.config.clone());
             tokio::task::spawn_blocking(move || {
-                store.registrations_with_mention(Platform::Discord.store_name())
+                let stored = store.registrations_with_mention(Platform::Discord.store_name())?;
+                anyhow::Ok(effective_registrations(
+                    &config.discord,
+                    register::load_routes_with_mention(&config.discord, &stored),
+                ))
             })
             .await
             .map_err(anyhow::Error::from)
-            .and_then(|rows| rows)
-            .map(|rows| rows.into_iter().map(|(_, require)| require).collect())
-            .unwrap_or_default()
+            .and_then(|loaded| loaded)
+            .inspect_err(|err| eprintln!("discord: could not load registered channels: {err:#}"))
+            .ok()
         } else {
-            Vec::new()
+            None
         };
+        let stored: Vec<bool> = loaded
+            .iter()
+            .flat_map(|routes| routes.values().map(|route| route.require_mention))
+            .collect();
         let intents = intents(&self.config.discord, &stored);
         let handler = Handler {
-            registered: Mutex::new(None),
+            registered: Mutex::new(loaded),
             mention_free: intents.contains(GatewayIntents::MESSAGE_CONTENT),
             config: self.config,
             executors: self.executors,
@@ -172,12 +232,10 @@ impl Handler {
         let (store, config) = (self.store.clone(), self.config.clone());
         let loaded = tokio::task::spawn_blocking(move || {
             let stored = store.registrations_with_mention(Platform::Discord.store_name())?;
-            anyhow::Ok(
-                register::load_routes_with_mention(&config.discord, &stored)
-                    .into_iter()
-                    .map(|route| (route.channel_id, route))
-                    .collect::<HashMap<_, _>>(),
-            )
+            anyhow::Ok(effective_registrations(
+                &config.discord,
+                register::load_routes_with_mention(&config.discord, &stored),
+            ))
         })
         .await
         .map_err(anyhow::Error::from)
@@ -346,6 +404,7 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
+                let say = registration_notice(say, route.require_mention, self.mention_free);
                 self.update_registered(|registered| {
                     registered.insert(route.channel_id, route);
                 });
@@ -358,6 +417,7 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
+                let say = registration_notice(say, route.require_mention, self.mention_free);
                 let added = route.clone();
                 self.update_registered(|registered| {
                     registered.insert(added.channel_id, added);
@@ -435,6 +495,10 @@ impl EventHandler for Handler {
         let Some(bot_id) = self.bot_id.get().copied() else {
             return;
         };
+        // Before anything else: text that a person did not type here.
+        if not_typed_here(&msg) {
+            return;
+        }
         let mentions_bot = msg.mentions.iter().any(|user| user.id == bot_id);
         let incoming = Incoming::new(
             self.config
@@ -472,9 +536,13 @@ impl EventHandler for Handler {
         let channel = msg.channel_id.get();
         // Serializes registering a channel too, not only its runs.
         let lock = self.conversations.for_key(channel);
-        let (_guard, queued) =
+        let Some((_guard, queued)) =
             conversation::lock_or_queue(&lock, || send_one(&ctx, &msg, conversation::QUEUED_NOTE))
-                .await;
+                .await
+        else {
+            send_one(&ctx, &msg, conversation::QUEUE_FULL_NOTE).await;
+            return;
+        };
         if let Some(note) = queued {
             conversation::remove_queued_note(
                 Platform::Discord,
@@ -1865,6 +1933,179 @@ mod tests {
             .is_err()
         );
         assert!(after_client_stopped(Ok(())).await.is_ok());
+    }
+
+    /// Discord's "Example Message" from the message resource page (without
+    /// its reaction), author id replaced by the allowlisted placeholder.
+    fn example_message() -> serde_json::Value {
+        serde_json::json!({
+            "attachments": [],
+            "tts": false,
+            "embeds": [],
+            "timestamp": "2017-07-11T17:27:07.299000+00:00",
+            "mention_everyone": false,
+            "id": "334385199974967042",
+            "pinned": false,
+            "edited_timestamp": null,
+            "author": {
+                "username": "Mason",
+                "discriminator": "9999",
+                "id": "1",
+                "avatar": "a_bab14f271d565501444b2ca3be944b25"
+            },
+            "mention_roles": [],
+            "content": "Supa Hot",
+            "channel_id": "290926798999357250",
+            "mentions": [],
+            "type": 0
+        })
+    }
+
+    fn message_from(value: serde_json::Value) -> Message {
+        serde_json::from_value(value).expect("a message Discord could send")
+    }
+
+    fn with(changes: serde_json::Value) -> Message {
+        let mut value = example_message();
+        for (key, change) in changes.as_object().unwrap() {
+            value[key] = change.clone();
+        }
+        message_from(value)
+    }
+
+    #[test]
+    fn an_ordinary_message_was_typed_here() {
+        assert!(!not_typed_here(&message_from(example_message())));
+        // A reply (reference of the default kind) was typed here too.
+        let reply = with(serde_json::json!({
+            "type": 19,
+            "message_reference": {"type": 0, "message_id": "306588351130107906", "channel_id": "290926798999357250"}
+        }));
+        assert!(!not_typed_here(&reply));
+    }
+
+    #[test]
+    fn a_crossposted_message_is_never_a_task() {
+        // Discord's "Example Crossposted Message": the original author's id,
+        // type 0, flag IS_CROSSPOST (2), a reference to the announcement.
+        let crosspost = with(serde_json::json!({
+            "content": "Big news! In this <#278325129692446722> channel!",
+            "mention_channels": [{"id": "278325129692446722", "guild_id": "278325129692446720", "name": "big-news", "type": 5}],
+            "flags": 2,
+            "message_reference": {"type": 0, "channel_id": "278325129692446722", "guild_id": "278325129692446720", "message_id": "306588351130107906"}
+        }));
+        assert!(not_typed_here(&crosspost));
+    }
+
+    #[test]
+    fn a_webhook_message_is_never_a_task() {
+        let webhook = with(serde_json::json!({"webhook_id": "223704706495545344"}));
+        assert!(not_typed_here(&webhook));
+    }
+
+    #[test]
+    fn an_application_message_is_never_a_task() {
+        let app = with(serde_json::json!({"application_id": "223704706495545344"}));
+        assert!(not_typed_here(&app));
+    }
+
+    #[test]
+    fn an_interaction_response_is_never_a_task() {
+        // `interaction_metadata` as in the message resource page's
+        // "Message Interaction Metadata Object" (an application command).
+        let interaction = with(serde_json::json!({
+            "type": 20,
+            "interaction_metadata": {
+                "id": "1234567890123456789",
+                "type": 2,
+                "name": "example",
+                "user": {"username": "Mason", "discriminator": "9999", "id": "1", "avatar": null},
+                "authorizing_integration_owners": {"0": "278325129692446720"}
+            }
+        }));
+        assert!(not_typed_here(&interaction));
+    }
+
+    #[test]
+    fn a_forwarded_message_is_never_a_task() {
+        // A forward: a reference of type FORWARD (1) and a message snapshot
+        // (`message` with the documented subset of fields, no author).
+        let forward = with(serde_json::json!({
+            "content": "",
+            "message_reference": {"type": 1, "channel_id": "278325129692446722", "guild_id": "278325129692446720", "message_id": "306588351130107906"},
+            "message_snapshots": [{"message": {
+                "type": 0, "content": "fix the build", "embeds": [], "attachments": [],
+                "timestamp": "2017-07-11T17:27:07.299000+00:00", "edited_timestamp": null,
+                "flags": 0, "mentions": [], "mention_roles": []
+            }}]
+        }));
+        assert!(not_typed_here(&forward));
+        // Either sign alone is enough.
+        let reference_only = with(serde_json::json!({
+            "message_reference": {"type": 1, "channel_id": "278325129692446722", "message_id": "306588351130107906"}
+        }));
+        assert!(not_typed_here(&reference_only));
+    }
+
+    #[test]
+    fn the_intent_follows_only_registrations_in_effect() {
+        use crate::store::Registration;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("example-project")).unwrap();
+        let registration = |id: u64| Registration {
+            channel_id: id,
+            project: root.join("example-project"),
+            executor: ExecutorKind::T3,
+            worktree: None,
+        };
+        let stored = vec![(registration(30), false), (registration(NORMAL), false)];
+        let base = GatewayIntents::GUILDS | GatewayIntents::GUILD_MESSAGES;
+        let flags = |config: &DiscordConfig| -> Vec<bool> {
+            effective_registrations(config, register::load_routes_with_mention(config, &stored))
+                .values()
+                .map(|route| route.require_mention)
+                .collect()
+        };
+        // auto_register removed: the stored mention-free registration is
+        // rejected, so no intent.
+        let config = discord(vec![OWNER]);
+        assert_eq!(intents(&config, &flags(&config)), base);
+        // auto_register present (with require_mention = true): channel 30 is
+        // in effect and mention-free, so the intent is requested.
+        let mut config = discord(vec![OWNER]);
+        config.auto_register = Some(crate::config::AutoRegister {
+            require_mention: true,
+            guild_id: 1,
+            projects_root: root.clone(),
+            executor: ExecutorKind::T3,
+            worktree: None,
+            category_id: None,
+        });
+        assert_eq!(
+            intents(&config, &flags(&config)),
+            base | GatewayIntents::MESSAGE_CONTENT
+        );
+        // Only the stale registration under a config channel (10, which
+        // needs a mention) is mention-free: the config wins, no intent.
+        let only_stale = vec![(registration(NORMAL), false)];
+        let effective = effective_registrations(
+            &config,
+            register::load_routes_with_mention(&config, &only_stale),
+        );
+        assert!(effective.is_empty());
+        assert_eq!(intents(&config, &[]), base);
+    }
+
+    #[test]
+    fn a_registration_notice_says_when_plain_messages_start_working() {
+        let say = || "Registered this channel.".to_string();
+        assert_eq!(registration_notice(say(), true, false), say());
+        assert_eq!(registration_notice(say(), false, true), say());
+        assert_eq!(
+            registration_notice(say(), false, false),
+            format!("{} {AFTER_RESTART_NOTE}", say())
+        );
     }
 
     #[test]

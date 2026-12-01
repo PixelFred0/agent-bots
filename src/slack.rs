@@ -192,6 +192,9 @@ pub enum Ignored {
     NotAllowlisted,
     UnconfiguredChannel,
     Malformed,
+    /// An `app_mention` in a channel with `require_mention = false`: the
+    /// message event for the same message is acted on instead.
+    MentionFreeChannel,
     /// A plain `message` event that is not a task (see
     /// [`conversation::intake`]). Silent: carries no text, is not logged.
     Plain(conversation::Ignore),
@@ -257,6 +260,17 @@ pub fn mention_from(
     if plain {
         return plain_message(callback.team_id, callback.event_id, event, config, bot_user);
     }
+    // A mention-free channel acts on message events only: the same message,
+    // mention included, also arrives as one, so the two never need pairing
+    // up (not even across a restart).
+    if event
+        .channel
+        .as_deref()
+        .and_then(|channel| config.route(channel))
+        .is_some_and(|route| !route.require_mention)
+    {
+        return Err(Ignored::MentionFreeChannel);
+    }
     if event.subtype.is_some() {
         return Err(Ignored::Subtype);
     }
@@ -306,7 +320,8 @@ pub fn mention_from(
 }
 
 /// A `message` event (`message.channels`, `message.groups`): a task only in a
-/// configured channel with `require_mention = false`, from an allowlisted
+/// configured channel with `require_mention = false` (where it is the only
+/// event acted on, mention or not), from an allowlisted
 /// person, with no subtype (joins, edits, deletions, bot and thread-broadcast
 /// messages all carry one), not from a bot or an app, not edited, with text
 /// that is not empty and does not start with `//`. Anything else is dropped
@@ -328,6 +343,10 @@ fn plain_message(
     let Some(route) = config.route(&channel) else {
         return Err(Ignored::UnconfiguredChannel);
     };
+    // Where a mention is needed, `app_mention` is the only event acted on.
+    if route.require_mention {
+        return Err(Ignored::Plain(conversation::Ignore::NoMention));
+    }
     let text = event.text.unwrap_or_default();
     let mentions_bot = text.contains(&format!("<@{bot_user}"));
     let task = task_text(&text, bot_user);
@@ -340,9 +359,7 @@ fn plain_message(
         config.allowed_user_ids.contains(&user),
         from_bot,
         event.subtype.is_none() && event.edited.is_none(),
-        // A mention arrives as an `app_mention` too and is handled from
-        // there; here it only counts as a plain message would.
-        false,
+        mentions_bot,
         &task,
     );
     intake(incoming, Some(route.require_mention)).map_err(Ignored::Plain)?;
@@ -1036,8 +1053,7 @@ impl SocketMode {
     fn dispatch(&self, kind: &str, payload: &Value) {
         match mention_from(kind, payload, &self.config, &self.bot_user) {
             Ok(mention) => {
-                // A mention in a mention-free channel arrives twice: as an
-                // `app_mention` and as a `message`. Both carry its channel and ts.
+                // Slack's own redeliveries: by event id, and by channel and ts.
                 if !first_delivery(&mut self.seen.lock().unwrap(), &mention) {
                     eprintln!("slack: event delivered again, ignored");
                     return;
@@ -1161,8 +1177,13 @@ impl MentionHandler for SlackBot {
         };
         let id = mention.conversation_id();
         let lock = self.locks.for_conversation(PLATFORM, &id);
-        let (_guard, queued) =
-            conversation::lock_or_queue(&lock, || self.say(&mention, QUEUED_NOTE)).await;
+        let Some((_guard, queued)) =
+            conversation::lock_or_queue(&lock, || self.say(&mention, QUEUED_NOTE)).await
+        else {
+            self.say(&mention, &escape(conversation::QUEUE_FULL_NOTE))
+                .await;
+            return;
+        };
         if let Some(ts) = queued {
             conversation::remove_queued_note(
                 PLATFORM,
@@ -1733,7 +1754,6 @@ mod tests {
                 Ignore::NotOrdinary,
             ),
             ("text", json!(""), Ignore::Empty),
-            ("text", json!(format!("<@{BOT}>")), Ignore::Empty),
             ("text", json!("// a note for people"), Ignore::Note),
         ];
         for (key, value, why) in cases {
@@ -1781,39 +1801,51 @@ mod tests {
         let config = mention_free_config();
         let ts = "1700000001.000100";
         let text = format!("<@{BOT}> new fix the build");
-        // Slack sends both: an `app_mention` and a `message`, with different
-        // event ids, for the same channel and ts. Either may come first.
+        // Slack sends both an `app_mention` and a `message` for it. Only the
+        // message event is acted on, so no pairing is needed: a restart
+        // between the two (an empty seen set) still gives one run.
         let mut app_mention = mention_event("new fix the build", ts);
         app_mention["channel"] = json!(FREE);
-        let app_mention = filter(&envelope("E1", "Ev1", app_mention), &config).unwrap();
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", app_mention), &config),
+            Err(Ignored::MentionFreeChannel)
+        );
         let message = filter(
             &envelope("E2", "Ev2", message_event(FREE, &text, ts)),
             &config,
         )
         .unwrap();
-        assert!(app_mention.mentions_bot && message.mentions_bot);
-        for (first, second) in [(&app_mention, &message), (&message, &app_mention)] {
-            let mut seen = SeenEvents::default();
-            assert!(first_delivery(&mut seen, first));
-            assert!(!first_delivery(&mut seen, second));
-            // A redelivery of the first is dropped too.
-            assert!(!first_delivery(&mut seen, first));
-        }
+        assert!(message.mentions_bot);
+        assert_eq!(message.task, "new fix the build");
         // The mention's command words apply: `new <task>` resets.
         assert!(is_reset_for(&message.task, message.mentions_bot));
-        // A different message in the same channel is new.
-        let mut seen = SeenEvents::default();
-        assert!(first_delivery(&mut seen, &message));
-        let next = filter(
-            &envelope(
-                "E3",
-                "Ev3",
-                message_event(FREE, "and the tests", "1700000002.000100"),
-            ),
+        // An empty mention is a mention: it gets the usual refusal later.
+        let empty = filter(
+            &envelope("E3", "Ev3", message_event(FREE, &format!("<@{BOT}>"), ts)),
             &config,
         )
         .unwrap();
-        assert!(first_delivery(&mut seen, &next));
+        assert!(empty.mentions_bot && empty.task.is_empty());
+
+        // A channel that needs a mention: as on main, only `app_mention`.
+        let mention = filter(&envelope("E4", "Ev4", mention_event("fix it", ts)), &config).unwrap();
+        assert_eq!(mention.channel, CHANNEL);
+        assert_eq!(
+            filter(
+                &envelope("E5", "Ev5", message_event(CHANNEL, &text, ts)),
+                &config
+            ),
+            Err(Ignored::Plain(conversation::Ignore::NoMention))
+        );
+
+        // Slack's own redeliveries are still dropped, by event id and by
+        // channel and ts.
+        let mut seen = SeenEvents::default();
+        assert!(first_delivery(&mut seen, &message));
+        assert!(!first_delivery(&mut seen, &message));
+        let mut again = message.clone();
+        again.event_id = "Ev9".into();
+        assert!(!first_delivery(&mut seen, &again));
     }
 
     #[test]

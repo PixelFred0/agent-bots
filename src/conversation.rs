@@ -368,20 +368,70 @@ impl ConversationLocks {
 pub const QUEUED_NOTE: &str =
     "⏳ Queued behind the current run in this conversation; it starts when that one ends.";
 
+/// At most this many messages wait behind a running run in one
+/// conversation; a further one is turned away with [`QUEUE_FULL_NOTE`].
+pub const MAX_WAITING: usize = 10;
+
+/// The reply to a message that found the queue full. Echoes nothing.
+pub const QUEUE_FULL_NOTE: &str = "Not queued: 10 messages are already waiting in this conversation. Send it again once the current run has finished.";
+
+/// Messages waiting per conversation lock, keyed by the lock's address (an
+/// entry exists only while someone waits, so the address cannot be reused
+/// under it).
+static WAITING: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+
+/// One waiting message; leaves the count when dropped, also when the wait is
+/// cancelled.
+struct Waiting(usize);
+
+impl Waiting {
+    fn join(key: usize) -> Option<Self> {
+        let mut waiting = WAITING.lock().unwrap();
+        let count = waiting
+            .get_or_insert_with(HashMap::new)
+            .entry(key)
+            .or_insert(0);
+        if *count >= MAX_WAITING {
+            return None;
+        }
+        *count += 1;
+        Some(Self(key))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut waiting = WAITING.lock().unwrap();
+        if let Some(map) = waiting.as_mut()
+            && let Some(count) = map.get_mut(&self.0)
+        {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.0);
+            }
+        }
+    }
+}
+
 /// Takes the conversation's lock. When another run holds it, `queued` posts
 /// the note first (it returns a handle to remove the note by), then waits.
+/// `None` when [`MAX_WAITING`] messages already wait: nothing is posted, the
+/// caller says [`QUEUE_FULL_NOTE`].
 pub async fn lock_or_queue<N, Fut>(
     lock: &Arc<tokio::sync::Mutex<()>>,
     queued: impl FnOnce() -> Fut,
-) -> (tokio::sync::OwnedMutexGuard<()>, Option<N>)
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, Option<N>)>
 where
     Fut: Future<Output = Option<N>>,
 {
     if let Ok(guard) = lock.clone().try_lock_owned() {
-        return (guard, None);
+        return Some((guard, None));
     }
+    let waiting = Waiting::join(Arc::as_ptr(lock) as usize)?;
     let note = queued().await;
-    (lock.clone().lock_owned().await, note)
+    let guard = lock.clone().lock_owned().await;
+    drop(waiting);
+    Some((guard, note))
 }
 
 /// What the queued note becomes when it cannot be deleted.
@@ -538,7 +588,9 @@ mod tests {
     async fn a_busy_conversation_posts_the_queued_note_before_waiting() {
         let lock = Arc::new(tokio::sync::Mutex::new(()));
         // Free: no note.
-        let (guard, note) = lock_or_queue(&lock, || async { Some("note") }).await;
+        let (guard, note) = lock_or_queue(&lock, || async { Some("note") })
+            .await
+            .unwrap();
         assert_eq!(note, None);
         // Busy: the note is posted while the first run still holds the lock.
         let posted = Arc::new(Mutex::new(Vec::new()));
@@ -549,7 +601,8 @@ mod tests {
                     posted.lock().unwrap().push(QUEUED_NOTE);
                     Some("note-id")
                 })
-                .await;
+                .await
+                .unwrap();
                 note
             })
         };
@@ -559,6 +612,61 @@ mod tests {
         assert!(!waiting.is_finished(), "waits for the running run");
         drop(guard);
         assert_eq!(waiting.await.unwrap(), Some("note-id"));
+    }
+
+    #[tokio::test]
+    async fn at_most_ten_messages_wait_and_the_eleventh_is_turned_away() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (running, _) = lock_or_queue(&lock, || async { None::<()> }).await.unwrap();
+        let mut waiters = Vec::new();
+        for _ in 0..MAX_WAITING {
+            let lock = lock.clone();
+            waiters.push(tokio::spawn(async move {
+                lock_or_queue(&lock, || async { Some(()) }).await.is_some()
+            }));
+        }
+        // Let all ten reach the wait.
+        while WAITING
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|map| map.get(&(Arc::as_ptr(&lock) as usize)).copied())
+            != Some(MAX_WAITING)
+        {
+            tokio::task::yield_now().await;
+        }
+        let posted = Arc::new(Mutex::new(false));
+        let flag = posted.clone();
+        let turned_away = lock_or_queue(&lock, || async move {
+            *flag.lock().unwrap() = true;
+            Some(())
+        })
+        .await;
+        assert!(turned_away.is_none());
+        assert!(
+            !*posted.lock().unwrap(),
+            "no queued note for a refused message"
+        );
+        assert!(QUEUE_FULL_NOTE.contains(&MAX_WAITING.to_string()));
+        // Once the run ends, the ten run one after another and the count
+        // goes back to nothing.
+        drop(running);
+        for waiter in waiters {
+            assert!(waiter.await.unwrap());
+        }
+        assert!(
+            WAITING
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_none_or(|map| !map.contains_key(&(Arc::as_ptr(&lock) as usize)))
+        );
+        // Room again.
+        assert!(
+            lock_or_queue(&lock, || async { None::<()> })
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

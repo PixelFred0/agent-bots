@@ -620,6 +620,14 @@ fn validate_slack(slack: &mut SlackConfig, at: &Locator) -> anyhow::Result<()> {
             at.at("slack", None, "team_id")
         );
     }
+    // With plain messages as tasks, channel and user ids alone are too
+    // loose across workspaces.
+    if slack.team_id.is_none() && slack.channels.iter().any(|c| !c.require_mention) {
+        bail!(
+            "{} must be set when a Slack channel has `require_mention = false`",
+            at.at("slack", None, "team_id")
+        );
+    }
     let mut seen = HashSet::new();
     for (i, route) in slack.channels.iter_mut().enumerate() {
         let here = |key: &str| at.at("slack.channels", Some(i), key);
@@ -1314,7 +1322,7 @@ model = "sonnet"
         assert!(!off.require_mention);
 
         let slack = with_slack(&format!(
-            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\n{}{}",
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\nteam_id = \"T0EXAMPLE01\"\n{}{}",
             slack_channel("C0EXAMPLE01", ""),
             slack_channel("C0EXAMPLE02", "require_mention = false")
         ));
@@ -1332,6 +1340,32 @@ model = "sonnet"
         assert!(err.contains("require_mention"), "{err}");
         assert!(err.contains("`true` or `false`"), "{err}");
         assert!(!err.contains("s3cret"), "{err}");
+    }
+
+    #[test]
+    fn a_mention_free_slack_channel_needs_the_workspace_id() {
+        let channels = format!(
+            "{}{}",
+            slack_channel("C0EXAMPLE01", ""),
+            slack_channel("C0EXAMPLE02", "require_mention = false")
+        );
+        let without = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\n{channels}"
+        ));
+        let err = Config::parse(&without).unwrap_err().to_string();
+        assert!(err.contains("team_id"), "{err}");
+        assert!(err.contains("require_mention = false"), "{err}");
+        assert!(!err.contains("C0EXAMPLE02"), "{err}");
+        let with = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\nteam_id = \"T0EXAMPLE01\"\n{channels}"
+        ));
+        assert!(Config::parse(&with).is_ok());
+        // Channels that all need a mention do not need it.
+        let mentions_only = with_slack(&format!(
+            "[slack]\nallowed_user_ids = [\"U0EXAMPLE01\"]\n{}",
+            slack_channel("C0EXAMPLE01", "")
+        ));
+        assert!(Config::parse(&mentions_only).is_ok());
     }
 
     #[test]
