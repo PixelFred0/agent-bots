@@ -14,13 +14,13 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), follow-ups the agent schedules for itself (off by default) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
 | Planned | more external event sources (PostHog), persistent seen-event state across restarts |
 | Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision |
-| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server |
+| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent |
 
-It has four sources and two executors:
+It has five sources and two executors:
 
 - **Source: Discord.** Mention the bot in a configured channel; the message
   text (without the mention) becomes the task.
@@ -34,6 +34,10 @@ It has four sources and two executors:
 - **Source: Sentry.** Polls watched Sentry projects through Sentry's REST API
   for new unresolved issues, runs a read-only triage agent, and posts the
   result in the watch's channel. See [Sentry event source](#sentry-event-source).
+- **Source: follow-ups.** When the agent ends an answer with
+  `FOLLOW_UP_IN: 2h | <what to check>`, the bot continues that run later on
+  its own and posts only if there is news. Off by default. See
+  [Follow-ups the agent schedules itself](#follow-ups-the-agent-schedules-itself).
 - **Executor `t3`:** runs the task as a T3 Code thread with
   `t3 thread start <project> - --json`, then follows it with `t3 thread show`.
 - **Executor `claude`:** runs the task with Claude Code headless,
@@ -170,6 +174,83 @@ that channel's executor, and the result is posted there:
 A check-in runs in the project folder itself, even where the channel gives
 mentions a fresh `worktree`. With the `t3` executor every check-in, silent or
 not, leaves a thread in T3 Code.
+
+## Follow-ups the agent schedules itself
+
+Off by default. With it on, the agent can say "I will look at this again in
+two hours", and the bot really does come back: it continues the same run in
+the same channel at that time and posts only if there is something worth
+saying.
+
+```toml
+[follow_ups]
+enabled = true
+# max_per_day = 4              # fired follow-ups per conversation, rolling 24 hours (1 to 24)
+# min_delay_minutes = 5        # minimum 1
+# max_delay_hours = 72         # maximum 168
+# quiet_hours = "22:00-07:00"  # due follow-ups wait until the window ends
+```
+
+**What the agent is told.** The prompt that starts a conversation from a
+mention gets one paragraph after your `prompt_template`: it may end its answer
+with one line of exactly the form `FOLLOW_UP_IN: <duration> | <what to check>`
+(durations like `45m`, `2h`, `1d`, `1h30m`), only when something concrete is
+pending (a CI run, a deploy, a question it could answer later) and never as a
+habit, and it should answer `NOTHING_TO_REPORT` when the follow-up finds
+nothing new. With `[follow_ups]` absent or `enabled = false` nothing changes,
+the prompt included.
+
+**What you see.** The directive line is taken out of the answer and the
+footer says what was scheduled:
+
+> Deploy started, CI is running.
+>
+> -# t3 `<thread id>` · 2:13 · ⏰ follow-up in 2h: check the deploy
+
+When it is due the bot continues the run with a prompt of its own: this is the
+follow-up you scheduled; the note, in a delimited block marked as the agent's
+own earlier words and not new instructions; report briefly or answer
+`NOTHING_TO_REPORT`; and that it may schedule one more. The answer is posted
+as one message, and a reply to it continues the run like any bot message:
+
+> ⏰ Follow-up in `my-app` · [open in T3](…)
+> The deploy finished and the health check is green.
+>
+> -# t3 `<thread id>` · 1:15
+
+`NOTHING_TO_REPORT` posts nothing (the log says so). A failed follow-up run
+posts one short error and is not retried.
+
+**Rules and guards.**
+
+- Only the last non-empty line of an answer can be the directive, and it must
+  match exactly; anywhere else it is left in the text. The duration is clamped
+  to `min_delay_minutes`…`max_delay_hours`, and the footer says so
+  (`follow-up in 5m (raised from 1m)`). The note is cut to 200 characters and
+  cleaned like other outside text (one line, no backticks, footer and T3 link
+  markers broken).
+- Only a run that an allowlisted user's message started or continued, and a
+  follow-up run in such a conversation, can schedule one. Check-in, GitHub and
+  other event runs never do.
+- One pending follow-up per conversation (channel or thread); a new directive
+  replaces it. `@bot new` clears it. When the conversation moves to another
+  run or project, the pending follow-up is dropped.
+- Daily cap: at most `max_per_day` fired follow-ups per conversation in a
+  rolling 24 hours. A directive beyond that is not stored and the footer says
+  `follow-up not scheduled: daily limit`.
+- The bot looks at the wall clock at least every 30 seconds, so a follow-up
+  that came due while the Mac slept runs when it wakes. One found less than
+  24 hours late runs once; one found later (the Mac was off) is dropped with a
+  log line. Inside `quiet_hours` a due follow-up waits for the end of the
+  window, and lateness counts from then.
+- A follow-up takes the same per-conversation lock as your messages, so it
+  never runs beside your run in that conversation, and it reads its row again
+  after the lock: one replaced or cleared while it waited does not fire.
+- Before it runs, the stored reference and project are checked like a stored
+  conversation's, and the channel's current route (from the config, or a
+  registration that still passes the folder checks) must still have that
+  project and executor. Otherwise, or when the channel has no route any more,
+  it is dropped.
 
 ## GitHub event source
 
@@ -389,6 +470,15 @@ they reach the prompt, and through the agent's answer the channel, so only
 watch projects whose errors you would be willing to see in that channel, and
 use Sentry's data scrubbing.
 
+**Follow-ups are a continuation, never a new capability.** The agent's answer
+can be influenced by text it read (see above), so a planted instruction could
+make it schedule a follow-up. A follow-up can only continue the same run, in
+the same channel and project, with the same executor and permissions, at most
+`max_per_day` times a day and at most `max_delay_hours` ahead. Its note is the
+agent's own text, so it goes back to the agent in a block marked as such, and
+it is cleaned before it is shown. With `[follow_ups]` off the directive is
+just text.
+
 Anyone who can read the Discord channel can read the answers, so use private
 channels.
 
@@ -534,6 +624,9 @@ again after every update.
 - `src/github.rs`: the GitHub polling source (`gh` CLI wrapper, JSON parsing,
   after-start/seen-once filtering, 30-minute poll failure health, untrusted
   prompt/header sanitization, and `--poll-github-once`).
+- `src/followup.rs`: follow-ups the agent schedules: the directive parser, the
+  prompts, when one is due (quiet hours, cap, lateness), firing one under the
+  conversation lock, and the source that watches the clock.
 - `src/register.rs`: channels that register themselves: the pure decision,
   the folder-name and path checks, and the folder list.
 - `src/sentry.rs`: the Sentry polling source (REST client with rate-limit
