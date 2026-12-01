@@ -2332,4 +2332,19 @@ exit 1
         assert_eq!(EventKey::from_stored("ci:7:x"), None);
         assert_eq!(EventKey::from_stored("issue:9:2"), None);
     }
+
+    #[tokio::test]
+    async fn without_a_store_a_watch_keeps_its_state_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("state");
+        std::fs::write(&blocker, "not a folder").unwrap();
+        let store = Arc::new(Store::open_or_unavailable(&blocker.join("state.db")));
+        let watch = WatchStore::new(store, "github", "owner/name".into(), "test".into());
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        let mut state = WatchState::start(Some(watch), 5, t0).await;
+        let failed = attempt_json(1, at(1), at(4));
+        assert_eq!(poll_runs_at(&mut state, failed, at(5)).await, 1);
+        assert_eq!(poll_runs_at(&mut state, failed, at(6)).await, 0, "once");
+    }
 }

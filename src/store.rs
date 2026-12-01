@@ -1,6 +1,8 @@
 //! Versioned local state. Call from blocking workers in async sources.
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -140,9 +142,97 @@ fn parse_executor(kind: &str) -> anyhow::Result<ExecutorKind> {
     })
 }
 
-pub struct Store(Mutex<Connection>);
+/// The SQLite state. It can also be *unavailable*: the file could not be
+/// opened at startup. Then every call fails with [`UNAVAILABLE`], callers
+/// that can work without it check [`Store::is_open`] first, and
+/// [`Store::try_reopen`] (every [`REOPEN_EVERY`] in the daemon) opens it in
+/// place, so everything sharing this store has it back without a restart.
+pub struct Store {
+    connection: Mutex<Option<Connection>>,
+    /// Where to reopen an unavailable store.
+    path: Option<PathBuf>,
+}
+
+/// The error of every call while the store is unavailable.
+pub const UNAVAILABLE: &str = "the state store is not open";
+
+/// How often the daemon tries to open a store that could not be opened.
+pub const REOPEN_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// A locked, open connection.
+struct Open<'a>(MutexGuard<'a, Option<Connection>>);
+
+impl Deref for Open<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.0.as_ref().expect("checked when locked")
+    }
+}
+
+impl DerefMut for Open<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0.as_mut().expect("checked when locked")
+    }
+}
 
 impl Store {
+    /// Opens the store at `path`, or, when that fails, logs one error that
+    /// names the path and the reason and returns an unavailable store.
+    pub fn open_or_unavailable(path: &Path) -> Self {
+        match Self::open(path) {
+            Ok(store) => store,
+            Err(err) => {
+                eprintln!(
+                    "error: cannot open the state store at {}: {err:#}. Running without it: \
+                     conversation memory (every mention starts a fresh run; replying to an \
+                     answer still continues its run), auto-registration, follow-ups and the \
+                     saved state of GitHub and Sentry watches (kept in memory for now) are off \
+                     until it opens. Retrying every {} minutes.",
+                    path.display(),
+                    REOPEN_EVERY.as_secs() / 60
+                );
+                Self {
+                    connection: Mutex::new(None),
+                    path: Some(path.to_path_buf()),
+                }
+            }
+        }
+    }
+
+    /// Whether the store is open; `false` only for an unavailable one.
+    pub fn is_open(&self) -> bool {
+        self.connection.lock().is_ok_and(|c| c.is_some())
+    }
+
+    /// Opens an unavailable store at its path; returns whether it is open
+    /// now. Logs once when it opens. Blocking.
+    pub fn try_reopen(&self) -> bool {
+        if self.is_open() {
+            return true;
+        }
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let Ok(opened) = Self::open(path) else {
+            return false;
+        };
+        let Some(connection) = opened.connection.into_inner().ok().flatten() else {
+            return false;
+        };
+        let Ok(mut slot) = self.connection.lock() else {
+            return false;
+        };
+        if slot.is_none() {
+            *slot = Some(connection);
+            eprintln!(
+                "store: opened the state store at {}; conversation memory, \
+                 auto-registration, follow-ups and saved event state are on again",
+                path.display()
+            );
+        }
+        true
+    }
+
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         let parent = path
@@ -183,7 +273,10 @@ impl Store {
 
     fn from_connection(mut connection: Connection) -> anyhow::Result<Self> {
         migrate(&mut connection)?;
-        Ok(Self(Mutex::new(connection)))
+        Ok(Self {
+            connection: Mutex::new(Some(connection)),
+            path: None,
+        })
     }
 
     /// The stored run of a conversation, if it was started in `project`. A run
@@ -563,10 +656,15 @@ impl Store {
         self.lock().unwrap().execute(sql, params![value]).unwrap();
     }
 
-    fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
-        self.0
+    fn lock(&self) -> anyhow::Result<Open<'_>> {
+        let guard = self
+            .connection
             .lock()
-            .map_err(|_| anyhow::anyhow!("store lock poisoned"))
+            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
+        if guard.is_none() {
+            bail!(UNAVAILABLE);
+        }
+        Ok(Open(guard))
     }
 
     /// Every registered channel of `platform`.
@@ -829,7 +927,6 @@ mod tests {
             );
         }
         store
-            .0
             .lock()
             .unwrap()
             .execute(
@@ -1186,5 +1283,35 @@ mod tests {
             .execute_batch("PRAGMA user_version = 5;")
             .unwrap();
         assert!(Store::from_connection(connection).is_err());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_opened_refuses_every_call_until_it_reopens() {
+        let temp = tempfile::tempdir().unwrap();
+        let blocker = temp.path().join("state");
+        std::fs::write(&blocker, "not a folder").unwrap();
+        let store = Store::open_or_unavailable(&blocker.join("state.db"));
+        assert!(!store.is_open());
+        let err = store
+            .conversation("discord", "123", P.as_ref())
+            .unwrap_err();
+        assert_eq!(err.to_string(), UNAVAILABLE);
+        assert!(store.registrations("discord").is_err());
+        // Still unusable: the retry fails quietly.
+        assert!(!store.try_reopen());
+
+        std::fs::remove_file(&blocker).unwrap();
+        assert!(store.try_reopen());
+        assert!(store.is_open());
+        store
+            .set_conversation("discord", "123", &run(), P.as_ref())
+            .unwrap();
+        drop(store);
+        // It is the file at the configured path.
+        let store = Store::open(&blocker.join("state.db")).unwrap();
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            Some(run())
+        );
     }
 }

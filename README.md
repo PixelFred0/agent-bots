@@ -116,6 +116,18 @@ channels (channel ID, project path, executor, worktree) and pending
 registration questions. It does not store message text. Deleting a conversation with `new` does not delete the agent's
 underlying thread or session.
 
+**A store that cannot be opened** (a folder in the way, a full disk, a broken
+file) does not stop the daemon. It logs one error naming the path and the
+reason and keeps running without it: scheduled check-ins still run and post;
+conversation memory is off, so every mention starts a fresh run and the
+answer's last line says `conversation memory is unavailable` (replying to an
+answer still continues the run it names, as before the store existed);
+channels do not register themselves; follow-ups are neither scheduled nor
+fired; GitHub and Sentry watches keep their seen events and run count in
+memory for this process. The daemon tries to open the store again every five
+minutes and, once it opens, all of these are on again without a restart (the
+watches then save what they see from that point on).
+
 ## Channels that register themselves
 
 With an optional `[discord.auto_register]` table, a new text channel needs no
@@ -494,7 +506,9 @@ has looked (its cutoff, the start of its last successful poll).
   at startup and then at most once an hour, from the file and from memory.
 - **A store that fails** (a full disk, a locked file) is logged and does not
   stop the watch: the event still runs once in this process, it is just not
-  remembered across the next restart.
+  remembered across the next restart. A store that could not be opened at all
+  is logged once at startup (see **Local state** above); the watches run on
+  in-memory state until it opens.
 - **Clocks.** The cutoff is this Mac's clock, compared with the creation times
   in GitHub's and Sentry's responses. If this Mac's clock runs ahead of the
   provider's by more than the ten-minute overlap, events from just before a

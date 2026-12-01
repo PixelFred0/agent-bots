@@ -525,7 +525,9 @@ fn from_millis(ms: i64) -> Option<DateTime<Utc>> {
 
 /// One watch's rows in the store. Every call runs on a blocking worker, and a
 /// failure is logged, never returned: the in-memory state stays the working
-/// copy and the source keeps going.
+/// copy and the source keeps going. While the store is not open (it could
+/// not be opened at startup, which was logged once) calls do nothing, so the
+/// watch runs on its in-memory state; once it opens, they write again.
 #[derive(Clone)]
 pub struct WatchStore {
     store: Arc<Store>,
@@ -550,6 +552,9 @@ impl WatchStore {
         what: &str,
         work: impl FnOnce(&Store, &'static str, &str) -> anyhow::Result<T> + Send + 'static,
     ) -> Option<T> {
+        if !self.store.is_open() {
+            return None;
+        }
         let store = self.store.clone();
         let (source, watch) = (self.source, self.watch.clone());
         let result = tokio::task::spawn_blocking(move || work(&store, source, &watch))
