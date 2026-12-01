@@ -7,6 +7,7 @@ mod discord;
 mod executor;
 mod schedule;
 mod source;
+mod store;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -86,7 +87,10 @@ async fn main() -> anyhow::Result<()> {
             executors.clone(),
         )));
     }
-    sources.push(Box::new(DiscordSource::new(token, config, executors)));
+    let store = Arc::new(store::Store::open(&config.state_path)?);
+    sources.push(Box::new(DiscordSource::new(
+        token, config, executors, store,
+    )));
 
     // Sources run side by side; the first one to stop takes the bot down, and
     // whatever supervises it (launchd) starts it again.

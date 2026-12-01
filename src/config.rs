@@ -17,6 +17,8 @@ pub const TASK_PLACEHOLDER: &str = "{task}";
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default = "default_state_path")]
+    pub state_path: PathBuf,
     /// Wrapped around the user's text; must contain `{task}`.
     pub prompt_template: String,
     pub discord: DiscordConfig,
@@ -50,12 +52,26 @@ impl DiscordConfig {
 #[serde(deny_unknown_fields)]
 pub struct ChannelRoute {
     pub channel_id: u64,
+    #[serde(default)]
+    pub conversation: ConversationMode,
     /// Project folder the agent works in. `~/` is expanded.
     pub project: PathBuf,
     pub executor: ExecutorKind,
     /// t3 only: run in a new git worktree based on this branch, tag or commit.
     #[serde(default)]
     pub worktree: Option<String>,
+}
+
+fn default_state_path() -> PathBuf {
+    "~/Library/Application Support/agent-bots/state.db".into()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationMode {
+    #[default]
+    Continue,
+    Fresh,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -195,6 +211,7 @@ impl Config {
     /// Parses and validates. Project paths are expanded and must be existing folders.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut config: Config = toml::from_str(text)?;
+        config.state_path = expand_home(&config.state_path)?;
 
         if !config.prompt_template.contains(TASK_PLACEHOLDER) {
             bail!("prompt_template must contain {TASK_PLACEHOLDER}");
@@ -323,6 +340,29 @@ model = "sonnet"
         let config = Config::parse(&text).unwrap();
         assert!(!config.discord.channels.is_empty());
         assert!(!config.schedules.is_empty());
+    }
+
+    #[test]
+    fn conversation_defaults_and_invalid_modes() {
+        let config = Config::parse(&sample()).unwrap();
+        assert_eq!(
+            config.discord.channels[0].conversation,
+            ConversationMode::Continue
+        );
+        assert!(
+            config
+                .state_path
+                .ends_with("Library/Application Support/agent-bots/state.db")
+        );
+        let text = sample().replace(
+            "channel_id = 1001",
+            "channel_id = 1001\nconversation = \"fresh\"",
+        );
+        assert_eq!(
+            Config::parse(&text).unwrap().discord.channels[0].conversation,
+            ConversationMode::Fresh
+        );
+        assert!(Config::parse(&text.replace("\"fresh\"", "\"unknown\"")).is_err());
     }
 
     #[test]

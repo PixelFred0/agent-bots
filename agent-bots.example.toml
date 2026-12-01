@@ -10,17 +10,20 @@ Request:
 {task}
 """
 
+# state_path = "~/Library/Application Support/agent-bots/state.db"
+
 [discord]
 # Discord user IDs (Developer Mode > right-click user > Copy User ID).
 # Only these users can start runs. An empty list means nobody.
 allowed_user_ids = [123456789012345678]
 
-# One block per channel. Messages in any other channel are ignored.
+# One block per channel; its threads and forum posts inherit the route.
 [[discord.channels]]
 channel_id = 234567890123456789
 project = "~/software-projects/agent-bots"
 executor = "t3"            # "t3" or "claude"
 # worktree = "main"        # t3 only: run in a fresh git worktree based on this ref
+# conversation = "continue" # default: reuse this conversation’s run; or "fresh"
 
 [[discord.channels]]
 channel_id = 345678901234567890

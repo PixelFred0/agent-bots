@@ -14,10 +14,11 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord mentions start runs, live status message, follow-ups by reply, scheduled check-ins (the bot messages first) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, scheduled check-ins |
 | Tested on | macOS only, with T3 Code and Claude Code installed |
 | Planned | webhook sources (GitHub CI, Sentry) |
-| Not covered live yet | splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins |
+| Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision |
+| Not covered live yet | conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins |
 
 It has two sources and two executors:
 
@@ -47,15 +48,36 @@ duration, T3 link when available, and T3 thread id or Claude session id when
 known. If deleting the status fails, it is updated to its final state instead;
 the answer is still sent.
 
-**Follow-ups:** reply to the bot's status message or to the end of its answer
-(Discord's *Reply*, with the ping left **on**), and your text goes into the same
-T3 thread (`t3 thread send`) or Claude session (`claude --resume`) instead of
-starting a new run. It gets its own live status message. The bot reads the
-thread or session id from the message you reply to, so follow-ups keep working
-after a restart. A follow-up is sent as you wrote it, without the prompt
-template. If the T3 thread is still busy, T3 queues the message as its next turn
-and the bot says so. With the reply ping turned off, Discord doesn't deliver
-the text to the bot and it does nothing.
+**Conversations:** each configured text channel is one continuing conversation.
+A thread or forum post under a configured channel is its own conversation,
+using its parent's project, executor and initial worktree setting. The first
+mention starts a run; later mentions continue that T3 thread or Claude session,
+without the prompt template or a new worktree. The allowlist and mention rule
+apply to threads and forum posts too.
+
+Send `@bot new <task>` to forget the current run and start a fresh one.
+The first word `new` is case-insensitive; `@bot new` alone just forgets it.
+Set `conversation = "fresh"` on a channel to make each mention start a new
+run instead. The default is `conversation = "continue"`; threads inherit it.
+
+A Discord **Reply** to the bot's status message, final answer chunk, or a
+scheduled check-in continues the run named there and makes it the conversation's
+current run. Leave the reply ping **on** so Discord delivers the text.
+A reply naming a different executor is refused. If a stored run has disappeared
+or continuation fails, the bot keeps the reference and asks you to send
+`@bot new <task>`.
+
+Messages in one conversation are handled in sequence, including in fresh mode.
+Different conversations can run in parallel.
+
+**Local state:** conversation references are saved in SQLite at
+`~/Library/Application Support/agent-bots/state.db`, so they survive restarts.
+Override it with the top-level `state_path` config key; `~` is expanded.
+The daemon creates the containing folder with mode 0700 and the file with mode
+0600 at startup. The versioned schema currently stores the platform,
+conversation ID, executor, reference and last update time. It does not store
+message text. Deleting a conversation with `new` does not delete the agent's
+underlying thread or session.
 
 ## Scheduled check-ins
 
@@ -102,9 +124,9 @@ as your user.
 
 - The bot acts only on messages that **@mention it**, from a user in
   `discord.allowed_user_ids`, in a channel listed under `discord.channels`.
-  Everything else is ignored without a reply. **An empty allowlist means
-  nobody.** Messages from bots are always ignored, and messages in a thread
-  under a configured channel are ignored too (a thread has its own channel ID).
+  Threads and forum posts inherit their configured parent’s route. Everything
+  else is ignored without a reply. **An empty allowlist means nobody.**
+  Messages from bots are always ignored.
 - The task reaches `t3` / `claude` on stdin. No shell is involved, so shell
   metacharacters in a message are just text.
 - Replies are sent with all pings disabled, so agent output cannot ping
@@ -222,6 +244,7 @@ channel_id = 234567890123456789
 project = "~/software-projects/agent-bots"
 executor = "t3"                                   # or "claude"
 # worktree = "main"                               # t3 only: fresh git worktree from this ref
+# conversation = "continue"                       # default; or "fresh"
 
 [[schedules]]                                     # optional, any number
 name = "morning-check"
@@ -267,9 +290,9 @@ the project must be a T3 Code project. Then in a configured channel:
 
 > @agent-bots fix the failing test in src/config.rs
 
-Each mention starts its own run; several can run at once. Two runs in the same
-project folder can step on each other, so for busy channels give the `t3`
-route a `worktree`.
+Each channel continues its current run by default. Different conversations
+can run at once and may share a project folder; give the `t3` route a
+`worktree` to isolate the initial runs.
 
 After `timeout_secs` the bot gives up on a run. A `claude` run is killed. A
 `t3` run is not: the `t3` CLI has no cancel command, so the bot only stops
@@ -304,6 +327,7 @@ again after every update.
   It posts through its own Discord REST client, so it does not depend on the
   gateway connection of the Discord source.
 - `src/config.rs`: the TOML config.
+- `src/store.rs`: SQLite state and versioned migrations.
 
 A webhook source (Sentry, GitHub, PostHog) is a new `Source` implementation
 plus a config section for its routes; the executors don't change. Its event

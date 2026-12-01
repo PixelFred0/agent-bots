@@ -755,6 +755,7 @@ mod tests {
     fn route() -> ChannelRoute {
         ChannelRoute {
             channel_id: 1,
+            conversation: crate::config::ConversationMode::Continue,
             project: PathBuf::from("/code/my-app"),
             executor: ExecutorKind::T3,
             worktree: Some("main".into()),
