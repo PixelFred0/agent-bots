@@ -153,7 +153,8 @@ forum, that has no route, the bot looks for a folder directly under
 `projects_root` named exactly like the channel (the forum, not the post). If
 there is one, it registers the channel, says so in one line, and handles the
 message as the first one of the channel's conversation. If not, it starts nothing and asks once, listing the folders it
-would accept (hidden folders never, at most 20). Answer by mentioning it with one word:
+would accept (hidden folders never, at most 20). Answer by mentioning it with
+one word:
 
 - `use <folder>`: map this channel to an existing folder under the root.
 - `create`: create an empty folder named like the channel (mode 0755, nothing
@@ -778,13 +779,14 @@ at least one route is mention-free: a configured forum with `require_mention`
 unset, or a channel, `[discord.auto_register]`, or a stored registration with
 `require_mention = false`. To know which configured channels are forums, the
 bot asks Discord once per channel with `require_mention` unset (one HTTP
-request each, at most 10 seconds each and 30 seconds for all) before it
-connects. A configured forum post (a thread in a forum) counts as a forum.
-When a lookup fails or times out, the channel counts as a text channel (a
-mention needed, no intent) and the bot logs one line; it asks again every five
-minutes until Discord answers. A forum found that way takes mentions at once;
-plain messages need the intent, so without it the bot logs one line asking for
-a restart. While the state store is not open at startup, stored registrations
+request each, at most 10 seconds per request and 30 seconds for all) before it
+connects. A configured forum post (a thread in a forum) counts as a forum; it
+takes two requests, the post and its parent. When a lookup fails or times out,
+the channel counts as a text channel (a mention needed, no intent) and the bot
+logs one line at startup; it asks again every five minutes until Discord
+answers, without logging those retries. A forum found that way takes mentions
+at once; plain messages need the intent, so without it the bot logs one line
+asking for a restart. While the state store is not open at startup, stored registrations
 do not count toward the intent (logged once); restart once the store opens.
 
 1. <https://discord.com/developers/applications> → your application → **Bot**.

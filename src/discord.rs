@@ -1427,6 +1427,35 @@ pub async fn post(http: &Http, channel_id: u64, source: &str, text: &str) -> any
     post_with(http, channel_id, source, text).await
 }
 
+/// Posts several already rendered messages, in order, as one
+/// conversation: when the first opens a post in a forum, the rest follow in
+/// that post. Returns each failure; the rest are still tried.
+pub async fn post_texts(
+    http: &Http,
+    channel_id: u64,
+    source: &str,
+    texts: &[String],
+) -> Vec<anyhow::Error> {
+    post_texts_with(http, channel_id, source, texts).await
+}
+
+async fn post_texts_with(
+    rest: &dyn DiscordRest,
+    channel_id: u64,
+    source: &str,
+    texts: &[String],
+) -> Vec<anyhow::Error> {
+    let mut target = channel_id;
+    let mut errors = Vec::new();
+    for text in texts {
+        match post_with(rest, target, source, text).await {
+            Ok(went) => target = went,
+            Err(err) => errors.push(err),
+        }
+    }
+    errors
+}
+
 /// Discord's limit on a thread's name.
 const POST_TITLE_LIMIT: usize = 100;
 
@@ -1448,12 +1477,22 @@ async fn post_with(
     source: &str,
     text: &str,
 ) -> anyhow::Result<u64> {
+    post_with_timeout(rest, channel_id, source, text, KIND_LOOKUP_TIMEOUT).await
+}
+
+async fn post_with_timeout(
+    rest: &dyn DiscordRest,
+    channel_id: u64,
+    source: &str,
+    text: &str,
+    lookup_timeout: Duration,
+) -> anyhow::Result<u64> {
     let mut chunks = split_message(text, MESSAGE_LIMIT).into_iter();
-    // A failed lookup posts as before: the send then says what is wrong.
-    let forum = rest
-        .channel(channel_id)
+    // A failed or stalled lookup posts as before: the send then says what
+    // is wrong.
+    let forum = tokio::time::timeout(lookup_timeout, rest.channel(channel_id))
         .await
-        .is_ok_and(|info| info.kind == ChannelType::Forum);
+        .is_ok_and(|info| info.is_ok_and(|info| info.kind == ChannelType::Forum));
     let target = match chunks.next() {
         Some(first) if forum => {
             rest.start_forum_post(channel_id, post_title(source), first)
@@ -3920,6 +3959,36 @@ mod rest_tests {
         assert_eq!(
             rest.sent.lock().unwrap().clone(),
             vec![(FAILING, "hi".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_kind_lookup_before_a_post_falls_back_to_a_send() {
+        let rest = discord_like();
+        let started = std::time::Instant::now();
+        post_with_timeout(&rest, STALLED, "x", "hi", SHORT)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            rest.sent.lock().unwrap().clone(),
+            vec![(STALLED, "hi".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn later_messages_follow_the_first_into_the_post_it_opened() {
+        let rest = discord_like();
+        let texts = ["first".to_string(), "second".to_string()];
+        assert!(
+            post_texts_with(&rest, FORUM, "follow-up", &texts)
+                .await
+                .is_empty()
+        );
+        assert_eq!(rest.posts.lock().unwrap().len(), 1, "one post, not two");
+        assert_eq!(
+            rest.sent.lock().unwrap().clone(),
+            vec![(999, "second".to_string())]
         );
     }
 

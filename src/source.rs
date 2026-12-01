@@ -553,28 +553,28 @@ impl ProactiveRunner {
     /// Posts already rendered messages, in order, in one conversation; each
     /// failure is logged and the rest are still tried.
     pub async fn post_texts(&self, place: &Place, label: &str, texts: &[String]) {
-        // A message posted into a forum opens a post; the rest follow there.
-        let mut discord_target = None;
-        for text in texts {
-            let result = match place {
-                Place::Discord(channel) => {
-                    let channel = discord_target.unwrap_or(*channel);
-                    discord::post(&self.http, channel, label, text)
-                        .await
-                        .map(|target| discord_target = Some(target))
+        let (channel, thread_ts) = match place {
+            Place::Discord(channel) => {
+                // A message posted into a forum opens a post; the rest follow there.
+                for err in discord::post_texts(&self.http, *channel, label, texts).await {
+                    eprintln!("{label}: could not post: {err:#}");
                 }
-                Place::Slack { channel, thread_ts } => match &self.slack {
-                    Some(api) => api
-                        .post(slack::message_body(
-                            channel,
-                            text,
-                            thread_ts.as_deref(),
-                            None,
-                        ))
-                        .await
-                        .map(drop),
-                    None => Err(anyhow::anyhow!("[slack] is not set up")),
-                },
+                return;
+            }
+            Place::Slack { channel, thread_ts } => (channel, thread_ts),
+        };
+        for text in texts {
+            let result = match &self.slack {
+                Some(api) => api
+                    .post(slack::message_body(
+                        channel,
+                        text,
+                        thread_ts.as_deref(),
+                        None,
+                    ))
+                    .await
+                    .map(drop),
+                None => Err(anyhow::anyhow!("[slack] is not set up")),
             };
             if let Err(err) = result {
                 eprintln!("{label}: could not post: {err:#}");
