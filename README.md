@@ -152,9 +152,9 @@ When an allowed user mentions the bot in a text channel, or in a post of a
 forum, that has no route, the bot looks for a folder directly under
 `projects_root` named exactly like the channel (the forum, not the post). If
 there is one, it registers the channel, says so in one line, and handles the
-message as the first one of the channel's conversation. If not, it starts nothing and asks once, listing the folders it
-would accept (hidden folders never, at most 20). Answer by mentioning it with
-one word:
+message as the first one of the channel's conversation. If not, it starts
+nothing and asks once, listing the folders it would accept (hidden folders
+never, at most 20). Answer by mentioning it with one word:
 
 - `use <folder>`: map this channel to an existing folder under the root.
 - `create`: create an empty folder named like the channel (mode 0755, nothing
@@ -786,8 +786,9 @@ the channel counts as a text channel (a mention needed, no intent) and the bot
 logs one line at startup; it asks again every five minutes until Discord
 answers, without logging those retries. A forum found that way takes mentions
 at once; plain messages need the intent, so without it the bot logs one line
-asking for a restart. While the state store is not open at startup, stored registrations
-do not count toward the intent (logged once); restart once the store opens.
+asking for a restart. While the state store is not open at startup, stored
+registrations do not count toward the intent (logged once); restart once the
+store opens.
 
 1. <https://discord.com/developers/applications> → your application → **Bot**.
 2. Under **Privileged Gateway Intents**, turn **Message Content Intent** on and
