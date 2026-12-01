@@ -44,6 +44,26 @@ pub struct DiscordConfig {
     /// Channels the bot acts in. Messages anywhere else are ignored.
     #[serde(default)]
     pub channels: Vec<ChannelRoute>,
+    /// Lets a new channel register itself by its name; see `register.rs`.
+    #[serde(default)]
+    pub auto_register: Option<AutoRegister>,
+}
+
+/// `[discord.auto_register]`: a channel without a route maps itself to the
+/// folder of the same name directly under `projects_root`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoRegister {
+    pub guild_id: u64,
+    /// Folder whose direct subfolders are the projects. `~/` is expanded.
+    pub projects_root: PathBuf,
+    pub executor: ExecutorKind,
+    /// t3 only, as on a channel.
+    #[serde(default)]
+    pub worktree: Option<String>,
+    /// When set, only channels in this category qualify.
+    #[serde(default)]
+    pub category_id: Option<u64>,
 }
 
 impl DiscordConfig {
@@ -240,6 +260,19 @@ impl Config {
                     "channel {}: project {} is not a folder",
                     route.channel_id,
                     route.project.display()
+                );
+            }
+        }
+
+        if let Some(auto) = &mut config.discord.auto_register {
+            if auto.worktree.is_some() && auto.executor != ExecutorKind::T3 {
+                bail!("discord.auto_register: `worktree` is only supported by the t3 executor");
+            }
+            auto.projects_root = expand_home(&auto.projects_root)?;
+            if !auto.projects_root.is_dir() {
+                bail!(
+                    "discord.auto_register: projects_root {} is not a folder",
+                    auto.projects_root.display()
                 );
             }
         }
@@ -589,6 +622,48 @@ model = "sonnet"
             expand_home(Path::new("/abs")).unwrap(),
             PathBuf::from("/abs")
         );
+    }
+
+    #[test]
+    fn parses_and_checks_auto_register() {
+        let with = |root: &str, executor: &str, extra: &str| {
+            sample().replace(
+                "[executors.claude]",
+                &format!(
+                    "[discord.auto_register]\nguild_id = 123456789012345678\nprojects_root = \"{root}\"\nexecutor = \"{executor}\"\n{extra}\n\n[executors.claude]"
+                ),
+            )
+        };
+        let dir = repo_dir();
+        assert!(
+            Config::parse(&sample())
+                .unwrap()
+                .discord
+                .auto_register
+                .is_none()
+        );
+        let auto = Config::parse(&with(dir, "t3", "category_id = 5\nworktree = \"main\""))
+            .unwrap()
+            .discord
+            .auto_register
+            .unwrap();
+        assert_eq!(auto.guild_id, 123456789012345678);
+        assert_eq!(auto.category_id, Some(5));
+        assert_eq!(auto.worktree.as_deref(), Some("main"));
+        assert!(Config::parse(&with(dir, "claude", "")).is_ok());
+        assert!(
+            Config::parse(&with(dir, "t3", "unknown = 1")).is_err(),
+            "unknown key"
+        );
+        let err = Config::parse(&with(dir, "claude", "worktree = \"main\""))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("worktree"), "{err}");
+        let err = Config::parse(&with("/definitely/not/here", "t3", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a folder"), "{err}");
+        assert!(Config::parse(&with(dir, "codex", "")).is_err());
     }
 
     fn with_github(body: &str) -> String {
