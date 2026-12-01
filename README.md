@@ -699,8 +699,16 @@ intents the bot asks for.
 **What is ignored, silently.** Messages from users not on the allowlist and
 from bots or apps (as before); system messages (joins, pins, thread-created
 notices, edits and other Slack subtypes: only ordinary messages and replies
-count); messages with no text; and **messages that start with `//`**, so you can
-leave a note in the channel that is not for the bot. On Discord, in every
+count); messages with no text; and **messages that start with `//`**, also when
+they mention the bot (in any channel), so you can leave a note in the channel
+that is not for the bot.
+
+On Slack, a message with a file or screenshot attached (subtype `file_share`)
+is a task like any other, with its text; one with a file and no text is
+ignored like an empty message. The bot does not download or read the files:
+the task gets one extra line saying how many were attached and that the bot
+cannot see them, so the agent can ask. A thread reply that is also sent to the
+channel (subtype `thread_broadcast`) is a message in its thread, handled once. On Discord, in every
 channel, also messages a person did not type there: crossposts from a followed
 announcement channel, webhook and application messages, interaction responses
 and forwarded messages.
@@ -780,8 +788,10 @@ event pages):
    `require_mention = false`), set `require_mention = false` and restart
    agent-bots.
 
-Without those events and scopes, mentions keep working as before and plain
-messages simply never arrive. A mention arrives twice, as `app_mention` and as
+Without those events and scopes, plain messages never arrive, and in a channel
+with `require_mention = false` the bot is silent, mentions included (it acts
+only on message events there). Channels that need a mention keep working as
+before. A mention arrives twice, as `app_mention` and as
 a message event. In a channel with `require_mention = false` the bot acts on the
 message event only (it carries the same text, mention included); elsewhere on
 the `app_mention` only. Slack's own redeliveries are dropped by event id and by

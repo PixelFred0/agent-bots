@@ -121,9 +121,10 @@ pub enum Ignore {
 /// route's setting, `None` when the channel (and its parent) has no route:
 /// there only a mention counts, for auto-registration.
 ///
-/// A mention counts as today. Without one, in a route with
-/// `require_mention = false`, every ordinary, non-empty message from an
-/// allowlisted human counts, except one starting with `//`.
+/// A message whose text (mention removed) starts with `//` is a note for
+/// people and never a task, mention or not. Otherwise a mention counts as
+/// today; without one, in a route with `require_mention = false`, every
+/// ordinary, non-empty message from an allowlisted human counts.
 pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ignore> {
     if message.from_bot {
         return Err(Ignore::FromABot);
@@ -134,6 +135,10 @@ pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ig
     if !message.ordinary {
         return Err(Ignore::NotOrdinary);
     }
+    // A note for people, also when it mentions the bot.
+    if message.note {
+        return Err(Ignore::Note);
+    }
     if message.mentions_bot {
         return Ok(());
     }
@@ -142,9 +147,6 @@ pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ig
     }
     if message.empty {
         return Err(Ignore::Empty);
-    }
-    if message.note {
-        return Err(Ignore::Note);
     }
     Ok(())
 }
@@ -1143,6 +1145,11 @@ mod tests {
         // with a task"), as today.
         let empty = Incoming::new(true, false, true, true, " ");
         assert_eq!(intake(empty, Some(false)), Ok(()));
+        // A `//` note stays a note with a mention, in every channel.
+        let note = Incoming::new(true, false, true, true, "// @bot see this, people");
+        for require in [Some(true), Some(false), None] {
+            assert_eq!(intake(note, require), Err(Ignore::Note), "{require:?}");
+        }
     }
 
     #[test]

@@ -223,6 +223,30 @@ struct RawEvent {
     ts: Option<String>,
     channel: Option<String>,
     thread_ts: Option<String>,
+    /// The files of a `file_share` message; only counted, never read.
+    files: Option<Vec<Value>>,
+}
+
+/// Whether a `message` event's subtype makes it an ordinary message from a
+/// person: none; `file_share` (a message with a file or screenshot
+/// attached); or `thread_broadcast` (a thread reply also sent to the
+/// channel; it carries the reply's `user`, `text` and `thread_ts`), which is
+/// a message in its thread. Every other subtype is not.
+fn ordinary_subtype(event: &RawEvent) -> bool {
+    match event.subtype.as_deref() {
+        None | Some("file_share") => true,
+        Some("thread_broadcast") => event.thread_ts.is_some(),
+        Some(_) => false,
+    }
+}
+
+/// The line appended to a task that came with attached files: the bot does
+/// not download or read them, so the agent can ask for what it needs.
+pub fn files_note(count: usize) -> String {
+    let files = if count == 1 { "file was" } else { "files were" };
+    format!(
+        "({count} {files} attached to this message; the bot cannot see attached files, so ask if you need their content.)"
+    )
 }
 
 /// A Slack message timestamp: digits, a dot, digits.
@@ -322,8 +346,9 @@ pub fn mention_from(
 /// A `message` event (`message.channels`, `message.groups`): a task only in a
 /// configured channel with `require_mention = false` (where it is the only
 /// event acted on, mention or not), from an allowlisted
-/// person, with no subtype (joins, edits, deletions, bot and thread-broadcast
-/// messages all carry one), not from a bot or an app, not edited, with text
+/// person, with no subtype or one of the two that mark a person's message
+/// ([`ordinary_subtype`]; joins, edits, deletions and bot messages carry
+/// others), not from a bot or an app, not edited, with text
 /// that is not empty and does not start with `//`. Anything else is dropped
 /// here, its text with it.
 fn plain_message(
@@ -339,6 +364,7 @@ fn plain_message(
     {
         return Err(Ignored::WrongTeam);
     }
+    let ordinary = ordinary_subtype(&event) && event.edited.is_none();
     let channel = event.channel.ok_or(Ignored::Malformed)?;
     let Some(route) = config.route(&channel) else {
         return Err(Ignored::UnconfiguredChannel);
@@ -358,11 +384,17 @@ fn plain_message(
     let incoming = Incoming::new(
         config.allowed_user_ids.contains(&user),
         from_bot,
-        event.subtype.is_none() && event.edited.is_none(),
+        ordinary,
         mentions_bot,
         &task,
     );
     intake(incoming, Some(route.require_mention)).map_err(Ignored::Plain)?;
+    let attached = event.files.as_ref().map_or(0, Vec::len);
+    let task = if attached > 0 && event.subtype.as_deref() == Some("file_share") {
+        format!("{task}\n\n{}", files_note(attached))
+    } else {
+        task
+    };
     let (Some(event_id), Some(ts)) = (event_id, event.ts) else {
         return Err(Ignored::Malformed);
     };
@@ -1828,6 +1860,10 @@ mod tests {
             ("subtype", json!("channel_join"), Ignore::NotOrdinary),
             ("subtype", json!("bot_message"), Ignore::NotOrdinary),
             ("subtype", json!("message_changed"), Ignore::NotOrdinary),
+            ("subtype", json!("message_deleted"), Ignore::NotOrdinary),
+            ("subtype", json!("me_message"), Ignore::NotOrdinary),
+            ("subtype", json!("file_comment"), Ignore::NotOrdinary),
+            // A broadcast without the thread it belongs to is not one.
             ("subtype", json!("thread_broadcast"), Ignore::NotOrdinary),
             (
                 "edited",
@@ -1856,6 +1892,118 @@ mod tests {
         let mut wrong = message_with(FREE, "text", json!("hi"));
         wrong["payload"]["team_id"] = json!("T0EXAMPLE09");
         assert_eq!(filter(&wrong, &other), Err(Ignored::WrongTeam));
+    }
+
+    /// Shaped like the example on Slack's `file_share` message subtype page
+    /// (docs.slack.dev/reference/events/message/file_share), in a channel
+    /// instead of a DM; ids and names replaced by placeholders.
+    fn file_share_event(text: &str) -> Value {
+        json!({
+            "type": "message",
+            "subtype": "file_share",
+            "text": text,
+            "files": [{
+                "id": "F0EXAMPLE01",
+                "name": "screenshot.png",
+                "mimetype": "image/png",
+                "filetype": "png",
+                "user": USER,
+                "url_private": "https://files.slack.com/files-pri/T0EXAMPLE01-F0EXAMPLE01/screenshot.png"
+            }],
+            "upload": true,
+            "user": USER,
+            "display_as_bot": false,
+            "ts": "1700000001.000200",
+            "event_ts": "1700000001.000200",
+            "channel": FREE,
+            "channel_type": "channel"
+        })
+    }
+
+    #[test]
+    fn a_message_with_a_file_is_a_task_that_says_the_file_cannot_be_seen() {
+        let config = mention_free_config();
+        let mention = filter(
+            &envelope("E1", "Ev1", file_share_event("why does this crash?")),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            mention.task,
+            format!("why does this crash?\n\n{}", files_note(1))
+        );
+        assert!(files_note(1).contains("cannot see"));
+        assert!(files_note(3).starts_with("(3 files"));
+        // A file and no text: ignored like an empty message.
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", file_share_event("")), &config),
+            Err(Ignored::Plain(conversation::Ignore::Empty))
+        );
+        // Shared by an app or a bot: still refused.
+        for (key, value) in [
+            ("bot_id", json!("B0EXAMPLE01")),
+            ("bot_profile", json!({"id": "B0EXAMPLE01"})),
+            ("app_id", json!("A0EXAMPLE01")),
+        ] {
+            let mut event = file_share_event("look");
+            event[key] = value;
+            assert_eq!(
+                filter(&envelope("E1", "Ev1", event), &config),
+                Err(Ignored::Plain(conversation::Ignore::FromABot)),
+                "{key}"
+            );
+        }
+        // In a channel that needs a mention, still only `app_mention` counts.
+        let mut event = file_share_event("look");
+        event["channel"] = json!(CHANNEL);
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", event), &config),
+            Err(Ignored::Plain(conversation::Ignore::NoMention))
+        );
+    }
+
+    /// Shaped like the example on Slack's `thread_broadcast` message subtype
+    /// page (docs.slack.dev/reference/events/message/thread_broadcast).
+    #[test]
+    fn a_thread_reply_also_sent_to_the_channel_is_a_message_in_its_thread_once() {
+        let config = mention_free_config();
+        let event = json!({
+            "type": "message",
+            "subtype": "thread_broadcast",
+            "text": "broadcasting this reply",
+            "user": USER,
+            "ts": "1700000001.000300",
+            "thread_ts": "1700000000.000100",
+            "root": {"text": "the thread", "user": USER, "ts": "1700000000.000100"},
+            "channel": FREE,
+            "event_ts": "1700000001.000300",
+            "channel_type": "channel"
+        });
+        let mention = filter(&envelope("E1", "Ev1", event), &config).unwrap();
+        assert_eq!(mention.task, "broadcasting this reply");
+        assert_eq!(mention.thread_ts.as_deref(), Some("1700000000.000100"));
+        assert_eq!(
+            mention.conversation_id(),
+            format!("{FREE}:1700000000.000100")
+        );
+        // Delivered again (a retry, or under another event id): handled once.
+        let mut seen = SeenEvents::default();
+        assert!(first_delivery(&mut seen, &mention));
+        let again = Mention {
+            event_id: "Ev2".into(),
+            ..mention.clone()
+        };
+        assert!(!first_delivery(&mut seen, &again));
+    }
+
+    #[test]
+    fn a_note_that_mentions_the_bot_is_still_a_note_on_slack() {
+        let config = mention_free_config();
+        let event = message_with(FREE, "text", json!(format!("// <@{BOT}> see this, people")));
+        assert_eq!(
+            filter(&event, &config),
+            Err(Ignored::Plain(conversation::Ignore::Note))
+        );
     }
 
     #[test]
