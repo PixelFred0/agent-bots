@@ -81,6 +81,17 @@ pub struct QuietHours {
 }
 
 impl QuietHours {
+    /// Whether a local wall-clock time falls inside the window.
+    pub fn contains_time(self, time: chrono::NaiveTime) -> bool {
+        use chrono::Timelike;
+        self.contains(TimeOfDay(time.hour() * 60 + time.minute()))
+    }
+
+    /// The local time the window ends.
+    pub fn ends_at(self) -> chrono::NaiveTime {
+        chrono::NaiveTime::from_hms_opt(self.to.0 / 60, self.to.0 % 60, 0).expect("a valid time")
+    }
+
     fn contains(self, time: TimeOfDay) -> bool {
         if self.from < self.to {
             self.from <= time && time < self.to

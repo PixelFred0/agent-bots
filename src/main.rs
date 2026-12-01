@@ -5,6 +5,7 @@
 mod config;
 mod discord;
 mod executor;
+mod followup;
 mod github;
 mod poll;
 mod register;
@@ -150,8 +151,19 @@ async fn main() -> anyhow::Result<()> {
         )?));
     }
     let store = Arc::new(store::Store::open(&config.state_path)?);
+    // Shared so a follow-up never runs beside a user's run in its conversation.
+    let locks = Arc::new(discord::ConversationLocks::default());
+    if config.follow_ups.enabled {
+        sources.push(Box::new(followup::FollowUpSource::new(
+            &token,
+            config.clone(),
+            executors.clone(),
+            store.clone(),
+            locks.clone(),
+        )));
+    }
     sources.push(Box::new(DiscordSource::new(
-        token, config, executors, store,
+        token, config, executors, store, locks,
     )));
 
     // Sources run side by side; the first one to stop takes the bot down, and
