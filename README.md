@@ -14,16 +14,18 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), follow-ups the agent schedules for itself (off by default) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), follow-ups the agent schedules for itself (off by default), Slack mentions over Socket Mode (channel and thread conversations, live status) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
 | Planned | more external event sources (PostHog) |
-| Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision |
-| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent |
+| Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision. On Slack: follow-ups, scheduled check-ins, GitHub and Sentry events and channel auto-registration (all Discord-only for now) |
+| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent, the Slack source against a real Slack workspace (tested against a local WebSocket server and payloads from Slack's documentation only) |
 
-It has five sources and two executors:
+It has six sources and two executors:
 
 - **Source: Discord.** Mention the bot in a configured channel; the message
   text (without the mention) becomes the task.
+- **Source: Slack.** Mention the bot in a configured Slack channel; it works
+  like Discord, over an outbound Socket Mode connection. See [Slack](#slack).
 - **Source: schedules.** On a clock, the bot runs a prompt from the config and
   posts the result in a channel, but only when something needs you. See
   [Scheduled check-ins](#scheduled-check-ins).
@@ -431,6 +433,113 @@ has looked (its cutoff, the start of its last successful poll).
   (about when it failed), not when it started, so a run that started before a
   restart or the first start and failed after it is reported, once.
 
+## Slack
+
+The bot can take mentions from Slack too, next to Discord. It uses Slack's
+**Socket Mode**: the bot opens an outbound WebSocket to Slack and events arrive
+through it, so it works behind a home router without a public URL. Without a
+`[slack]` table nothing changes and no Slack connection is made.
+
+**Behaviour.** It works like Discord, through the same conversation code and
+the same state table (platform `slack`):
+
+- An `@mention` of the bot from a user in `slack.allowed_user_ids`, in a channel
+  listed under `[[slack.channels]]`, starts a run. Everything else (other users,
+  other channels, other workspaces when `team_id` is set, messages from bots
+  including itself, messages an app or workflow posted (they carry `bot_id`,
+  `bot_profile` or `app_id`, even when posted on a person's behalf), edits and
+  other message subtypes) is ignored without a reply.
+- A channel is one continuing conversation. A mention inside a Slack thread is
+  its own conversation, keyed by channel and thread, and is answered in that
+  thread. `@bot new <task>` resets; `conversation = "fresh"` starts a new run
+  for every mention. Messages in one conversation run one after another.
+- Slack has no "reply to the bot's message to continue that run": the run to
+  continue comes only from the local state, never from message text.
+- While the run goes on there is one status message, updated about every six
+  seconds (project, executor, elapsed time, the T3 link, the agent's latest
+  words). When the run ends it is deleted and the answer is posted, split below
+  3,500 characters, with a last line carrying executor, duration and the T3
+  link. If deleting fails, the status shows its final state instead.
+- Slack may deliver an event more than once. The bot remembers the ids of the
+  last 2,000 events it acted on and drops repeats among them; the list is kept
+  in memory only, so it is forgotten on restart.
+- Posts, updates and deletes keep to about one a second per channel (a
+  channel's threads share its pace). When Slack still answers with a rate
+  limit, the call is retried after the `Retry-After` it gives, up to four tries
+  and 90 seconds in all; a part of an answer that still fails is logged and the
+  remaining parts are posted.
+
+**Not on Slack yet:** follow-ups (`FOLLOW_UP_IN`; a Slack run's prompt does not
+offer them and a directive in its answer stays plain text), scheduled check-ins,
+GitHub and Sentry events, and channel auto-registration. These stay
+Discord-only for now.
+
+### Create the Slack app
+
+1. At <https://api.slack.com/apps>, **Create New App** → **From scratch**, pick
+   the workspace.
+2. **Socket Mode**: turn **Enable Socket Mode** on. Slack asks for an
+   **app-level token**; give it the `connections:write` scope. The token starts
+   with `xapp-`. This is `SLACK_APP_TOKEN`.
+3. **OAuth & Permissions** → **Bot Token Scopes**: add only
+   - `app_mentions:read` (receive the mentions), and
+   - `chat:write` (post messages, and update and delete the bot's own).
+4. **Event Subscriptions**: turn it on and, under **Subscribe to bot events**,
+   add `app_mention`. With Socket Mode on, no request URL is needed.
+5. **Install App** to the workspace. The **Bot User OAuth Token** starts with
+   `xoxb-`. This is `SLACK_BOT_TOKEN`.
+6. Invite the bot to each channel: `/invite @your-bot`.
+7. IDs: a channel's ID is at the bottom of its **channel details**; a member's
+   ID is under **⋮** → **Copy member ID** in their profile; the workspace ID
+   (`T…`) is in the workspace's URL or **About this workspace**.
+
+### Tokens and config
+
+Both tokens come only from the environment, never from the config file:
+
+```sh
+export SLACK_APP_TOKEN=xapp-…   # app-level token, connections:write
+export SLACK_BOT_TOKEN=xoxb-…   # bot token, app_mentions:read and chat:write
+```
+
+A `[slack]` table without both variables is a startup error. The config file
+rejects token-looking keys like every unknown key.
+
+```toml
+[slack]
+allowed_user_ids = ["U0EXAMPLE01"]   # Slack member IDs; empty or missing = nobody
+team_id = "T0EXAMPLE01"              # optional: ignore events from other workspaces
+
+[[slack.channels]]
+channel_id = "C0EXAMPLE01"
+project = "~/software-projects/example"
+executor = "t3"
+# worktree = "main"          # t3 only
+# conversation = "continue"  # default; or "fresh"
+```
+
+### Slack security notes
+
+- The same allowlist rules as Discord: only mentions, only listed users, only
+  listed channels; an empty allowlist allows nobody.
+- Agent output can only be read. Everything the bot did not write itself (the
+  answer, the agent's latest words, error text, the project name) has `&`, `<`
+  and `>` escaped as Slack's formatting rules prescribe, so it cannot mention a
+  user, a channel, `@here`, `@channel` or `@everyone`, or make a link with a
+  disguised label. Messages are posted with `link_names` off, `parse` set to
+  `none` and unfurling off. The only link the bot builds is the T3 link, and
+  only from a `https://app.t3.codes/threads/` URL made of plain URL characters.
+- The Socket Mode URL must be `wss://` on a `slack.com` host, or it is refused.
+  Web API calls go only to `https://slack.com/api/`, with a timeout, a response
+  size cap and no redirects.
+- `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN` are removed from the environment of
+  every child process (`t3`, `claude`, `gh`), and are never written to the log,
+  an error or a message. Errors name the API method and Slack's error code only.
+  Configuration errors name the key and the line, never the value, so a token
+  pasted into the file does not end up in the log.
+- Anyone who can read the Slack channel can read the answers, so use private
+  channels.
+
 ## Security: read this first
 
 A Discord message becomes a prompt for a coding agent running on this machine,
@@ -664,7 +773,7 @@ waiting and says the thread may still be running; stop it in T3 Code.
 
 ```sh
 cargo build
-cargo test                      # no Discord, no model calls: fake t3/claude scripts
+cargo test                      # no Discord or Slack, no model calls: fake t3/claude scripts
 cargo clippy --all-targets -- -D warnings
 cargo test -- --ignored --nocapture   # real t3 and claude runs ("pong"), costs model calls
 ./scripts/install-local   # install to ~/.cargo/bin, sign, restart the launchd service
@@ -680,8 +789,14 @@ again after every update.
 
 - `src/source.rs`: the `Source` trait. A source receives events, turns them
   into jobs and reports results back to the origin.
+- `src/conversation.rs`: what a chat mention becomes on any platform (start,
+  continue, reset, refuse), the job builder and the per-conversation locks.
 - `src/discord.rs`: the Discord source, plus the pure parts (allowlist
-  decision, mention stripping, message splitting).
+  decision, mention stripping, reply continuation, message splitting).
+- `src/slack.rs`: the Slack source over Socket Mode (envelopes, the mention
+  filter, escaping, splitting, the socket loop and the Web API calls).
+- `src/http.rs`: the HTTPS client settings shared by the Sentry and Slack
+  clients.
 - `src/executor.rs`: the `Executor` trait (`Job` in, live `Progress` out, `RunOutput` or error
   out) and the shared child-process runner; `src/executor/{t3,claude}.rs`.
 - `src/schedule.rs`: the schedule source, plus the pure parts (when a schedule

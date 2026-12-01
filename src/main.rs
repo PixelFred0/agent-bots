@@ -1,16 +1,19 @@
 //! agent-bots: an allowed user mentions the bot in Discord, or a schedule
 //! comes due; a coding agent (T3 Code or Claude Code) works on the task in the
-//! mapped project, and the answer is posted in Discord.
+//! mapped project, and the answer is posted in Discord (or Slack).
 
 mod config;
+mod conversation;
 mod discord;
 mod executor;
 mod followup;
 mod github;
+mod http;
 mod poll;
 mod register;
 mod schedule;
 mod sentry;
+mod slack;
 mod source;
 mod store;
 
@@ -25,6 +28,7 @@ use crate::discord::DiscordSource;
 use crate::github::GithubSource;
 use crate::schedule::ScheduleSource;
 use crate::sentry::SentrySource;
+use crate::slack::SlackSource;
 use crate::source::Source;
 
 const USAGE: &str =
@@ -34,7 +38,8 @@ const USAGE: &str =
   --poll-github-once    poll every GitHub watch once (24h window), print matches, and exit
   --poll-sentry-once    poll every Sentry watch once (24h window), print matches, and exit
 DISCORD_TOKEN must be set (not needed for --poll-github-once or --poll-sentry-once).
-SENTRY_AUTH_TOKEN must be set when [[sentry.watch]] entries are configured.";
+SENTRY_AUTH_TOKEN must be set when [[sentry.watch]] entries are configured.
+SLACK_APP_TOKEN and SLACK_BOT_TOKEN must be set when [slack] is configured.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -116,6 +121,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Some(sentry::token_from_env(|var| std::env::var(var).ok())?)
     };
+    let slack_tokens = if config.slack.is_some() {
+        Some(slack::tokens_from_env(|var| std::env::var(var).ok())?)
+    } else {
+        None
+    };
     let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
     let executors = Arc::new(executor::from_config(&config));
 
@@ -163,6 +173,22 @@ async fn main() -> anyhow::Result<()> {
             store.clone(),
             locks.clone(),
         )));
+    }
+    if let Some(tokens) = slack_tokens {
+        if config
+            .slack
+            .as_ref()
+            .is_some_and(|slack| slack.allowed_user_ids.is_empty())
+        {
+            eprintln!("warning: slack.allowed_user_ids is empty, so Slack mentions are ignored");
+        }
+        sources.push(Box::new(SlackSource::new(
+            tokens,
+            config.clone(),
+            executors.clone(),
+            store.clone(),
+            locks.clone(),
+        )?));
     }
     sources.push(Box::new(DiscordSource::new(
         token, config, executors, store, locks,
