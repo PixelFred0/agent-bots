@@ -92,6 +92,10 @@ pub const DISCORD_TOKEN_VAR: &str = "DISCORD_TOKEN";
 /// every child's environment.
 pub const SENTRY_AUTH_TOKEN_VAR: &str = "SENTRY_AUTH_TOKEN";
 
+/// The PostHog personal API key; read by `main` when PostHog is watched,
+/// removed from every child's environment.
+pub const POSTHOG_API_KEY_VAR: &str = "POSTHOG_API_KEY";
+
 /// Slack's app-level token (Socket Mode) and bot token; read by `main` when
 /// `[slack]` is configured, removed from every child's environment.
 pub const SLACK_APP_TOKEN_VAR: &str = "SLACK_APP_TOKEN";
@@ -102,6 +106,7 @@ pub const SLACK_BOT_TOKEN_VAR: &str = "SLACK_BOT_TOKEN";
 pub const SECRET_ENV_VARS: &[&str] = &[
     DISCORD_TOKEN_VAR,
     SENTRY_AUTH_TOKEN_VAR,
+    POSTHOG_API_KEY_VAR,
     SLACK_APP_TOKEN_VAR,
     SLACK_BOT_TOKEN_VAR,
 ];
@@ -237,7 +242,7 @@ mod env_tests {
         let script = test_support::fake_command(
             dir.path(),
             "probe",
-            "printf '%s %s %s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\" \"${SLACK_APP_TOKEN-unset}\" \"${SLACK_BOT_TOKEN-unset}\"",
+            "printf '%s %s %s %s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\" \"${POSTHOG_API_KEY-unset}\" \"${SLACK_APP_TOKEN-unset}\" \"${SLACK_BOT_TOKEN-unset}\"",
         );
         let output = run_process(
             &script.to_string_lossy(),
@@ -250,7 +255,7 @@ mod env_tests {
         .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "unset unset unset unset"
+            "unset unset unset unset unset"
         );
     }
 

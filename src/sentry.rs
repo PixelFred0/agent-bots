@@ -243,24 +243,9 @@ pub fn validate_issue_id(id: &str) -> anyhow::Result<u64> {
         .with_context(|| format!("invalid Sentry issue id `{id}`"))
 }
 
-/// Parses and checks `sentry.base_url`: `https://` with a host and nothing
-/// else (no credentials, path, query or fragment).
+/// Parses and checks `sentry.base_url` ([`poll::validate_base_url`]).
 pub fn validate_base_url(text: &str) -> anyhow::Result<Url> {
-    let url = Url::parse(text.trim_end_matches('/'))
-        .with_context(|| format!("sentry.base_url `{text}` is not a URL"))?;
-    if url.scheme() != "https" {
-        bail!("sentry.base_url `{text}` must start with https://");
-    }
-    if url.host_str().is_none_or(str::is_empty)
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        bail!("sentry.base_url `{text}` must be just https://host (no credentials, path or query)");
-    }
-    Ok(url)
+    poll::validate_base_url(text, "sentry.base_url")
 }
 
 /// The token from `SENTRY_AUTH_TOKEN`, through `lookup` so tests need not

@@ -639,18 +639,39 @@ impl Store {
         &self,
         seen_before: i64,
         charges_before: i64,
-        long_prefix: &str,
+        long_prefixes: &[&str],
         long_before: i64,
     ) -> anyhow::Result<usize> {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
-        // Ids starting with `long_prefix` are kept until `long_before`.
-        let seen = tx.execute(
-            "DELETE FROM event_seen WHERE
-             CASE WHEN substr(event_id, 1, length(?2)) = ?2
-                  THEN first_seen < ?3 ELSE first_seen < ?1 END",
-            params![seen_before, long_prefix, long_before],
+        // Ids starting with one of `long_prefixes` are kept until
+        // `long_before`, every other id until `seen_before`.
+        let mut seen = tx.execute(
+            "DELETE FROM event_seen WHERE first_seen < ?1",
+            params![long_before.min(seen_before)],
         )?;
+        let short: Vec<(String, String, String)> = {
+            let mut statement =
+                tx.prepare("SELECT source, watch, event_id FROM event_seen WHERE first_seen < ?1")?;
+            statement
+                .query_map(params![seen_before], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|(_, _, id): &(String, String, String)| {
+                    !long_prefixes.iter().any(|prefix| id.starts_with(prefix))
+                })
+                .collect()
+        };
+        {
+            let mut delete = tx.prepare(
+                "DELETE FROM event_seen WHERE source = ?1 AND watch = ?2 AND event_id = ?3",
+            )?;
+            for (source, watch, id) in &short {
+                seen += delete.execute(params![source, watch, id])?;
+            }
+        }
         let charges = tx.execute(
             "DELETE FROM event_charges WHERE charged_at <= ?1",
             params![charges_before],
@@ -1289,10 +1310,14 @@ mod tests {
         store
             .record_seen("github", "w", &["ci:1:1".into()], 70)
             .unwrap();
+        // Every listed prefix is long-lived: ph:a at 80 stays too.
+        store
+            .record_seen("posthog", "1", &["ph:a".into()], 80)
+            .unwrap();
         // CI attempts are kept until the longer cutoff (60): ci:2:1 at 50 goes.
         assert_eq!(
             store
-                .delete_event_state_before(200, 100, "ci:", 60)
+                .delete_event_state_before(200, 100, &["ci:", "ph:"], 60)
                 .unwrap(),
             3
         );
