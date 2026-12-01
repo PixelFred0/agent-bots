@@ -327,68 +327,216 @@ fn default_timeout_secs() -> u64 {
     60 * 60
 }
 
-/// A TOML error as the key and line, without quoting the file: a token
-/// pasted into the config must not reach the log. Quoted values in the
-/// parser's message are blanked too.
+/// Where something sits in the config file, for error messages that must
+/// name a place but never a value: a token pasted into the wrong field must
+/// not reach the log.
+struct Locator<'a> {
+    lines: Vec<&'a str>,
+}
+
+impl<'a> Locator<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            lines: text.lines().collect(),
+        }
+    }
+
+    /// `table[index].key (line N)`; the line where the file shows it plainly.
+    fn at(&self, table: &str, index: Option<usize>, key: &str) -> String {
+        let mut name = match index {
+            Some(i) => format!("{table}[{i}]"),
+            None => table.to_string(),
+        };
+        if !key.is_empty() {
+            if !name.is_empty() {
+                name.push('.');
+            }
+            name.push_str(key);
+        }
+        match self.line(table, index, key) {
+            Some(line) => format!("{name} (line {line})"),
+            None => name,
+        }
+    }
+
+    fn line(&self, table: &str, index: Option<usize>, key: &str) -> Option<usize> {
+        let plain = |line: &str| line.split('#').next().unwrap_or("").trim().to_string();
+        let start = if table.is_empty() {
+            0
+        } else {
+            let header = match index {
+                Some(_) => format!("[[{table}]]"),
+                None => format!("[{table}]"),
+            };
+            let mut headers = self
+                .lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| plain(line) == header)
+                .map(|(i, _)| i);
+            match index {
+                Some(i) => headers.nth(i)?,
+                None => headers.next()?,
+            }
+        };
+        if key.is_empty() {
+            return Some(start + 1);
+        }
+        let body = if table.is_empty() { start } else { start + 1 };
+        self.lines[body..]
+            .iter()
+            .take_while(|line| !plain(line).starts_with('['))
+            .position(|line| key_of(line) == Some(key))
+            .map(|i| body + i + 1)
+            .or((!table.is_empty()).then_some(start + 1))
+    }
+
+    /// The `[table]` a line falls under.
+    fn table_of(&self, line: usize) -> Option<String> {
+        self.lines[..line.min(self.lines.len())]
+            .iter()
+            .rev()
+            .map(|line| line.split('#').next().unwrap_or("").trim())
+            .find(|line| line.starts_with('['))
+            .map(|line| line.trim_matches(['[', ']']).trim().to_string())
+    }
+}
+
+/// The bare key a `key = value` line sets, if it is one.
+fn key_of(line: &str) -> Option<&str> {
+    let key = line.split_once('=')?.0.trim();
+    (!key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)))
+    .then_some(key)
+}
+
+/// A TOML error as the table, key and line, without quoting the file. Quoted
+/// and backticked text in the parser's message is blanked up to the word
+/// `expected`: before it stands the offending value (`unknown variant
+/// \`…\``, a custom check's echo), after it only what the field accepts.
 fn toml_error(text: &str, err: &toml::de::Error) -> anyhow::Error {
     let line = err
         .span()
         .map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
     let mut message = String::new();
-    let mut quoted = false;
-    for c in err.message().chars() {
-        if c == '"' {
-            quoted = !quoted;
-            message.push_str(if quoted { "\"…" } else { "" });
-            if !quoted {
-                message.push('"');
+    let mut open: Option<char> = None;
+    for c in err.message().lines().next().unwrap_or_default().chars() {
+        let expected = message.contains("expected");
+        match open {
+            Some(quote) if c == quote => {
+                message.push('…');
+                message.push(c);
+                open = None;
             }
-        } else if !quoted {
-            message.push(c);
+            Some(_) => {}
+            None if (c == '"' || c == '`') && !expected => {
+                message.push(c);
+                open = Some(c);
+            }
+            None => message.push(c),
         }
     }
-    let message = message.lines().next().unwrap_or_default().to_string();
-    match line {
-        Some(line) => anyhow::anyhow!("line {line}: {message}"),
-        None => anyhow::anyhow!("{message}"),
+    let Some(mut line) = line else {
+        return anyhow::anyhow!("{message}");
+    };
+    let locator = Locator::new(text);
+    // A whole table's span starts at the blank line before its header.
+    while locator
+        .lines
+        .get(line - 1)
+        .is_some_and(|l| l.trim().is_empty())
+    {
+        line += 1;
     }
+    let key = locator
+        .lines
+        .get(line - 1)
+        .and_then(|l| key_of(l))
+        .map(str::to_string);
+    let place = match (locator.table_of(line), key) {
+        (Some(table), Some(key)) => format!(", {table}.{key}"),
+        (None, Some(key)) => format!(", {key}"),
+        (Some(table), None) => format!(", in [{table}]"),
+        (None, None) => String::new(),
+    };
+    anyhow::anyhow!("line {line}{place}: {message}")
 }
 
-fn validate_slack(slack: &mut SlackConfig) -> anyhow::Result<()> {
-    for user in &slack.allowed_user_ids {
-        if !valid_slack_id(user, "UW") {
-            bail!("slack.allowed_user_ids: an entry is not a Slack user id (U… or W…)");
-        }
+fn validate_slack(slack: &mut SlackConfig, at: &Locator) -> anyhow::Result<()> {
+    if !slack
+        .allowed_user_ids
+        .iter()
+        .all(|user| valid_slack_id(user, "UW"))
+    {
+        bail!(
+            "{}: an entry is not a Slack user id (U… or W…)",
+            at.at("slack", None, "allowed_user_ids")
+        );
     }
     if let Some(team) = &slack.team_id
         && !valid_slack_id(team, "TE")
     {
-        bail!("slack.team_id is not a Slack workspace id (T…)");
+        bail!(
+            "{} is not a Slack workspace id (T…)",
+            at.at("slack", None, "team_id")
+        );
     }
     let mut seen = HashSet::new();
-    for route in &mut slack.channels {
-        let id = route.channel_id.clone();
-        if !valid_slack_id(&id, "CG") {
-            bail!("slack.channels: a channel_id is not a Slack channel id (C… or G…)");
+    for (i, route) in slack.channels.iter_mut().enumerate() {
+        let here = |key: &str| at.at("slack.channels", Some(i), key);
+        if !valid_slack_id(&route.channel_id, "CG") {
+            bail!(
+                "{} is not a Slack channel id (C… or G…)",
+                here("channel_id")
+            );
         }
-        if !seen.insert(id.clone()) {
-            bail!("slack channel {id} is configured twice");
+        if !seen.insert(route.channel_id.clone()) {
+            bail!("{}: this channel is configured twice", here("channel_id"));
         }
         if route.worktree.is_some() && route.executor != ExecutorKind::T3 {
-            bail!("slack channel {id}: `worktree` is only supported by the t3 executor");
+            bail!(
+                "{}: `worktree` is only supported by the t3 executor",
+                here("worktree")
+            );
         }
         if let Some(worktree) = &route.worktree {
-            validate_branch(worktree).with_context(|| format!("slack channel {id}"))?;
+            check_branch(worktree, &here("worktree"))?;
         }
         route.project = expand_home(&route.project)?;
         if !route.project.is_dir() {
-            bail!(
-                "slack channel {id}: project {} is not a folder",
-                route.project.display()
-            );
+            bail!("{}: not a folder", here("project"));
         }
     }
     Ok(())
+}
+
+/// [`validate_branch`] without its message, which quotes the value.
+fn check_branch(branch: &str, place: &str) -> anyhow::Result<()> {
+    if validate_branch(branch).is_err() {
+        bail!(
+            "{place}: not a branch name (letters, digits, `_`, `.`, `-`, `/`; not starting with `-`)"
+        );
+    }
+    Ok(())
+}
+
+/// The folder that holds the state file: refuses the home folder itself and
+/// a filesystem root, whose permissions the daemon must never touch.
+fn check_state_path(path: &Path, place: &str) -> anyhow::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match parent {
+        None => bail!("{place}: must be a file path inside a folder"),
+        Some(parent) if parent.parent().is_none() => {
+            bail!("{place}: must not be directly in a filesystem root")
+        }
+        Some(parent) if home.as_deref() == Some(parent) => {
+            bail!("{place}: must not be directly in the home folder; use a folder of its own")
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 impl Config {
@@ -398,128 +546,140 @@ impl Config {
         Self::parse(&text).with_context(|| format!("in config {}", path.display()))
     }
 
-    /// Parses and validates. Project paths are expanded and must be existing folders.
+    /// Parses and validates. Project paths are expanded and must be existing
+    /// folders. Errors name the table, key and line, never a value.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
+        let at = Locator::new(text);
         config.state_path = expand_home(&config.state_path)?;
+        check_state_path(&config.state_path, &at.at("", None, "state_path"))?;
 
         if !config.prompt_template.contains(TASK_PLACEHOLDER) {
-            bail!("prompt_template must contain {TASK_PLACEHOLDER}");
+            bail!(
+                "{} must contain {TASK_PLACEHOLDER}",
+                at.at("", None, "prompt_template")
+            );
         }
 
         let mut seen = HashSet::new();
-        for route in &mut config.discord.channels {
+        for (i, route) in config.discord.channels.iter_mut().enumerate() {
+            let here = |key: &str| at.at("discord.channels", Some(i), key);
             if !seen.insert(route.channel_id) {
-                bail!("channel {} is configured twice", route.channel_id);
+                bail!("{}: this channel is configured twice", here("channel_id"));
             }
             if route.worktree.is_some() && route.executor != ExecutorKind::T3 {
                 bail!(
-                    "channel {}: `worktree` is only supported by the t3 executor",
-                    route.channel_id
+                    "{}: `worktree` is only supported by the t3 executor",
+                    here("worktree")
                 );
+            }
+            if let Some(worktree) = &route.worktree {
+                check_branch(worktree, &here("worktree"))?;
             }
             route.project = expand_home(&route.project)?;
             if !route.project.is_dir() {
-                bail!(
-                    "channel {}: project {} is not a folder",
-                    route.channel_id,
-                    route.project.display()
-                );
+                bail!("{}: not a folder", here("project"));
             }
         }
 
         if let Some(auto) = &mut config.discord.auto_register {
+            let here = |key: &str| at.at("discord.auto_register", None, key);
             if auto.worktree.is_some() && auto.executor != ExecutorKind::T3 {
-                bail!("discord.auto_register: `worktree` is only supported by the t3 executor");
+                bail!(
+                    "{}: `worktree` is only supported by the t3 executor",
+                    here("worktree")
+                );
             }
             if let Some(worktree) = &auto.worktree {
-                validate_branch(worktree).context("discord.auto_register.worktree")?;
+                check_branch(worktree, &here("worktree"))?;
             }
             auto.projects_root = expand_home(&auto.projects_root)?;
             if !auto.projects_root.is_dir() {
-                bail!(
-                    "discord.auto_register: projects_root {} is not a folder",
-                    auto.projects_root.display()
-                );
+                bail!("{}: not a folder", here("projects_root"));
             }
         }
 
         if let Some(slack) = &mut config.slack {
-            validate_slack(slack)?;
+            validate_slack(slack, &at)?;
         }
 
         let mut names = HashSet::new();
-        for schedule in &config.schedules {
+        for (i, schedule) in config.schedules.iter().enumerate() {
+            let here = |key: &str| at.at("schedules", Some(i), key);
             if !names.insert(schedule.name.as_str()) {
-                bail!("schedule `{}` is configured twice", schedule.name);
+                bail!("{}: this name is used twice", here("name"));
             }
-            config.check_target(&format!("schedule `{}`", schedule.name), &schedule.target)?;
+            config.check_target(&here(""), &schedule.target)?;
         }
 
         let t3 = &config.executors.t3;
         if t3.provider.is_some() && t3.model.is_none() {
-            bail!("executors.t3.provider needs executors.t3.model");
+            bail!(
+                "{} needs executors.t3.model",
+                at.at("executors.t3", None, "provider")
+            );
         }
-        if t3.timeout_secs == 0 || config.executors.claude.timeout_secs == 0 {
-            bail!("timeout_secs must be greater than 0");
+        if t3.timeout_secs == 0 {
+            bail!(
+                "{} must be greater than 0",
+                at.at("executors.t3", None, "timeout_secs")
+            );
+        }
+        if config.executors.claude.timeout_secs == 0 {
+            bail!(
+                "{} must be greater than 0",
+                at.at("executors.claude", None, "timeout_secs")
+            );
         }
 
         if config.github.command.trim().is_empty() {
-            bail!("github.command must not be empty");
+            bail!("{} must not be empty", at.at("github", None, "command"));
         }
         let mut repos = HashSet::new();
-        for watch in &config.github.watch {
-            validate_repo(&watch.repo)?;
+        for (i, watch) in config.github.watch.iter().enumerate() {
+            let here = |key: &str| at.at("github.watch", Some(i), key);
+            if validate_repo(&watch.repo).is_err() {
+                bail!(
+                    "{}: not `owner/name` (letters, digits, `_`, `.`, `-`; not starting with `-`)",
+                    here("repo")
+                );
+            }
             // The repo is the watch's key in the state store.
             if !repos.insert(watch.repo.as_str()) {
                 bail!(
-                    "github.watch for `{}` is configured twice; merge them into one entry \
-                     (list all branches and events in it)",
-                    watch.repo
+                    "{}: this repo is watched twice; merge them into one entry (list all \
+                     branches and events in it)",
+                    here("repo")
                 );
             }
             if watch.poll_secs < MIN_POLL_SECS {
-                bail!(
-                    "github.watch for `{}`: poll_secs = {} must be at least {MIN_POLL_SECS}",
-                    watch.repo,
-                    watch.poll_secs
-                );
+                bail!("{} must be at least {MIN_POLL_SECS}", here("poll_secs"));
             }
             if watch.max_runs_per_hour < MIN_MAX_RUNS_PER_HOUR {
                 bail!(
-                    "github.watch for `{}`: max_runs_per_hour = {} must be at least {MIN_MAX_RUNS_PER_HOUR}",
-                    watch.repo,
-                    watch.max_runs_per_hour
+                    "{} must be at least {MIN_MAX_RUNS_PER_HOUR}",
+                    here("max_runs_per_hour")
                 );
             }
             if watch.events.is_empty() {
-                bail!(
-                    "github.watch for `{}`: events must not be empty",
-                    watch.repo
-                );
+                bail!("{} must not be empty", here("events"));
             }
             let mut seen_events = HashSet::new();
-            for event in &watch.events {
-                if !seen_events.insert(*event) {
-                    bail!(
-                        "github.watch for `{}`: duplicate event `{event:?}`",
-                        watch.repo
-                    );
-                }
+            if !watch.events.iter().all(|event| seen_events.insert(*event)) {
+                bail!("{}: an event is listed twice", here("events"));
             }
             if let Some(branches) = &watch.branches {
                 if branches.is_empty() {
                     bail!(
-                        "github.watch for `{}`: branches must not be empty (omit it to watch the default branch)",
-                        watch.repo
+                        "{} must not be empty (omit it to watch the default branch)",
+                        here("branches")
                     );
                 }
                 for branch in branches {
-                    validate_branch(branch)
-                        .with_context(|| format!("github.watch for `{}`", watch.repo))?;
+                    check_branch(branch, &here("branches"))?;
                 }
             }
-            let what = format!("github.watch for `{}`", watch.repo);
+            let what = here("");
             let target = destination(&what, watch.channel_id, watch.slack_channel_id.as_deref())?;
             config.check_target(&what, &target)?;
             let Destination::Discord(channel_id) = target else {
@@ -532,65 +692,76 @@ impl Config {
             };
             if route.executor != ExecutorKind::Claude {
                 bail!(
-                    "github.watch for `{}`: channel {} uses executor `{}`, but GitHub event runs \
-                     must use the `claude` executor with `executors.claude.permission_mode = \"plan\"` \
-                     because issue text and CI logs come from strangers and run unattended",
-                    watch.repo,
-                    channel_id,
-                    route.executor
+                    "{}: that channel must use the `claude` executor with \
+                     `executors.claude.permission_mode = \"plan\"`, because issue text and CI \
+                     logs come from strangers and run unattended",
+                    here("channel_id")
                 );
             }
             if config.executors.claude.permission_mode != PermissionMode::Plan {
                 bail!(
-                    "github.watch for `{}`: executors.claude.permission_mode is `{}`, but GitHub \
-                     event runs require `plan` because issue text and CI logs come from strangers \
-                     and run unattended, and plan mode is the only read-only setting",
-                    watch.repo,
-                    config.executors.claude.permission_mode.as_cli_arg()
+                    "{}: GitHub event runs require `plan`, because issue text and CI logs come \
+                     from strangers and run unattended, and plan mode is the only read-only setting",
+                    at.at("executors.claude", None, "permission_mode")
                 );
             }
         }
 
-        config.validate_sentry()?;
+        config.validate_sentry(&at)?;
 
         Ok(config)
     }
 
-    fn validate_sentry(&self) -> anyhow::Result<()> {
+    fn validate_sentry(&self, at: &Locator) -> anyhow::Result<()> {
         use crate::sentry;
-        sentry::validate_base_url(&self.sentry.base_url)?;
+        if sentry::validate_base_url(&self.sentry.base_url).is_err() {
+            bail!(
+                "{} must be just https://host (no credentials, path or query)",
+                at.at("sentry", None, "base_url")
+            );
+        }
         let mut keys = HashSet::new();
-        for watch in &self.sentry.watch {
-            let name = format!("{}/{}", watch.org, watch.project);
+        for (i, watch) in self.sentry.watch.iter().enumerate() {
+            let here = |key: &str| at.at("sentry.watch", Some(i), key);
+            for (key, slug) in [("org", &watch.org), ("project", &watch.project)] {
+                if sentry::validate_slug(slug).is_err() {
+                    bail!(
+                        "{}: not a Sentry slug (lowercase letters, digits, `_`, `-`; up to 100)",
+                        here(key)
+                    );
+                }
+            }
+            if let Some(env) = &watch.environment
+                && sentry::validate_environment(env).is_err()
+            {
+                bail!(
+                    "{}: 1-64 characters, no whitespace or `/`",
+                    here("environment")
+                );
+            }
             // Org, project and environment are the watch's key in the state store.
             if !keys.insert((&watch.org, &watch.project, &watch.environment)) {
                 bail!(
-                    "sentry.watch for `{name}` (environment {:?}) is configured twice; merge \
-                     them into one entry",
-                    watch.environment.as_deref().unwrap_or("any")
+                    "{}: this org, project and environment are watched twice; merge them \
+                     into one entry",
+                    here("")
                 );
-            }
-            sentry::validate_slug(&watch.org).context("sentry.watch org")?;
-            sentry::validate_slug(&watch.project).context("sentry.watch project")?;
-            if let Some(env) = &watch.environment {
-                sentry::validate_environment(env)
-                    .with_context(|| format!("sentry.watch for `{name}`"))?;
             }
             if watch.poll_secs < sentry::MIN_POLL_SECS {
                 bail!(
-                    "sentry.watch for `{name}`: poll_secs = {} must be at least {}",
-                    watch.poll_secs,
+                    "{} must be at least {}",
+                    here("poll_secs"),
                     sentry::MIN_POLL_SECS
                 );
             }
             if watch.max_runs_per_hour < sentry::MIN_MAX_RUNS_PER_HOUR {
                 bail!(
-                    "sentry.watch for `{name}`: max_runs_per_hour = {} must be at least {}",
-                    watch.max_runs_per_hour,
+                    "{} must be at least {}",
+                    here("max_runs_per_hour"),
                     sentry::MIN_MAX_RUNS_PER_HOUR
                 );
             }
-            let what = format!("sentry.watch for `{name}`");
+            let what = here("");
             let target = destination(&what, watch.channel_id, watch.slack_channel_id.as_deref())?;
             self.check_target(&what, &target)?;
             let Destination::Discord(channel_id) = target else {
@@ -605,14 +776,11 @@ impl Config {
                 || self.executors.claude.permission_mode != PermissionMode::Plan
             {
                 bail!(
-                    "sentry.watch for `{name}`: channel {} must use the `claude` executor with \
-                     `executors.claude.permission_mode = \"plan\"` (it uses `{}` with `{}`), \
-                     because error messages and stack traces contain text chosen by whoever \
-                     triggers the error and the run is unattended; plan mode is the only \
-                     read-only setting",
-                    channel_id,
-                    route.executor,
-                    self.executors.claude.permission_mode.as_cli_arg()
+                    "{}: that channel must use the `claude` executor with \
+                     `executors.claude.permission_mode = \"plan\"`, because error messages and \
+                     stack traces contain text chosen by whoever triggers the error and the run \
+                     is unattended; plan mode is the only read-only setting",
+                    here("channel_id")
                 );
             }
         }
@@ -627,7 +795,7 @@ impl Config {
         match target {
             Destination::Discord(id) => {
                 if self.discord.route(*id).is_none() && self.discord.auto_register.is_none() {
-                    bail!("{what}: channel {id} is not listed under discord.channels");
+                    bail!("{what}: its channel_id is not listed under discord.channels");
                 }
             }
             Destination::Slack(id) => {
@@ -649,11 +817,12 @@ impl Config {
     fn check_slack_events(&self, what: &str, target: &Destination) -> anyhow::Result<()> {
         if let Destination::Slack(id) = target
             && let Some(route) = self.slack.as_ref().and_then(|slack| slack.route(id))
-            && let Some(problem) = crate::source::read_only_problem(self, route.executor)
+            && crate::source::read_only_problem(self, route.executor).is_some()
         {
             bail!(
-                "{what}: its Slack channel: {problem}, because the event text comes from \
-                 strangers and the run is unattended; plan mode is the only read-only setting"
+                "{what}: its Slack channel must use the `claude` executor with \
+                 `executors.claude.permission_mode = \"plan\"`, because the event text comes \
+                 from strangers and the run is unattended; plan mode is the only read-only setting"
             );
         }
         Ok(())
@@ -680,6 +849,176 @@ mod tests {
 
     fn repo_dir() -> &'static str {
         env!("CARGO_MANIFEST_DIR")
+    }
+
+    /// Every table, every string field (and every number, written as a
+    /// string), set in a config that is otherwise valid.
+    fn full_config() -> String {
+        format!(
+            r#"state_path = "/tmp/agent-bots-test/state.db"
+prompt_template = "From chat: {{task}}"
+
+[discord]
+allowed_user_ids = [111]
+
+[[discord.channels]]
+channel_id = 1001
+conversation = "continue"
+project = "{dir}"
+executor = "t3"
+worktree = "main"
+
+[[discord.channels]]
+channel_id = 1002
+project = "{dir}"
+executor = "claude"
+
+[discord.auto_register]
+guild_id = 5
+projects_root = "{dir}"
+executor = "t3"
+worktree = "main"
+category_id = 6
+
+[[schedules]]
+name = "morning"
+channel_id = 1001
+at = "08:00"
+weekdays = ["mon", "tue"]
+quiet_hours = "22:00-06:00"
+prompt = "check"
+
+[executors.t3]
+command = "t3"
+provider = "codex"
+model = "gpt"
+timeout_secs = 60
+
+[executors.claude]
+command = "claude"
+permission_mode = "plan"
+model = "sonnet"
+timeout_secs = 60
+
+[follow_ups]
+enabled = true
+max_per_day = 3
+min_delay_minutes = 5
+max_delay_hours = 24
+quiet_hours = "22:00-06:00"
+
+[github]
+command = "gh"
+
+[[github.watch]]
+repo = "owner/name"
+channel_id = 1002
+events = ["ci_failure", "issue_opened"]
+branches = ["main"]
+poll_secs = 120
+max_runs_per_hour = 2
+
+[sentry]
+base_url = "https://sentry.io"
+
+[[sentry.watch]]
+org = "example-org"
+project = "example-project"
+channel_id = 1002
+environment = "production"
+min_level = "error"
+poll_secs = 120
+max_runs_per_hour = 2
+
+[slack]
+allowed_user_ids = ["U012ABCDEF"]
+team_id = "T012ABCDEF"
+
+[[slack.channels]]
+channel_id = "C012ABCDEF"
+conversation = "fresh"
+project = "{dir}"
+executor = "t3"
+worktree = "main"
+"#,
+            dir = repo_dir()
+        )
+    }
+
+    #[test]
+    fn no_error_quotes_a_value_from_the_file() {
+        const TOKEN: &str = "xoxb-0000000000-SECRETVALUE";
+        let text = full_config();
+        Config::parse(&text).unwrap();
+        let mut tried = 0;
+        let mut failed = 0;
+        for (n, line) in text.lines().enumerate() {
+            let Some((key, value)) = line.split_once(" = ") else {
+                continue;
+            };
+            // Each string literal on the line, then the whole value as one
+            // string (numbers, booleans and arrays too).
+            let mut values: Vec<String> = value
+                .split('"')
+                .skip(1)
+                .step_by(2)
+                .map(|literal| {
+                    value.replacen(&format!("\"{literal}\""), &format!("\"{TOKEN}\""), 1)
+                })
+                .collect();
+            values.push(format!("\"{TOKEN}\""));
+            for value in values {
+                let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+                lines[n] = format!("{key} = {value}");
+                tried += 1;
+                if let Err(err) = Config::parse(&lines.join("\n")) {
+                    failed += 1;
+                    let err = format!("{err:#} {err:?}");
+                    assert!(!err.contains("SECRET"), "line {}: {err}", n + 1);
+                    // The key's line, or its table's header for a check
+                    // of the whole table.
+                    let before: Vec<&str> = text.lines().take(n).collect();
+                    let header = before
+                        .iter()
+                        .rposition(|l| l.starts_with('['))
+                        .map_or(0, |h| h + 1);
+                    assert!(
+                        err.contains(&format!("line {}", n + 1))
+                            || err.contains(&format!("line {header},")),
+                        "line {}: {err}",
+                        n + 1
+                    );
+                }
+            }
+        }
+        assert!(tried > 60 && failed > 40, "{tried} tried, {failed} failed");
+    }
+
+    #[test]
+    fn errors_name_table_key_and_line() {
+        let text = full_config().replace("repo = \"owner/name\"", "repo = \"nope\"");
+        let err = Config::parse(&text).unwrap_err().to_string();
+        assert!(err.starts_with("github.watch[0].repo (line "), "{err}");
+        let text = full_config().replace("executor = \"claude\"", "executor = \"cluade\"");
+        let err = Config::parse(&text).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                ", discord.channels.executor: unknown variant `…`, expected `t3` or `claude`"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn state_path_may_not_sit_in_home_or_a_root() {
+        for path in ["~/state.db", "/state.db", "state.db"] {
+            // A top-level key after a table belongs to it: put it first.
+            let text = format!("state_path = \"{path}\"\n{}", sample());
+            let err = Config::parse(&text).unwrap_err().to_string();
+            assert!(err.starts_with("state_path (line 1): "), "{path}: {err}");
+        }
+        let text = format!("state_path = \"~/state/agent-bots.db\"\n{}", sample());
+        Config::parse(&text).unwrap();
     }
 
     fn sample() -> String {
@@ -1110,7 +1449,10 @@ events = ["ci_failure"]
             "permission_mode = \"acceptEdits\"",
         );
         let err = Config::parse(&non_plan).unwrap_err().to_string();
-        assert!(err.contains("plan") && err.contains("acceptEdits"), "{err}");
+        assert!(
+            err.contains("plan") && !err.contains("acceptEdits"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -716,11 +716,11 @@ impl Paced {
                     let Some(wait) = retry_after(&err) else {
                         return Err(err);
                     };
-                    if waited + wait > MAX_RETRY_WAIT {
+                    if waited.saturating_add(wait) > MAX_RETRY_WAIT {
                         return Err(err);
                     }
                     eprintln!("slack: {err}");
-                    waited += wait;
+                    waited = waited.saturating_add(wait);
                     gap = wait;
                     attempt += 1;
                 }
@@ -2401,6 +2401,49 @@ mod tests {
                 .is_err()
         );
         assert!(clock.now() - start <= CHANNEL_INTERVAL);
+    }
+
+    #[tokio::test]
+    async fn a_huge_retry_after_following_an_earlier_retry_fails_without_overflow() {
+        #[derive(Default)]
+        struct ThenHuge(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl SlackApi for ThenHuge {
+            async fn open_connection(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn bot_user_id(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn post(&self, _body: Value) -> anyhow::Result<String> {
+                let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+                Err(RateLimited {
+                    method: "chat.postMessage".into(),
+                    retry_after: if first {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::MAX
+                    },
+                }
+                .into())
+            }
+            async fn update(&self, _body: Value) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn delete(&self, _c: &str, _t: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+        }
+        let clock = Arc::new(FakeClock::default());
+        let api = Arc::new(ThenHuge::default());
+        let paced = Paced::new(api.clone(), clock.clone());
+        let err = paced
+            .post(message_body(CHANNEL, "x", None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(retry_after(&err), Some(Duration::MAX));
+        assert_eq!(api.0.load(Ordering::SeqCst), 2);
+        assert!(clock.now() <= MAX_RETRY_WAIT);
     }
 
     #[test]
