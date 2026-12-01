@@ -14,10 +14,10 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), PostHog event source (error-tracking issues that became big), follow-ups the agent schedules for itself (off by default), Slack mentions over Socket Mode (channel and thread conversations, live status); check-ins, GitHub, Sentry and PostHog events and follow-ups post to a Discord channel from the config, a channel that registered itself, or a Slack channel (see [Where proactive messages go](#where-proactive-messages-go)) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues), PostHog event source (error-tracking issues that became big), follow-ups the agent schedules for itself (off by default), channels where you write without mentioning the bot (`require_mention = false`, off by default), Slack mentions over Socket Mode (channel and thread conversations, live status); check-ins, GitHub, Sentry and PostHog events and follow-ups post to a Discord channel from the config, a channel that registered itself, or a Slack channel (see [Where proactive messages go](#where-proactive-messages-go)) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
 | Planned | more external event sources |
-| Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision. Channel auto-registration on Slack |
+| Not yet | Channel auto-registration on Slack |
 | Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), the PostHog source against a real PostHog (tested with fixture responses written from PostHog's API reference only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server, a follow-up firing through a real Discord channel and agent, the Slack source against a real Slack workspace (tested against a local WebSocket server and payloads from Slack's documentation only), proactive posts and follow-ups in a real Slack workspace (tested against a fake Web API only) |
 
 It has seven sources and two executors:
@@ -164,7 +164,10 @@ question is stored, so the answer works after a restart.
 the config file says so instead). Registered channels then behave exactly like
 configured ones: conversations, `new`, threads under them. A channel in the
 config always wins over a registration for the same id. Registrations are
-stored in the SQLite state (schema version 2) and loaded at startup.
+stored in the SQLite state and loaded at startup. A registration keeps the
+`require_mention` that `[discord.auto_register]` had when it was made (see
+[Channels without a mention](#channels-without-a-mention)); registrations from
+before that setting existed need a mention.
 Scheduled check-ins and GitHub and Sentry watches can post to a registered
 channel too; see [Where proactive messages go](#where-proactive-messages-go).
 
@@ -652,6 +655,105 @@ has looked (its cutoff, the start of its last successful poll).
   in the future (the clock was ahead and has been corrected) is replaced by
   the start time when a watch starts, so restarts still catch up on downtime.
 
+## Channels without a mention
+
+In a channel that exists only to talk to the bot, typing `@bot` every time is
+friction. Set `require_mention = false` on the channel, and every ordinary
+message from an allowed user there, and in its threads and forum posts, is a
+task, exactly as if it had mentioned the bot: the same conversation, `fresh`,
+queueing and one run at a time per conversation.
+
+```toml
+[[discord.channels]]
+channel_id = 234567890123456789
+project = "~/software-projects/example"
+executor = "t3"
+require_mention = false       # default true
+
+[discord.auto_register]
+# …
+require_mention = false       # what new registrations get; default true
+
+[[slack.channels]]
+channel_id = "C0EXAMPLE01"
+project = "~/software-projects/example"
+executor = "t3"
+require_mention = false       # default true
+```
+
+With `true` everywhere (the default) nothing changes, down to the Discord
+intents the bot asks for.
+
+**What is ignored, silently.** Messages from users not on the allowlist and
+from bots or apps (as before); system messages (joins, pins, thread-created
+notices, edits and other Slack subtypes: only ordinary messages and replies
+count); messages with no text; and **messages that start with `//`**, so you can
+leave a note in the channel that is not for the bot.
+
+**Command words.** A sentence that merely begins with a command word does not
+trigger it. Without a mention, `new` resets only when it is the whole message,
+and `use`, `create` and `unregister` are never commands. With a mention they
+work as everywhere else (`@bot new <task>`, `@bot unregister`). A channel
+without a route never registers itself from a plain message: auto-registration
+still needs a mention. A message that mentions the bot in such a channel is
+handled once.
+
+Replies to the bot's messages on Discord, threads on Slack, follow-ups and
+proactive messages work as in any other channel.
+
+**Privacy.** With this setting the bot *receives* every message in every channel
+it can see, not only the ones meant for it. Text from channels without a route,
+from users not on the allowlist, and from ignored messages is dropped as soon as
+it arrives: it is never logged, stored or sent anywhere, and the bot writes no
+log line about it. Keep the bot out of channels it has no business reading.
+
+### Discord setup
+
+Discord sends the text of a message that does not mention the bot only to bots
+with the privileged **Message Content** intent. The bot asks for it only when
+at least one route (a channel, `[discord.auto_register]`, or a stored
+registration) has `require_mention = false`.
+
+1. <https://discord.com/developers/applications> → your application → **Bot**.
+2. Under **Privileged Gateway Intents**, turn **Message Content Intent** on and
+   save. (A bot in 100 or more servers needs Discord's approval for it; a
+   private bot does not.)
+3. Set `require_mention = false` and restart agent-bots.
+
+If the intent is not turned on, Discord refuses the connection. The bot logs
+one line that names the setting and this portal path, and Discord stays off
+until you turn it on and restart; Slack, schedules and the event sources keep
+running, and it does not retry in a loop.
+
+### Slack setup
+
+Slack sends plain channel messages only to apps subscribed to the message
+events, with the matching history scopes (names from Slack's
+[`message.channels`](https://docs.slack.dev/reference/events/message.channels)
+and [`message.groups`](https://docs.slack.dev/reference/events/message.groups)
+event pages):
+
+| Channels | Bot event | Bot token scope |
+|---|---|---|
+| public | `message.channels` | `channels:history` |
+| private | `message.groups` | `groups:history` |
+
+1. <https://api.slack.com/apps> → your app → **OAuth & Permissions** → **Bot
+   Token Scopes**: add `channels:history`, and `groups:history` for private
+   channels.
+2. **Event Subscriptions** → **Subscribe to bot events**: add
+   `message.channels`, and `message.groups` for private channels. Keep
+   `app_mention`.
+3. Slack asks you to **reinstall the app** to the workspace after a scope
+   change: do it (**Install App** → **Reinstall to Workspace**). The bot token
+   usually stays the same; if Slack shows a new one, update `SLACK_BOT_TOKEN`.
+4. Set `require_mention = false` and restart agent-bots.
+
+Without those events and scopes, mentions keep working as before and plain
+messages simply never arrive. A mention arrives twice (as `app_mention` and as
+a message event); the bot acts on it once, keyed on the channel and the
+message's timestamp as well as the event id.
+
 ## Slack
 
 The bot can take mentions from Slack too, next to Discord. It uses Slack's
@@ -709,6 +811,8 @@ the same state table (platform `slack`):
 3. **OAuth & Permissions** → **Bot Token Scopes**: add only
    - `app_mentions:read` (receive the mentions), and
    - `chat:write` (post messages, and update and delete the bot's own).
+   - Only for channels with `require_mention = false`: `channels:history` and
+     `groups:history`; see [Channels without a mention](#channels-without-a-mention).
 4. **Event Subscriptions**: turn it on and, under **Subscribe to bot events**,
    add `app_mention`. With Socket Mode on, no request URL is needed.
 5. **Install App** to the workspace. The **Bot User OAuth Token** starts with
@@ -745,8 +849,9 @@ executor = "t3"
 
 ### Slack security notes
 
-- The same allowlist rules as Discord: only mentions, only listed users, only
-  listed channels; an empty allowlist allows nobody.
+- The same allowlist rules as Discord: only mentions (or plain messages where
+  `require_mention = false`), only listed users, only listed channels; an empty
+  allowlist allows nobody.
 - Agent output can only be read. Everything the bot did not write itself (the
   answer, the agent's latest words, error text, the project name) has `&`, `<`
   and `>` escaped as Slack's formatting rules prescribe, so it cannot mention a
@@ -770,7 +875,9 @@ executor = "t3"
 A Discord message becomes a prompt for a coding agent running on this machine,
 as your user.
 
-- The bot acts only on messages that **@mention it**, from a user in
+- The bot acts only on messages that **@mention it** (or any ordinary message,
+  in a channel with `require_mention = false`; see
+  [Channels without a mention](#channels-without-a-mention)), from a user in
   `discord.allowed_user_ids`, in a channel listed under `discord.channels`.
   Threads and forum posts inherit their configured parent’s route. Everything
   else is ignored without a reply. **An empty allowlist means nobody.**
@@ -901,7 +1008,9 @@ channels.
    - **Privileged Gateway Intents:** leave all three off. The bot connects with
      the `GUILDS` and `GUILD_MESSAGES` intents only. Discord includes the
      message text for messages that mention the bot even without the
-     privileged *Message Content* intent, and the bot only acts on mentions.
+     privileged *Message Content* intent. Only for channels with
+     `require_mention = false` turn **Message Content Intent** on; see
+     [Channels without a mention](#channels-without-a-mention).
 4. **OAuth2 → URL Generator** (or build the URL by hand):
    - Scopes: `bot`.
    - Bot permissions: **View Channels**, **Send Messages**,

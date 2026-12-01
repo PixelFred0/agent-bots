@@ -24,6 +24,10 @@ project = "~/software-projects/agent-bots"
 executor = "t3"            # "t3" or "claude"
 # worktree = "main"        # t3 only: run in a fresh git worktree based on this ref
 # conversation = "continue" # default: reuse this conversation’s run; or "fresh"
+# require_mention = false  # default true. false: every message from an allowed
+#                          # user here is a task, no @mention needed. Needs the
+#                          # Message Content intent; see README "Channels without
+#                          # a mention". Start a message with // to keep it from the bot.
 
 [[discord.channels]]
 channel_id = 345678901234567890
@@ -41,6 +45,8 @@ executor = "claude"
 # executor = "t3"                    # "t3" or "claude"
 # worktree = "main"                  # t3 only
 # category_id = 234567890123456789   # only channels in this category
+# require_mention = false            # what new registrations get (default true);
+#                                    # registering itself still needs a mention
 
 # Check-ins the bot starts by itself. Each runs its prompt on a clock and posts
 # in its channel only when the agent found something that needs you: the bot
@@ -133,6 +139,8 @@ the owner's review or answer? Do not change anything.
 # executor = "t3"
 # # worktree = "main"          # t3 only
 # # conversation = "continue"  # default; or "fresh"
+# # require_mention = false    # default true; needs the message.* events and
+# #                            # *:history scopes, see README "Channels without a mention"
 
 # Follow-ups the agent schedules for itself: it may end an answer with
 # `FOLLOW_UP_IN: 2h | check the deploy`, and the bot continues the same run in
