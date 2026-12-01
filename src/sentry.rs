@@ -164,6 +164,16 @@ impl SentryLevel {
         }
     }
 
+    /// The search filter for this level and the ones above it, in Sentry's
+    /// `key:[a, b]` list syntax.
+    pub fn query_filter(self) -> &'static str {
+        match self {
+            Self::Warning => "level:[warning, error, fatal]",
+            Self::Error => "level:[error, fatal]",
+            Self::Fatal => "level:fatal",
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Warning => "warning",
@@ -500,13 +510,23 @@ pub fn next_cursor(link: &str) -> Option<String> {
             })
         };
         if attr("rel") == Some("next") && attr("results") == Some("true") {
-            let cursor = attr("cursor")?;
+            // Prefer the `cursor` attribute; some documented headers carry the
+            // cursor only in the next URL's query. Only the cursor value is
+            // taken from that URL: the request is rebuilt on the configured
+            // base URL.
+            let cursor = attr("cursor").map(str::to_string).or_else(|| {
+                let target = attrs.first()?.strip_prefix('<')?.strip_suffix('>')?;
+                let url = Url::parse(target).ok()?;
+                url.query_pairs()
+                    .find(|(key, _)| key == "cursor")
+                    .map(|(_, value)| value.into_owned())
+            })?;
             let valid = !cursor.is_empty()
                 && cursor.len() <= 100
                 && cursor
                     .bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'-'));
-            return valid.then(|| cursor.to_string());
+            return valid.then_some(cursor);
         }
     }
     None
@@ -919,18 +939,37 @@ impl SentryClient {
     }
 
     /// Unresolved issues of `watch` first seen after `since`, newest first,
-    /// following up to [`MAX_PAGES`] pages.
+    /// following up to [`MAX_PAGES`] pages; logs a warning when issues may
+    /// have been left unread.
     pub async fn list_new_issues(
         &self,
         watch: &SentryWatch,
         since: DateTime<Utc>,
     ) -> anyhow::Result<Vec<SentryIssue>> {
+        let (issues, warning) = self.fetch_new_issues(watch, since).await?;
+        if let Some(warning) = warning {
+            eprintln!("warning: sentry {}: {warning}", watch.name());
+        }
+        Ok(issues)
+    }
+
+    /// [`Self::list_new_issues`] with the warning returned instead of logged.
+    async fn fetch_new_issues(
+        &self,
+        watch: &SentryWatch,
+        since: DateTime<Utc>,
+    ) -> anyhow::Result<(Vec<SentryIssue>, Option<String>)> {
         validate_slug(&watch.org)?;
         validate_slug(&watch.project)?;
         // Relative `firstSeen:-<minutes>m` is the documented issue search
         // syntax; one extra minute of margin, the exact cut is made locally.
         let minutes = (Utc::now() - since).num_minutes().max(0) + 2;
-        let query = format!("is:unresolved firstSeen:-{minutes}m");
+        // The level filter goes to the server so that lower-level issues
+        // cannot fill the pages; the local check stays as a second line.
+        let query = format!(
+            "is:unresolved {} firstSeen:-{minutes}m",
+            watch.min_level.query_filter()
+        );
         let mut issues = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
@@ -950,25 +989,37 @@ impl SentryClient {
                 }
             }
             let response = self.get(&url).await?;
-            issues.extend(parse_issues(&response.body)?);
+            let page = parse_issues(&response.body)?;
+            let full = page.len() >= PAGE_LIMIT;
+            issues.extend(page);
             cursor = response.link.as_deref().and_then(next_cursor);
             if cursor.is_none() {
-                return Ok(issues);
+                let warning = full.then(|| {
+                    format!(
+                        "a full page ({PAGE_LIMIT}) of new issues and no next page to follow; \
+                         older ones may not have been read"
+                    )
+                });
+                return Ok((issues, warning));
             }
         }
-        eprintln!(
-            "warning: sentry {}: more than {MAX_PAGES} full pages ({PAGE_LIMIT} each) of new \
-             issues; older ones were not read this poll",
-            watch.name()
+        let warning = format!(
+            "more than {MAX_PAGES} full pages ({PAGE_LIMIT} each) of new issues; older ones \
+             were not read this poll"
         );
-        Ok(issues)
+        Ok((issues, Some(warning)))
     }
 
-    pub async fn latest_event(&self, org: &str, issue_id: u64) -> anyhow::Result<LatestEvent> {
+    pub async fn latest_event(
+        &self,
+        org: &str,
+        issue_id: u64,
+        environment: Option<&str>,
+    ) -> anyhow::Result<LatestEvent> {
         validate_slug(org)?;
         let id = issue_id.to_string();
         validate_issue_id(&id)?;
-        let url = self.url(&[
+        let mut url = self.url(&[
             "api",
             "0",
             "organizations",
@@ -978,6 +1029,9 @@ impl SentryClient {
             "events",
             "latest",
         ])?;
+        if let Some(env) = environment {
+            url.query_pairs_mut().append_pair("environment", env);
+        }
         let response = self.get(&url).await?;
         parse_latest_event(&response.body)
     }
@@ -1012,7 +1066,10 @@ pub async fn triage_issue(
     route: &ChannelRoute,
     executor: &dyn Executor,
 ) -> Outcome {
-    let event = match client.latest_event(&watch.org, issue.id).await {
+    let event = match client
+        .latest_event(&watch.org, issue.id, watch.environment.as_deref())
+        .await
+    {
         Ok(event) => Some(event),
         Err(err) => {
             eprintln!(
@@ -1530,6 +1587,18 @@ mod tests {
             None
         );
         assert_eq!(next_cursor(""), None);
+
+        // Cursor only inside the next URL, as in Sentry's pagination docs.
+        let url_only = "<https://sentry.io/api/0/organizations/example-org/issues/?&cursor=0:0:1>; rel=\"previous\"; results=\"false\", <https://evil.example/elsewhere/?&cursor=0:100:0>; rel=\"next\"; results=\"true\"";
+        assert_eq!(next_cursor(url_only).as_deref(), Some("0:100:0"));
+        assert_eq!(
+            next_cursor(&url_only.replace("cursor=0:100:0", "cursor=0:1%26x%3Dy")),
+            None
+        );
+        assert_eq!(
+            next_cursor(&url_only.replace("results=\"true\"", "results=\"false\"")),
+            None
+        );
     }
 
     #[test]
@@ -1663,11 +1732,171 @@ mod tests {
         assert!(first.contains(&("environment".into(), "production".into())));
         assert!(first.contains(&("sort".into(), "new".into())));
         assert!(first.contains(&("limit".into(), "100".into())));
-        assert!(first.contains(&("query".into(), "is:unresolved firstSeen:-12m".into())));
+        assert!(first.contains(&(
+            "query".into(),
+            "is:unresolved level:[error, fatal] firstSeen:-12m".into()
+        )));
         assert!(
             requests[1]
                 .query_pairs()
                 .any(|(k, v)| k == "cursor" && v == "0:100:0")
+        );
+    }
+
+    #[tokio::test]
+    async fn every_min_level_puts_its_level_filter_in_the_query() {
+        for (level, filter) in [
+            (SentryLevel::Warning, "level:[warning, error, fatal]"),
+            (SentryLevel::Error, "level:[error, fatal]"),
+            (SentryLevel::Fatal, "level:fatal"),
+        ] {
+            let transport = FakeTransport::new(vec![(ORG_ISSUES_PATH, ok("[]"))]);
+            let client = SentryClient::new(transport.clone(), base());
+            let watch = SentryWatch {
+                min_level: level,
+                ..watch()
+            };
+            client.list_new_issues(&watch, Utc::now()).await.unwrap();
+            let query: String = transport.requests.lock().unwrap()[0]
+                .query_pairs()
+                .find(|(k, _)| k == "query")
+                .unwrap()
+                .1
+                .into_owned();
+            assert!(
+                query.starts_with(&format!("is:unresolved {filter} ")),
+                "{query}"
+            );
+        }
+    }
+
+    /// Stands in for a server that applies the level filter: 500 newer
+    /// warnings and one older error. With the filter in the query the error
+    /// arrives on the first page; without it five pages of warnings would
+    /// hide it.
+    struct LevelFilteringTransport {
+        requests: Mutex<Vec<Url>>,
+    }
+
+    #[async_trait]
+    impl Transport for LevelFilteringTransport {
+        async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
+            self.requests.lock().unwrap().push(url.clone());
+            let query: String = url
+                .query_pairs()
+                .find(|(k, _)| k == "query")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            let mut all: Vec<String> = (0..500)
+                .map(|n| {
+                    format!(
+                        r#"{{"id": "{}", "level": "warning", "firstSeen": "{}"}}"#,
+                        10_000 + n,
+                        (Utc::now() - TimeDelta::seconds(n)).to_rfc3339()
+                    )
+                })
+                .collect();
+            all.push(format!(
+                r#"{{"id": "42", "level": "error", "firstSeen": "{}"}}"#,
+                (Utc::now() - TimeDelta::minutes(30)).to_rfc3339()
+            ));
+            let matching: Vec<String> = all
+                .into_iter()
+                .filter(|issue| {
+                    !query.contains("level:[error, fatal]") || !issue.contains("warning")
+                })
+                .collect();
+            let offset: usize = url
+                .query_pairs()
+                .find(|(k, _)| k == "cursor")
+                .and_then(|(_, v)| v.split(':').nth(1).and_then(|o| o.parse().ok()))
+                .unwrap_or(0);
+            let page: Vec<String> = matching
+                .iter()
+                .skip(offset)
+                .take(PAGE_LIMIT)
+                .cloned()
+                .collect();
+            let more = offset + PAGE_LIMIT < matching.len();
+            Ok(HttpResponse {
+                status: 200,
+                link: Some(format!(
+                    "<https://sentry.io/x>; rel=\"next\"; results=\"{more}\"; cursor=\"0:{}:0\"",
+                    offset + PAGE_LIMIT
+                )),
+                body: format!("[{}]", page.join(",")),
+                ..HttpResponse::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn many_newer_warnings_do_not_hide_an_older_error() {
+        let transport = Arc::new(LevelFilteringTransport {
+            requests: Mutex::new(Vec::new()),
+        });
+        let client = SentryClient::new(transport.clone(), base());
+        let mut seen = HashSet::new();
+        let picked = poll_watch(
+            &client,
+            &watch(),
+            Utc::now() - TimeDelta::hours(1),
+            &mut seen,
+        )
+        .await
+        .unwrap();
+        assert_eq!(picked.iter().map(|i| i.id).collect::<Vec<_>>(), vec![42]);
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn full_page_without_a_followable_next_link_still_returns_the_page() {
+        let page: Vec<String> = (0..PAGE_LIMIT)
+            .map(|n| {
+                format!(
+                    r#"{{"id": "{}", "level": "error", "firstSeen": "2026-12-01T00:10:00Z"}}"#,
+                    n + 1
+                )
+            })
+            .collect();
+        let transport = FakeTransport::new(vec![(
+            ORG_ISSUES_PATH,
+            HttpResponse {
+                // A next link whose cursor is not acceptable: not followed.
+                link: Some(
+                    "<https://sentry.io/x?cursor=evil%20x>; rel=\"next\"; results=\"true\"".into(),
+                ),
+                ..ok(&format!("[{}]", page.join(",")))
+            },
+        )]);
+        let client = SentryClient::new(transport.clone(), base());
+        let (issues, warning) = client.fetch_new_issues(&watch(), Utc::now()).await.unwrap();
+        assert_eq!(issues.len(), PAGE_LIMIT);
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+        assert!(warning.unwrap().contains("full page"));
+
+        // A short last page gives no warning.
+        let transport = FakeTransport::new(vec![(ORG_ISSUES_PATH, ok(ISSUES_FIXTURE))]);
+        let client = SentryClient::new(transport, base());
+        let (_, warning) = client.fetch_new_issues(&watch(), Utc::now()).await.unwrap();
+        assert_eq!(warning, None);
+    }
+
+    #[tokio::test]
+    async fn latest_event_request_carries_the_watch_environment() {
+        let path = "/api/0/organizations/example-org/issues/4507/events/latest/";
+        let transport = FakeTransport::new(vec![(path, ok(EVENT_FIXTURE))]);
+        let client = SentryClient::new(transport.clone(), base());
+        client
+            .latest_event("example-org", 4507, Some("production"))
+            .await
+            .unwrap();
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].query(),
+            Some("environment=production"),
+            "{}",
+            requests[0]
         );
     }
 
