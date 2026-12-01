@@ -95,6 +95,20 @@ the owner's review or answer? Do not change anything.
 # poll_secs = 120                    # default 120, minimum 60
 # max_runs_per_hour = 6              # default 6, minimum 1
 
+# Slack over Socket Mode (see README "Slack"). The tokens are NOT set here:
+# export SLACK_APP_TOKEN (xapp-…, connections:write) and SLACK_BOT_TOKEN
+# (xoxb-…, app_mentions:read and chat:write). Without [slack], no connection.
+# [slack]
+# allowed_user_ids = ["U0EXAMPLE01"]   # empty or missing = nobody
+# team_id = "T0EXAMPLE01"              # optional: ignore other workspaces
+#
+# [[slack.channels]]
+# channel_id = "C0EXAMPLE01"
+# project = "~/software-projects/example"
+# executor = "t3"
+# # worktree = "main"          # t3 only
+# # conversation = "continue"  # default; or "fresh"
+
 # Follow-ups the agent schedules for itself: it may end an answer with
 # `FOLLOW_UP_IN: 2h | check the deploy`, and the bot continues the same run in
 # the same channel then, posting only if there is something new. Off by default.
