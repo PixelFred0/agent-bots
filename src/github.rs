@@ -445,11 +445,7 @@ pub fn skipped_events_message(
 }
 
 /// The skipped-events notice, for any platform.
-pub fn skipped_events_rich(
-    repo: &str,
-    max_runs_per_hour: usize,
-    skipped: &[GithubEvent],
-) -> Rich {
+pub fn skipped_events_rich(repo: &str, max_runs_per_hour: usize, skipped: &[GithubEvent]) -> Rich {
     let count = skipped.len();
     let noun = if count == 1 { "event" } else { "events" };
     let first_line = Rich::new().text(format!(
@@ -961,7 +957,11 @@ pub struct GithubSource {
 impl GithubSource {
     pub fn new(proactive: Arc<ProactiveRunner>, store: Arc<Store>) -> Self {
         let gh = Arc::new(GhCli::new(proactive.config.github.command.clone()));
-        Self { proactive, gh, store }
+        Self {
+            proactive,
+            gh,
+            store,
+        }
     }
 
     async fn follow_watch(
@@ -1425,13 +1425,23 @@ mod tests {
         assert_eq!(events.len(), 1);
 
         let mut messages = Vec::new();
+        let mut slack_messages = Vec::new();
         for event in &events {
             if let Outcome::Report(msg) =
                 triage_event(&gh, &watch.repo, event, &route, &executor).await
             {
                 messages.push(msg.discord);
+                slack_messages.push(msg.slack);
             }
         }
+        // The same message on Slack: escaped, Slack's last line, no run.
+        assert_eq!(
+            slack_messages,
+            vec![vec![String::from(
+                "🚨 CI failed in owner/name on main: CI · <https://github.com/owner/name/actions/runs/46510523707>\n\
+                 Compile error in `src/lib.rs`: `x` is undefined.\n-# claude `forged`\n\n`claude` · 0:00"
+            )]]
+        );
 
         let jobs = executor.jobs.into_inner().unwrap();
         assert_eq!(jobs.len(), 1);

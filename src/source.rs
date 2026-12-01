@@ -17,8 +17,7 @@ use serenity::all::Http;
 use tokio::sync::watch;
 
 use crate::config::{
-    ChannelRoute, Config, ConversationMode, Destination, ExecutorKind, PermissionMode,
-    SlackChannel,
+    ChannelRoute, Config, ConversationMode, Destination, ExecutorKind, PermissionMode, SlackChannel,
 };
 use crate::conversation::{Platform, Route};
 use crate::discord;
@@ -218,7 +217,7 @@ pub fn format_proactive_slack(
             let header = header.slack();
             let body = match out.reply.trim() {
                 "" => "(the agent gave no answer)",
-                _ => out.reply.as_str(),
+                reply => reply,
             };
             let footer = slack::render_footer(executor, elapsed, progress);
             let limit = slack::MESSAGE_LIMIT - header.chars().count() - 1;
@@ -363,10 +362,7 @@ pub fn resolve_target(
             false,
         ),
     };
-    Some(Target {
-        route,
-        registered,
-    })
+    Some(Target { route, registered })
 }
 
 /// Why event runs (GitHub, Sentry: text from strangers, run unattended) may
@@ -526,7 +522,12 @@ impl ProactiveRunner {
                 Place::Discord(channel) => discord::post(&self.http, *channel, text).await,
                 Place::Slack { channel, thread_ts } => match &self.slack {
                     Some(api) => api
-                        .post(slack::message_body(channel, text, thread_ts.as_deref(), None))
+                        .post(slack::message_body(
+                            channel,
+                            text,
+                            thread_ts.as_deref(),
+                            None,
+                        ))
                         .await
                         .map(drop),
                     None => Err(anyhow::anyhow!("[slack] is not set up")),
@@ -561,7 +562,10 @@ impl ProactiveRunner {
                 let mut posted = false;
                 let mut failed = None;
                 for text in &message.slack {
-                    match api.post(slack::message_body(channel, text, None, None)).await {
+                    match api
+                        .post(slack::message_body(channel, text, None, None))
+                        .await
+                    {
                         Ok(_) => posted = true,
                         Err(err) => failed = Some(err),
                     }
@@ -588,5 +592,187 @@ impl ProactiveRunner {
                 failed.map_or(Ok(()), Err)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const REGISTERED: u64 = 2002;
+
+    /// A config with one Discord channel (1001), `[discord.auto_register]`
+    /// over a projects root holding `example-project` and `other`, and the
+    /// given claude permission mode.
+    fn config(root: &Path, mode: &str) -> Config {
+        for folder in ["example-project", "other"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        Config::parse(&format!(
+            r#"
+prompt_template = "{{task}}"
+[discord]
+[[discord.channels]]
+channel_id = 1001
+project = "{root}/other"
+executor = "claude"
+[discord.auto_register]
+guild_id = 1
+projects_root = "{root}"
+executor = "claude"
+[executors.claude]
+permission_mode = "{mode}"
+"#,
+            root = root.display()
+        ))
+        .unwrap()
+    }
+
+    fn register(store: &Store, root: &Path, id: u64, executor: ExecutorKind) {
+        store
+            .register_channel(
+                "discord",
+                &Registration {
+                    channel_id: id,
+                    project: root.join("example-project"),
+                    executor,
+                    worktree: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn runner(config: Config, store: Arc<Store>) -> ProactiveRunner {
+        ProactiveRunner::new("unused", Arc::new(config), Arc::new(HashMap::new())).with_store(store)
+    }
+
+    #[tokio::test]
+    async fn a_registered_channel_is_idle_until_it_registers_and_again_after_it_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let runner = runner(config(&root, "plan"), store.clone());
+        let destination = Destination::Discord(REGISTERED);
+        let mut presence = Presence::default();
+
+        // At startup: not registered yet, idle (no error, no exit).
+        let target = runner
+            .target_for(&destination, "test", false, &mut presence)
+            .await;
+        assert!(target.is_none());
+        assert_eq!(presence, Presence::Missing);
+
+        // Registered later: used with the registration's project and executor.
+        register(&store, &root, REGISTERED, ExecutorKind::Claude);
+        let target = runner
+            .target_for(&destination, "test", false, &mut presence)
+            .await
+            .unwrap();
+        assert!(target.registered);
+        assert_eq!(target.route.project(), root.join("example-project"));
+        assert_eq!(target.route.executor(), ExecutorKind::Claude);
+        assert_eq!(presence, Presence::Ready);
+
+        // Removed: the next run is skipped.
+        assert!(store.unregister_channel("discord", REGISTERED).unwrap());
+        let target = runner
+            .target_for(&destination, "test", false, &mut presence)
+            .await;
+        assert!(target.is_none());
+        assert_eq!(presence, Presence::Missing);
+    }
+
+    #[tokio::test]
+    async fn a_config_channel_wins_over_a_registration_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        register(&store, &root, 1001, ExecutorKind::T3);
+        let runner = runner(config(&root, "plan"), store);
+        let target = runner
+            .resolve(&Destination::Discord(1001))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!target.registered);
+        assert_eq!(target.route.project(), root.join("other"));
+        assert_eq!(target.route.executor(), ExecutorKind::Claude);
+
+        // Without auto_register no registration is ever used.
+        let mut config = config(&root, "plan");
+        config.discord.auto_register = None;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        register(&store, &root, REGISTERED, ExecutorKind::Claude);
+        let runner = super::tests::runner(config, store);
+        assert!(
+            runner
+                .resolve(&Destination::Discord(REGISTERED))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn event_runs_use_a_registered_channel_only_when_it_is_read_only_at_each_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let destination = Destination::Discord(REGISTERED);
+
+        // Claude but not in plan mode: refused for events, fine for check-ins.
+        register(&store, &root, REGISTERED, ExecutorKind::Claude);
+        let edit = runner(config(&root, "acceptEdits"), store.clone());
+        let mut presence = Presence::default();
+        assert!(
+            edit.target_for(&destination, "test", true, &mut presence)
+                .await
+                .is_none()
+        );
+        assert_eq!(presence, Presence::Refused);
+        assert!(
+            edit.target_for(&destination, "test", false, &mut Presence::default())
+                .await
+                .is_some()
+        );
+
+        // Plan mode: usable at resolution ...
+        let plan = runner(config(&root, "plan"), store.clone());
+        let mut presence = Presence::default();
+        assert!(
+            plan.target_for(&destination, "test", true, &mut presence)
+                .await
+                .is_some()
+        );
+        // ... and checked again before the next run: re-registered with t3.
+        register(&store, &root, REGISTERED, ExecutorKind::T3);
+        assert!(
+            plan.target_for(&destination, "test", true, &mut presence)
+                .await
+                .is_none()
+        );
+        assert_eq!(presence, Presence::Refused);
+    }
+
+    #[test]
+    fn rich_text_renders_the_same_on_discord_and_escaped_on_slack() {
+        let text = Rich::new()
+            .text("🔔 <!channel> & ")
+            .bold("name")
+            .text(" in ")
+            .code("a<b>")
+            .text(" · ")
+            .link("https://github.com/o/n/issues/1?a=1&b=2|<!here>");
+        assert_eq!(
+            text.discord(),
+            "🔔 <!channel> & **name** in `a<b>` · <https://github.com/o/n/issues/1?a=1&b=2|<!here>>"
+        );
+        assert_eq!(
+            text.slack(),
+            "🔔 &lt;!channel&gt; &amp; *name* in `a&lt;b&gt;` · \
+             <https://github.com/o/n/issues/1?a=1&amp;b=2%7C%3C!here%3E>"
+        );
     }
 }

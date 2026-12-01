@@ -15,13 +15,15 @@ use chrono::{Datelike, Days, NaiveDate, NaiveDateTime, TimeDelta, Weekday};
 use serde::Deserialize;
 use tokio::task::JoinSet;
 
+use crate::config::Destination;
 #[cfg(test)]
 use crate::config::ExecutorKind;
-use crate::config::Destination;
 use crate::conversation::Route;
 use crate::discord;
 use crate::executor::{Executor, Job};
-use crate::source::{self, Message, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source};
+use crate::source::{
+    self, Message, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source,
+};
 
 /// A tick noticed later than this (the Mac was asleep, the bot was down) is
 /// skipped instead of run late.
@@ -314,7 +316,11 @@ pub fn checkin_message(
 }
 
 /// Runs one check-in to its end. Posting is the caller's job.
-pub async fn check_in(schedule: &Schedule, route: &(dyn Route + Sync), executor: &dyn Executor) -> Outcome {
+pub async fn check_in(
+    schedule: &Schedule,
+    route: &(dyn Route + Sync),
+    executor: &dyn Executor,
+) -> Outcome {
     let job = Job {
         project: route.project().to_path_buf(),
         prompt: checkin_prompt(schedule),

@@ -458,7 +458,9 @@ pub async fn report_poll_failure(
             .append(what)
             .text(" has been failing for over 30 minutes:\n")
             .text(discord::neutralize_footers(&err.to_string()));
-        poster.post(destination, label, &Message::notice(&notice)).await;
+        poster
+            .post(destination, label, &Message::notice(&notice))
+            .await;
     }
 }
 

@@ -1292,10 +1292,8 @@ impl SlackSource {
 /// post (mentions and proactive messages alike).
 pub fn web_api(tokens: Tokens) -> anyhow::Result<(Arc<WebApi>, Arc<dyn SlackApi>)> {
     let api = Arc::new(WebApi::new(tokens)?);
-    let paced: Arc<dyn SlackApi> = Arc::new(Paced::new(
-        api.clone(),
-        Arc::new(TokioClock::default()),
-    ));
+    let paced: Arc<dyn SlackApi> =
+        Arc::new(Paced::new(api.clone(), Arc::new(TokioClock::default())));
     Ok((api, paced))
 }
 
@@ -2527,5 +2525,360 @@ mod tests {
         })
         .await;
         task.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // Proactive messages and follow-ups on Slack
+    // -----------------------------------------------------------------------
+
+    /// Answers in order; every run gets reference `ref-N` and our T3 link.
+    #[derive(Default)]
+    struct Answers {
+        replies: Mutex<std::collections::VecDeque<String>>,
+        jobs: Mutex<Vec<Job>>,
+    }
+
+    impl Answers {
+        fn new(replies: &[&str]) -> Arc<Self> {
+            let answers = Self::default();
+            answers
+                .replies
+                .lock()
+                .unwrap()
+                .extend(replies.iter().map(|r| r.to_string()));
+            Arc::new(answers)
+        }
+    }
+
+    #[async_trait]
+    impl Executor for Answers {
+        async fn run(&self, job: &Job, progress: &ProgressSender) -> anyhow::Result<RunOutput> {
+            let n = {
+                let mut jobs = self.jobs.lock().unwrap();
+                jobs.push(job.clone());
+                jobs.len()
+            };
+            progress.send_modify(|p| p.link = Some(OUR_LINK.into()));
+            Ok(RunOutput {
+                reply: self.replies.lock().unwrap().pop_front().unwrap_or_default(),
+                reference: Some(format!("ref-{n}")),
+            })
+        }
+    }
+
+    fn slack_mention(task: &str, thread_ts: Option<&str>) -> Mention {
+        Mention {
+            event_id: "Ev9".into(),
+            channel: CHANNEL.into(),
+            user: USER.into(),
+            task: task.into(),
+            ts: "1700000009.000001".into(),
+            thread_ts: thread_ts.map(Into::into),
+        }
+    }
+
+    fn proactive(
+        config: Arc<Config>,
+        executor: Arc<dyn Executor>,
+        api: Arc<dyn SlackApi>,
+        store: Arc<Store>,
+    ) -> Arc<crate::source::ProactiveRunner> {
+        let executors: Executors = HashMap::from([(ExecutorKind::T3, executor)]);
+        Arc::new(
+            crate::source::ProactiveRunner::new("unused", config, Arc::new(executors))
+                .with_slack(Some(api))
+                .with_store(store),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_slack_schedule_posts_once_stores_the_run_and_the_next_mention_continues_it() {
+        let mut config = bot_config(ConversationMode::Continue);
+        config.schedules.push(
+            toml::from_str(&format!(
+                "name = \"check\"\nslack_channel_id = \"{CHANNEL}\"\nat = \"08:00\"\nprompt = \"look\""
+            ))
+            .unwrap(),
+        );
+        let config = Arc::new(config);
+        let executor = Answers::new(&["CI is red on main.", "It is green again."]);
+        let api = FakeApi::new(SOCKET_URL);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
+
+        crate::schedule::run_once(runner, "check").await.unwrap();
+
+        let posts = api.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["channel"], CHANNEL);
+        assert!(posts[0].get("thread_ts").is_none());
+        assert_eq!(posts[0]["link_names"], false);
+        assert_eq!(
+            posts[0]["text"],
+            format!(
+                "🔔 Check-in *check* in `example`\nCI is red on main.\n\n`t3` · 0:00 · <{OUR_LINK}|open in T3>"
+            )
+        );
+        let stored = store
+            .conversation("slack", CHANNEL, std::path::Path::new("/example"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.reference, "ref-1");
+
+        let executors: Executors =
+            HashMap::from([(ExecutorKind::T3, executor.clone() as Arc<dyn Executor>)]);
+        let bot = SlackBot {
+            config,
+            executors: Arc::new(executors),
+            store: store.clone(),
+            locks: Arc::new(ConversationLocks::default()),
+            api: api.clone(),
+        };
+        bot.handle(slack_mention("is it still red?", None)).await;
+        let jobs = executor.jobs.lock().unwrap().clone();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].continue_from.as_deref(), Some("ref-1"));
+        assert_eq!(jobs[1].prompt, "is it still red?");
+    }
+
+    #[tokio::test]
+    async fn proactive_slack_posts_escape_hostile_text_split_and_are_paced() {
+        use crate::source::{Message, Rich, run_proactive_job};
+        let api = FakeApi::new(SOCKET_URL);
+        let clock = Arc::new(FakeClock::default());
+        *api.clock.lock().unwrap() = Some(clock.clone());
+        // The first post is rate limited for 3 seconds.
+        *api.limit_attempt.lock().unwrap() = Some((0, Duration::from_secs(3)));
+        let paced: Arc<dyn SlackApi> = Arc::new(Paced::new(api.clone(), clock.clone()));
+        let long = format!("{HOSTILE}\n{}", "word ".repeat(1_500));
+        let executor = Answers::new(&[&long]);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let runner = proactive(
+            Arc::new(bot_config(ConversationMode::Continue)),
+            executor.clone(),
+            paced,
+            store,
+        );
+        let job = Job {
+            project: "/example".into(),
+            prompt: "triage".into(),
+            title: "t".into(),
+            worktree: None,
+            continue_from: None,
+        };
+        let header = Rich::new()
+            .text(format!("📝 New issue #1 in owner/name: {HOSTILE}"))
+            .text(" · ")
+            .link("https://github.com/owner/name/issues/1");
+        let crate::source::Outcome::Report(message) =
+            run_proactive_job(&job, ExecutorKind::T3, executor.as_ref(), &header, &header).await
+        else {
+            panic!("expected a report");
+        };
+        let destination = crate::config::Destination::Slack(CHANNEL.into());
+        runner.post(&destination, "test", &message).await;
+        // A notice (skipped events, a failing poll) is escaped the same way.
+        let notice = Message::notice(&Rich::new().text(HOSTILE));
+        runner.post(&destination, "test", &notice).await;
+
+        let posts = api.posts.lock().unwrap().clone();
+        assert!(posts.len() >= 3, "the long answer is split");
+        for post in &posts {
+            let text = post["text"].as_str().unwrap();
+            assert!(text.chars().count() <= MESSAGE_LIMIT);
+            let rest =
+                without_our_link(post).replace("<https://github.com/owner/name/issues/1>", "");
+            assert!(!rest.contains('<'), "{rest}");
+            assert!(!rest.contains('>'), "{rest}");
+            assert!(!text.contains("-# "), "no Discord footer on Slack");
+            assert!(!text.contains("ref-1"), "no run reference in the text");
+        }
+        assert!(
+            posts[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("📝 New issue #1")
+        );
+        assert_eq!(
+            api.attempts.lock().unwrap().len(),
+            posts.len() + 1,
+            "the rate-limited post was tried again"
+        );
+        assert!(
+            clock
+                .sleeps
+                .lock()
+                .unwrap()
+                .contains(&Duration::from_secs(3))
+        );
+    }
+
+    #[tokio::test]
+    async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
+        use crate::followup::{self, Fired, Firing};
+        use crate::source::Place;
+        use std::sync::atomic::AtomicI64;
+
+        let thread = "1700000001.000001";
+        let key = format!("{CHANNEL}:{thread}");
+        let config = Arc::new(bot_config(ConversationMode::Continue));
+        let executor = Answers::new(&[
+            "Deploy started.\nFOLLOW_UP_IN: 2h | check the deploy <!channel>",
+            "The deploy <!here> finished.",
+        ]);
+        let executors: Executors =
+            HashMap::from([(ExecutorKind::T3, executor.clone() as Arc<dyn Executor>)]);
+        let executors = Arc::new(executors);
+        let api = FakeApi::new(SOCKET_URL);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let locks = Arc::new(ConversationLocks::default());
+        let bot = SlackBot {
+            config: config.clone(),
+            executors: executors.clone(),
+            store: store.clone(),
+            locks: locks.clone(),
+            api: api.clone(),
+        };
+
+        // 1. A mention in a thread: the new run learns the directive; the
+        // answer's directive is stripped, stored and shown in the last line.
+        bot.handle(slack_mention("deploy it", Some(thread))).await;
+        assert!(
+            executor.jobs.lock().unwrap()[0]
+                .prompt
+                .contains("FOLLOW_UP_IN")
+        );
+        let answer = api.posts.lock().unwrap().last().unwrap().clone();
+        let text = answer["text"].as_str().unwrap();
+        assert_eq!(answer["thread_ts"], thread);
+        assert!(!text.contains("FOLLOW_UP_IN"), "{text}");
+        assert!(
+            text.ends_with("· ⏰ follow-up in 2h: check the deploy &lt;!channel&gt;"),
+            "{text}"
+        );
+        let row = store.follow_up("slack", &key).unwrap().unwrap();
+        assert_eq!((row.channel_id, row.route_channel_id), (0, 0));
+        assert_eq!(row.run.reference, "ref-1");
+        assert_eq!(
+            followup::place_of(Platform::Slack, &row),
+            Some(Place::Slack {
+                channel: CHANNEL.into(),
+                thread_ts: Some(thread.into()),
+            })
+        );
+
+        // 2. Not yet due; then due: it continues the run in the thread.
+        let now = Arc::new(AtomicI64::new(row.due_at - 60));
+        let clock_now = now.clone();
+        let firing = Firing {
+            config: config.clone(),
+            store: store.clone(),
+            locks,
+            executors,
+            clock: followup::Clock {
+                now: Arc::new(move || clock_now.load(Ordering::SeqCst)),
+                local: |unix| {
+                    chrono::DateTime::from_timestamp(unix, 0)
+                        .unwrap()
+                        .naive_utc()
+                },
+                from_local: |local| Some(local.and_utc().timestamp()),
+            },
+        };
+        let none = std::collections::HashSet::new();
+        let due = |store: &Store| {
+            followup::candidates_on(
+                Platform::Slack,
+                store,
+                &config.follow_ups,
+                &firing.clock,
+                &none,
+            )
+            .unwrap()
+        };
+        assert!(due(&store).is_empty());
+        now.store(row.due_at + 60, Ordering::SeqCst);
+        let due = due(&store);
+        assert_eq!(due, vec![row.clone()]);
+        let Fired::Post(messages) = firing.fire_on(Platform::Slack, row.clone()).await.unwrap()
+        else {
+            panic!("expected a post");
+        };
+        let jobs = executor.jobs.lock().unwrap().clone();
+        assert_eq!(jobs[1].continue_from.as_deref(), Some("ref-1"));
+        assert!(jobs[1].prompt.contains("check the deploy"));
+        assert_eq!(
+            messages,
+            vec![format!(
+                "⏰ Follow-up in `example`\nThe deploy &lt;!here&gt; finished.\n\n`t3` · 0:00 · <{OUR_LINK}|open in T3>"
+            )]
+        );
+        let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
+        let place = followup::place_of(Platform::Slack, &row).unwrap();
+        runner.post_texts(&place, "test", &messages).await;
+        let posted = api.posts.lock().unwrap().last().unwrap().clone();
+        assert_eq!(posted["channel"], CHANNEL);
+        assert_eq!(posted["thread_ts"], thread);
+        // Fired once: the row is gone, the run moved on.
+        assert!(store.follow_up("slack", &key).unwrap().is_none());
+        let stored = store
+            .conversation("slack", &key, std::path::Path::new("/example"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.reference, "ref-2");
+    }
+
+    #[tokio::test]
+    async fn a_slack_follow_up_is_dropped_when_its_key_or_run_does_not_match_and_new_clears_it() {
+        use crate::followup::{self, Fired};
+        let config = Arc::new(bot_config(ConversationMode::Continue));
+        let executor = Answers::new(&["Started.\nFOLLOW_UP_IN: 1h | look"]);
+        let executors: Executors =
+            HashMap::from([(ExecutorKind::T3, executor.clone() as Arc<dyn Executor>)]);
+        let api = FakeApi::new(SOCKET_URL);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let bot = SlackBot {
+            config: config.clone(),
+            executors: Arc::new(executors),
+            store: store.clone(),
+            locks: Arc::new(ConversationLocks::default()),
+            api: api.clone(),
+        };
+        bot.handle(slack_mention("start", None)).await;
+        let row = store.follow_up("slack", CHANNEL).unwrap().unwrap();
+
+        // A key that is not a channel (or channel and thread), or a row that
+        // names a channel id, has no place.
+        for (key, channel_id) in [
+            ("general", 0),
+            ("C0EXAMPLE01:not-a-ts", 0),
+            ("C0EXAMPLE01:1.2:3", 0),
+            (CHANNEL, 5),
+        ] {
+            let mut bad = row.clone();
+            bad.conversation_id = key.into();
+            bad.channel_id = channel_id;
+            assert_eq!(followup::place_of(Platform::Slack, &bad), None, "{key}");
+        }
+        let mut bad = row.clone();
+        bad.channel_id = 5;
+        store.set_follow_up("slack", &bad).unwrap();
+        let firing = followup::Firing {
+            config: config.clone(),
+            store: store.clone(),
+            locks: Arc::new(ConversationLocks::default()),
+            executors: Arc::new(HashMap::new()),
+            clock: followup::Clock::system(),
+        };
+        assert!(matches!(
+            firing.fire_on(Platform::Slack, bad).await.unwrap(),
+            Fired::Dropped(_)
+        ));
+        assert!(store.follow_up("slack", CHANNEL).unwrap().is_none());
+
+        // `new` clears a pending follow-up.
+        store.set_follow_up("slack", &row).unwrap();
+        bot.handle(slack_mention("new", None)).await;
+        assert!(store.follow_up("slack", CHANNEL).unwrap().is_none());
     }
 }

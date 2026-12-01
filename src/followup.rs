@@ -371,8 +371,11 @@ fn schedule(
     let Some(reference) = origin.reference.as_ref().filter(|r| valid_reference(r)) else {
         return Ok("follow-up not scheduled: no run to continue".into());
     };
-    if store.fired_since(platform.store_name(), &origin.conversation_id, now - DAY_SECS)?
-        >= settings.max_per_day
+    if store.fired_since(
+        platform.store_name(),
+        &origin.conversation_id,
+        now - DAY_SECS,
+    )? >= settings.max_per_day
     {
         return Ok("follow-up not scheduled: daily limit".into());
     }
@@ -586,7 +589,7 @@ pub fn fired_message_slack(
     let header = format!("⏰ Follow-up in `{}`", slack::escape(project));
     let body = match body.trim() {
         "" => "(the agent gave no answer)",
-        _ => body,
+        body => body,
     };
     let footer = slack::render_footer(executor, elapsed, progress);
     let footer = match part {
@@ -990,7 +993,8 @@ impl Source for FollowUpSource {
                         in_flight.clone(),
                     );
                     tokio::spawn(async move {
-                        let label = format!("follow-up in {} {conversation}", platform.store_name());
+                        let label =
+                            format!("follow-up in {} {conversation}", platform.store_name());
                         let place = place_of(platform, &follow_up);
                         let fired = firing.fire_on(platform, follow_up).await;
                         let messages = match fired {
@@ -1024,10 +1028,7 @@ impl Source for FollowUpSource {
                         if let Some(place) = place {
                             proactive.post_texts(&place, &label, &messages).await;
                         }
-                        in_flight
-                            .lock()
-                            .unwrap()
-                            .remove(&(platform, conversation));
+                        in_flight.lock().unwrap().remove(&(platform, conversation));
                     });
                 }
             }
