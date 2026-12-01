@@ -10,6 +10,7 @@ mod followup;
 mod github;
 mod http;
 mod poll;
+mod posthog;
 mod register;
 mod schedule;
 mod sentry;
@@ -26,19 +27,23 @@ use tokio::task::JoinSet;
 use crate::config::Config;
 use crate::discord::DiscordSource;
 use crate::github::GithubSource;
+use crate::posthog::PosthogSource;
 use crate::schedule::ScheduleSource;
 use crate::sentry::SentrySource;
 use crate::slack::SlackSource;
 use crate::source::{ProactiveRunner, Source};
 
 const USAGE: &str =
-    "usage: agent-bots [CONFIG] [--run-schedule NAME | --poll-github-once | --poll-sentry-once]
+    "usage: agent-bots [CONFIG] [--run-schedule NAME | --poll-github-once | --poll-sentry-once |
+                   --poll-posthog-once]
   CONFIG                the config file (default: agent-bots.toml)
   --run-schedule NAME   run that schedule's check-in once, now, and exit
   --poll-github-once    poll every GitHub watch once (24h window), print matches, and exit
   --poll-sentry-once    poll every Sentry watch once (24h window), print matches, and exit
-DISCORD_TOKEN must be set (not needed for --poll-github-once or --poll-sentry-once).
+  --poll-posthog-once   poll every PostHog watch once, print the big issues, and exit
+DISCORD_TOKEN must be set (not needed for the --poll-*-once flags).
 SENTRY_AUTH_TOKEN must be set when [[sentry.watch]] entries are configured.
+POSTHOG_API_KEY must be set when [[posthog.watch]] entries are configured.
 SLACK_APP_TOKEN and SLACK_BOT_TOKEN must be set when [slack] is configured.";
 
 /// What the command line asked for.
@@ -49,6 +54,7 @@ enum Command {
     RunSchedule { config: PathBuf, name: String },
     PollGithubOnce { config: PathBuf },
     PollSentryOnce { config: PathBuf },
+    PollPosthogOnce { config: PathBuf },
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
@@ -57,22 +63,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut schedule = None;
     let mut poll_github_once = false;
     let mut poll_sentry_once = false;
+    let mut poll_posthog_once = false;
     while let Some(arg) = args.next() {
+        // At most one of the mode flags.
+        let free =
+            schedule.is_none() && !poll_github_once && !poll_sentry_once && !poll_posthog_once;
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "--run-schedule" if schedule.is_none() && !poll_github_once && !poll_sentry_once => {
+            "--run-schedule" if free => {
                 schedule = Some(args.next().context(USAGE)?);
             }
-            "--poll-github-once"
-                if !poll_github_once && !poll_sentry_once && schedule.is_none() =>
-            {
-                poll_github_once = true;
-            }
-            "--poll-sentry-once"
-                if !poll_github_once && !poll_sentry_once && schedule.is_none() =>
-            {
-                poll_sentry_once = true;
-            }
+            "--poll-github-once" if free => poll_github_once = true,
+            "--poll-sentry-once" if free => poll_sentry_once = true,
+            "--poll-posthog-once" if free => poll_posthog_once = true,
             path if !path.starts_with('-') && config.is_none() => {
                 config = Some(PathBuf::from(path));
             }
@@ -84,6 +87,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
         Command::PollGithubOnce { config }
     } else if poll_sentry_once {
         Command::PollSentryOnce { config }
+    } else if poll_posthog_once {
+        Command::PollPosthogOnce { config }
     } else if let Some(name) = schedule {
         Command::RunSchedule { config, name }
     } else {
@@ -111,6 +116,14 @@ async fn main() -> anyhow::Result<()> {
             let token = sentry::token_from_env(|var| std::env::var(var).ok())?;
             return sentry::poll_once(&config, token).await;
         }
+        Command::PollPosthogOnce { config } => {
+            let config = Config::load(&config)?;
+            if config.posthog_watches().is_empty() {
+                return posthog::poll_once(&config, String::new()).await;
+            }
+            let token = posthog::token_from_env(|var| std::env::var(var).ok())?;
+            return posthog::poll_once(&config, token).await;
+        }
         Command::Serve { config } => (config, None),
         Command::RunSchedule { config, name } => (config, Some(name)),
     };
@@ -120,6 +133,11 @@ async fn main() -> anyhow::Result<()> {
         None
     } else {
         Some(sentry::token_from_env(|var| std::env::var(var).ok())?)
+    };
+    let posthog_token = if config.posthog_watches().is_empty() {
+        None
+    } else {
+        Some(posthog::token_from_env(|var| std::env::var(var).ok())?)
     };
     let slack_tokens = if config.slack.is_some() {
         Some(slack::tokens_from_env(|var| std::env::var(var).ok())?)
@@ -170,6 +188,13 @@ async fn main() -> anyhow::Result<()> {
         sources.push(Box::new(SentrySource::new(
             proactive.clone(),
             sentry_token,
+            store.clone(),
+        )?));
+    }
+    if let Some(posthog_token) = posthog_token {
+        sources.push(Box::new(PosthogSource::new(
+            proactive.clone(),
+            posthog_token,
             store.clone(),
         )?));
     }
@@ -304,6 +329,21 @@ mod tests {
     }
 
     #[test]
+    fn polls_posthog_once_with_the_flag_before_or_after_the_config() {
+        let expected = Command::PollPosthogOnce {
+            config: "my.toml".into(),
+        };
+        assert_eq!(
+            parse(&["my.toml", "--poll-posthog-once"]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse(&["--poll-posthog-once", "my.toml"]).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn refuses_what_it_does_not_understand() {
         assert!(parse(&["a.toml", "b.toml"]).is_err());
         assert!(parse(&["--run-schedule"]).is_err());
@@ -311,6 +351,9 @@ mod tests {
         assert!(parse(&["--poll-github-once", "--poll-github-once"]).is_err());
         assert!(parse(&["--poll-github-once", "--poll-sentry-once"]).is_err());
         assert!(parse(&["--poll-sentry-once", "--run-schedule", "m"]).is_err());
+        assert!(parse(&["--poll-posthog-once", "--poll-sentry-once"]).is_err());
+        assert!(parse(&["--poll-posthog-once", "--poll-posthog-once"]).is_err());
+        assert!(parse(&["--run-schedule", "m", "--poll-posthog-once"]).is_err());
         assert!(parse(&["--verbose"]).is_err());
     }
 }
