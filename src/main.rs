@@ -6,8 +6,10 @@ mod config;
 mod discord;
 mod executor;
 mod github;
+mod poll;
 mod register;
 mod schedule;
+mod sentry;
 mod source;
 mod store;
 
@@ -21,13 +23,17 @@ use crate::config::Config;
 use crate::discord::DiscordSource;
 use crate::github::GithubSource;
 use crate::schedule::ScheduleSource;
+use crate::sentry::SentrySource;
 use crate::source::Source;
 
-const USAGE: &str = "usage: agent-bots [CONFIG] [--run-schedule NAME | --poll-github-once]
+const USAGE: &str =
+    "usage: agent-bots [CONFIG] [--run-schedule NAME | --poll-github-once | --poll-sentry-once]
   CONFIG                the config file (default: agent-bots.toml)
   --run-schedule NAME   run that schedule's check-in once, now, and exit
   --poll-github-once    poll every GitHub watch once (24h window), print matches, and exit
-DISCORD_TOKEN must be set (not needed for --poll-github-once).";
+  --poll-sentry-once    poll every Sentry watch once (24h window), print matches, and exit
+DISCORD_TOKEN must be set (not needed for --poll-github-once or --poll-sentry-once).
+SENTRY_AUTH_TOKEN must be set when [[sentry.watch]] entries are configured.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -36,6 +42,7 @@ enum Command {
     Serve { config: PathBuf },
     RunSchedule { config: PathBuf, name: String },
     PollGithubOnce { config: PathBuf },
+    PollSentryOnce { config: PathBuf },
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command> {
@@ -43,14 +50,22 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let mut config = None;
     let mut schedule = None;
     let mut poll_github_once = false;
+    let mut poll_sentry_once = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
-            "--run-schedule" if schedule.is_none() && !poll_github_once => {
+            "--run-schedule" if schedule.is_none() && !poll_github_once && !poll_sentry_once => {
                 schedule = Some(args.next().context(USAGE)?);
             }
-            "--poll-github-once" if !poll_github_once && schedule.is_none() => {
+            "--poll-github-once"
+                if !poll_github_once && !poll_sentry_once && schedule.is_none() =>
+            {
                 poll_github_once = true;
+            }
+            "--poll-sentry-once"
+                if !poll_github_once && !poll_sentry_once && schedule.is_none() =>
+            {
+                poll_sentry_once = true;
             }
             path if !path.starts_with('-') && config.is_none() => {
                 config = Some(PathBuf::from(path));
@@ -61,6 +76,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> anyhow::Result<Command>
     let config = config.unwrap_or_else(|| PathBuf::from("agent-bots.toml"));
     Ok(if poll_github_once {
         Command::PollGithubOnce { config }
+    } else if poll_sentry_once {
+        Command::PollSentryOnce { config }
     } else if let Some(name) = schedule {
         Command::RunSchedule { config, name }
     } else {
@@ -80,11 +97,24 @@ async fn main() -> anyhow::Result<()> {
             let config = Config::load(&config)?;
             return github::poll_once(&config).await;
         }
+        Command::PollSentryOnce { config } => {
+            let config = Config::load(&config)?;
+            if config.sentry.watch.is_empty() {
+                return sentry::poll_once(&config, String::new()).await;
+            }
+            let token = sentry::token_from_env(|var| std::env::var(var).ok())?;
+            return sentry::poll_once(&config, token).await;
+        }
         Command::Serve { config } => (config, None),
         Command::RunSchedule { config, name } => (config, Some(name)),
     };
 
     let config = Arc::new(Config::load(&config_path)?);
+    let sentry_token = if config.sentry.watch.is_empty() {
+        None
+    } else {
+        Some(sentry::token_from_env(|var| std::env::var(var).ok())?)
+    };
     let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
     let executors = Arc::new(executor::from_config(&config));
 
@@ -110,6 +140,14 @@ async fn main() -> anyhow::Result<()> {
             config.clone(),
             executors.clone(),
         )));
+    }
+    if let Some(sentry_token) = sentry_token {
+        sources.push(Box::new(SentrySource::new(
+            &token,
+            sentry_token,
+            config.clone(),
+            executors.clone(),
+        )?));
     }
     let store = Arc::new(store::Store::open(&config.state_path)?);
     sources.push(Box::new(DiscordSource::new(
@@ -195,11 +233,22 @@ mod tests {
     }
 
     #[test]
+    fn polls_sentry_once_with_the_flag_before_or_after_the_config() {
+        let expected = Command::PollSentryOnce {
+            config: "my.toml".into(),
+        };
+        assert_eq!(parse(&["my.toml", "--poll-sentry-once"]).unwrap(), expected);
+        assert_eq!(parse(&["--poll-sentry-once", "my.toml"]).unwrap(), expected);
+    }
+
+    #[test]
     fn refuses_what_it_does_not_understand() {
         assert!(parse(&["a.toml", "b.toml"]).is_err());
         assert!(parse(&["--run-schedule"]).is_err());
         assert!(parse(&["--run-schedule", "m", "--poll-github-once"]).is_err());
         assert!(parse(&["--poll-github-once", "--poll-github-once"]).is_err());
+        assert!(parse(&["--poll-github-once", "--poll-sentry-once"]).is_err());
+        assert!(parse(&["--poll-sentry-once", "--run-schedule", "m"]).is_err());
         assert!(parse(&["--verbose"]).is_err());
     }
 }

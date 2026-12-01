@@ -83,6 +83,22 @@ pub fn from_config(config: &Config) -> Executors {
 /// The bot's token; read by `main`, removed from every child's environment.
 pub const DISCORD_TOKEN_VAR: &str = "DISCORD_TOKEN";
 
+/// The Sentry API token; read by `main` when Sentry is watched, removed from
+/// every child's environment.
+pub const SENTRY_AUTH_TOKEN_VAR: &str = "SENTRY_AUTH_TOKEN";
+
+/// Credentials of the bot itself. No child process (agent, its tools, hooks,
+/// the project's scripts, `gh`) may see them.
+pub const SECRET_ENV_VARS: &[&str] = &[DISCORD_TOKEN_VAR, SENTRY_AUTH_TOKEN_VAR];
+
+/// Removes [`SECRET_ENV_VARS`] from `command`'s environment.
+pub fn without_secrets(command: &mut Command) -> &mut Command {
+    for var in SECRET_ENV_VARS {
+        command.env_remove(var);
+    }
+    command
+}
+
 /// Runs `program args...` in `cwd` with `stdin` piped in, killing it after `timeout`.
 async fn run_process(
     program: &str,
@@ -91,10 +107,9 @@ async fn run_process(
     stdin: &str,
     timeout: Duration,
 ) -> anyhow::Result<Output> {
-    let mut child = Command::new(program)
-        // The agent, its tools, hooks and the project's scripts all inherit this
-        // environment; the bot's own credential must not reach them.
-        .env_remove(DISCORD_TOKEN_VAR)
+    // The agent, its tools, hooks and the project's scripts all inherit this
+    // environment; the bot's own credentials must not reach them.
+    let mut child = without_secrets(&mut Command::new(program))
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
@@ -195,20 +210,19 @@ pub(crate) mod test_support {
 mod env_tests {
     use super::*;
 
-    /// Runs in a re-executed test binary that has `DISCORD_TOKEN` set (see below),
+    /// Runs in a re-executed test binary that has every secret variable set (see below),
     /// so this process never has to call the unsafe `set_var`.
     #[tokio::test]
-    #[ignore = "run by child_processes_do_not_see_the_discord_token"]
+    #[ignore = "run by child_processes_do_not_see_the_discord_or_sentry_token"]
     async fn probe_child_env() {
-        assert_eq!(
-            std::env::var(DISCORD_TOKEN_VAR).as_deref(),
-            Ok("secret-token")
-        );
+        for var in SECRET_ENV_VARS {
+            assert_eq!(std::env::var(var).as_deref(), Ok("secret-token"), "{var}");
+        }
         let dir = tempfile::tempdir().unwrap();
         let script = test_support::fake_command(
             dir.path(),
             "probe",
-            "printf '%s' \"${DISCORD_TOKEN-unset}\"",
+            "printf '%s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\"",
         );
         let output = run_process(
             &script.to_string_lossy(),
@@ -219,22 +233,23 @@ mod env_tests {
         )
         .await
         .unwrap();
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset unset");
     }
 
     #[test]
-    fn child_processes_do_not_see_the_discord_token() {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "executor::env_tests::probe_child_env",
-                "--ignored",
-                "--quiet",
-            ])
-            .env(DISCORD_TOKEN_VAR, "secret-token")
-            .status()
-            .unwrap();
-        assert!(status.success(), "the token leaked to a child process");
+    fn child_processes_do_not_see_the_discord_or_sentry_token() {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "executor::env_tests::probe_child_env",
+            "--ignored",
+            "--quiet",
+        ]);
+        for var in SECRET_ENV_VARS {
+            command.env(var, "secret-token");
+        }
+        let status = command.status().unwrap();
+        assert!(status.success(), "a token leaked to a child process");
     }
 }
 
