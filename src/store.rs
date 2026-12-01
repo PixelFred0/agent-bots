@@ -791,7 +791,7 @@ impl Store {
 }
 
 /// The newest schema this build reads and writes.
-const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 4;
 
 fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
     let tx = connection.transaction()?;

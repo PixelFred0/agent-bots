@@ -564,8 +564,10 @@ failed requests are reported by status and path only.
   what a running watch would do with it: *baseline* (first poll, recorded
   without a run), *already seen*, *would run*, or *would be skipped by the
   hourly cap*. It starts no agent run, posts nothing and changes nothing in the
-  state store: it only reads an existing file (none is created; without one, or
-  when it cannot be opened, it says so and prints which issues qualify only).
+  state store: it opens an existing file read-only (none is created, nothing is
+  migrated, a running daemon may keep it open). Without one, when it cannot be
+  opened, or when its schema version differs from this build's, it says so and
+  prints which issues qualify only.
   It does not need `DISCORD_TOKEN`.
 - **More big issues than the pages read.** When more issues qualify than five
   pages per ordering hold, those beyond stay undiscovered for as long as the

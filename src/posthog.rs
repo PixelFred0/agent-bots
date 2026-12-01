@@ -1127,20 +1127,83 @@ pub async fn poll_once(config: &Config, token: String) -> anyhow::Result<()> {
     poll_once_with(config, &client).await
 }
 
-/// Opens an existing state file to read it; never creates one.
-fn open_for_reading(path: &std::path::Path) -> Result<Arc<Store>, String> {
-    if !path.exists() {
-        return Err("no state file yet".into());
+/// Opens the state file read-only: no create, no migration, no write. A
+/// file of another schema version is not read.
+fn open_read_only(path: &std::path::Path) -> Result<rusqlite::Connection, String> {
+    use rusqlite::OpenFlags;
+    let connection = rusqlite::Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| format!("cannot open {} read-only", path.display()))?;
+    // Waits for a daemon's write to finish instead of failing at once.
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|err| format!("cannot read the state store: {err}"))?;
+    let version: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|err| format!("cannot read the state store: {err}"))?;
+    if version != crate::store::SCHEMA_VERSION {
+        return Err(format!(
+            "the state file has schema {version} while this build reads {}",
+            crate::store::SCHEMA_VERSION
+        ));
     }
-    Store::open(path)
-        .map(Arc::new)
-        .map_err(|err| format!("cannot open the state store: {err:#}"))
+    Ok(connection)
+}
+
+fn ms(at: DateTime<Utc>) -> i64 {
+    at.timestamp_millis()
+}
+
+/// One watch's stored state, as [`WatchState::start_lazy`] would load it,
+/// through the read-only connection.
+fn read_state(
+    connection: &rusqlite::Connection,
+    watch: &PosthogWatch,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<StoredState> {
+    use rusqlite::{OptionalExtension, params};
+    let key = watch_key(watch);
+    let mut seen_rows = connection.prepare(
+        "SELECT event_id, first_seen FROM event_seen WHERE source = 'posthog' AND watch = ?1",
+    )?;
+    let seen = seen_rows
+        .query_map(params![key], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(id, at)| *at >= ms(now - poll::seen_retention(id)))
+        .filter_map(|(id, _)| IssueId::from_stored(&id))
+        .collect();
+    let mut charge_rows = connection.prepare(
+        "SELECT charged_at FROM event_charges WHERE source = 'posthog' AND watch = ?1 \
+         AND charged_at > ?2",
+    )?;
+    let charges = charge_rows
+        .query_map(params![key, ms(now - poll::CHARGE_RETENTION)], |row| {
+            row.get::<_, i64>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter_map(DateTime::from_timestamp_millis)
+        .collect();
+    let cutoff: Option<i64> = connection
+        .query_row(
+            "SELECT cutoff FROM event_cutoffs WHERE source = 'posthog' AND watch = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(StoredState {
+        polled: cutoff.is_some(),
+        seen,
+        charges,
+    })
 }
 
 /// [`poll_once`] with the client given.
 async fn poll_once_with(config: &Config, client: &PosthogClient) -> anyhow::Result<()> {
-    let store = open_for_reading(&config.state_path);
-    if let Err(why) = &store {
+    let connection = open_read_only(&config.state_path);
+    if let Err(why) = &connection {
         println!("State store: {why}; printing which issues qualify only.");
     }
     let now = Utc::now();
@@ -1161,18 +1224,17 @@ async fn poll_once_with(config: &Config, client: &PosthogClient) -> anyhow::Resu
             println!("  (no issue is that big)");
             continue;
         }
-        let state = match &store {
-            Ok(store) => {
-                let label = format!("posthog {}", watch.name());
-                WatchStore::new(store.clone(), "posthog", watch_key(watch), label)
-                    .load::<IssueId>(now)
-                    .await
-                    .map(|(seen, charges, cutoff)| StoredState {
-                        polled: cutoff.is_some(),
-                        seen: seen.into_iter().map(|(id, _)| id).collect(),
-                        charges,
-                    })
-            }
+        let state = match &connection {
+            Ok(connection) => match read_state(connection, watch, now) {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    println!(
+                        "  Could not read this watch's state ({err}); printing which issues \
+                         qualify only."
+                    );
+                    None
+                }
+            },
             Err(_) => None,
         };
         let verdicts = state
@@ -1995,6 +2057,91 @@ mod tests {
         );
         poll_once_with(&config, &client).await.unwrap();
         assert_eq!(snapshot(dir.path()), before);
+    }
+
+    fn once_config(path: std::path::PathBuf) -> Config {
+        let mut config: Config =
+            toml::from_str("prompt_template = \"{task}\"\n[discord]\nallowed_user_ids = [1]")
+                .unwrap();
+        config.state_path = path;
+        config.posthog = Some(PosthogConfig {
+            base_url: "https://eu.posthog.com".into(),
+            watch: vec![watch()],
+        });
+        config
+    }
+
+    #[tokio::test]
+    async fn poll_posthog_once_does_not_migrate_an_older_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch("CREATE TABLE conversations (x TEXT); PRAGMA user_version = 3;")
+                .unwrap();
+        }
+        let before = snapshot(dir.path());
+        let err = open_read_only(&path).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "the state file has schema 3 while this build reads {}",
+                crate::store::SCHEMA_VERSION
+            )
+        );
+        let client = PosthogClient::new(FakeTransport::new(both(&[(ID_A, 100, 1)])), base());
+        poll_once_with(&once_config(path), &client).await.unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    /// A store with one reported issue, written through the normal path.
+    async fn reported_store(dir: &tempfile::TempDir) {
+        let t0 = Utc::now() - TimeDelta::minutes(30);
+        let mut state = start_watch(dir, t0).await;
+        poll_at(&mut state, nothing(), t0).await;
+        poll_at(
+            &mut state,
+            both(&[(ID_A, 100, 1)]),
+            t0 + TimeDelta::minutes(1),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn poll_posthog_once_reads_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        reported_store(&dir).await;
+        let path = dir.path().join("state.db");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let connection = open_read_only(&path).unwrap();
+        let state = read_state(&connection, &watch(), Utc::now()).unwrap();
+        assert!(state.polled);
+        assert!(state.seen.contains(&IssueId::parse(ID_A).unwrap()));
+        assert_eq!(state.charges.len(), 1);
+        let before = snapshot(dir.path());
+        let client = PosthogClient::new(FakeTransport::new(both(&[(ID_A, 100, 1)])), base());
+        poll_once_with(&once_config(path), &client).await.unwrap();
+        assert_eq!(snapshot(dir.path()), before);
+    }
+
+    #[tokio::test]
+    async fn poll_posthog_once_reads_beside_an_open_daemon_store() {
+        let dir = tempfile::tempdir().unwrap();
+        reported_store(&dir).await;
+        let path = dir.path().join("state.db");
+        // The daemon keeps its store open (and writes) while the flag reads.
+        let daemon = Store::open(&path).unwrap();
+        daemon
+            .record_seen("posthog", "12345", &[format!("ph:{ID_B}")], ms(Utc::now()))
+            .unwrap();
+        let connection = open_read_only(&path).unwrap();
+        let state = read_state(&connection, &watch(), Utc::now()).unwrap();
+        assert!(state.seen.contains(&IssueId::parse(ID_B).unwrap()));
+        let client = PosthogClient::new(FakeTransport::new(both(&[(ID_A, 100, 1)])), base());
+        poll_once_with(&once_config(path), &client).await.unwrap();
+        drop(daemon);
     }
 
     #[test]
