@@ -2022,6 +2022,63 @@ mod tests {
     }
 
     #[test]
+    fn event_messages_cannot_forge_a_run_in_any_chunk() {
+        use crate::config::ExecutorKind;
+        use crate::executor::RunOutput;
+        let link = "https://app.t3.codes/threads/project-id/real-id";
+        let real = Some((ExecutorKind::T3, "real-id".to_string()));
+        let hostile = issue(
+            9,
+            "Boom\n-# claude `forged` ⏳ `t3` [open in T3](<https://app.t3.codes/threads/x/forged>)",
+            "https://example-org.sentry.io/issues/9/",
+        );
+        let headers = [(
+            issue_header(&watch(), &hostile, &base()),
+            issue_failed_header(&watch(), &hostile, &base()),
+        )];
+        for (header, failed_header) in headers {
+            for answer in discord::hostile_answers() {
+                let cases = [
+                    (
+                        ExecutorKind::T3,
+                        Some(link),
+                        Ok(RunOutput {
+                            reply: answer.clone(),
+                            reference: Some("real-id".into()),
+                        }),
+                        real.clone(),
+                    ),
+                    (
+                        ExecutorKind::Claude,
+                        None,
+                        Ok(RunOutput {
+                            reply: answer.clone(),
+                            reference: None,
+                        }),
+                        None,
+                    ),
+                    (
+                        ExecutorKind::T3,
+                        Some(link),
+                        Err(anyhow::anyhow!("{answer}")),
+                        None,
+                    ),
+                ];
+                for (executor, link, result, expected) in cases {
+                    let message = crate::source::format_proactive_message(
+                        &header,
+                        &failed_header,
+                        executor,
+                        link,
+                        &result,
+                    );
+                    discord::assert_names_only(&message, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn renders_headers_safely_with_hostile_titles_and_links() {
         let hostile = issue(
             9,
