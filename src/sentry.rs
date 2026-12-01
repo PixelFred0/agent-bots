@@ -25,6 +25,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{ChannelRoute, Config};
 use crate::executor::{self, Executor, Executors, Job};
+use crate::http;
 use crate::poll::{
     self, PollHealth, UntrustedBlock, WatchState, WatchStore, cap_head, clean_link,
     sanitize_header_field,
@@ -809,24 +810,7 @@ pub struct ReqwestTransport {
 
 impl ReqwestTransport {
     pub fn new(token: String) -> anyhow::Result<Self> {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .timeout(HTTP_TIMEOUT)
-            // Follow at most three redirects, and only on the same host.
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                let same_host = attempt
-                    .previous()
-                    .first()
-                    .is_some_and(|first| first.host_str() == attempt.url().host_str());
-                if same_host && attempt.previous().len() <= 3 {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
-            .user_agent(concat!("agent-bots/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .context("could not build the HTTP client")?;
+        let client = http::client(HTTP_TIMEOUT, http::Redirects::SameHost)?;
         Ok(Self { client, token })
     }
 }
@@ -835,25 +819,13 @@ impl ReqwestTransport {
 impl Transport for ReqwestTransport {
     async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
         let path = url.path();
-        let mut response = self
+        let response = self
             .client
             .get(url.clone())
             .bearer_auth(&self.token)
             .send()
             .await
-            .map_err(|err| {
-                // reqwest's own message names the full URL; keep to the path.
-                let why = if err.is_timeout() {
-                    "timed out"
-                } else if err.is_connect() {
-                    "could not connect"
-                } else if err.is_redirect() {
-                    "redirect refused"
-                } else {
-                    "request failed"
-                };
-                anyhow::anyhow!("GET {path}: {why}")
-            })?;
+            .map_err(|err| http::describe("GET", path, &err))?;
         let header = |name: &str| {
             response
                 .headers()
@@ -869,24 +841,7 @@ impl Transport for ReqwestTransport {
             retry_after: header("retry-after"),
             body: String::new(),
         };
-        if response
-            .content_length()
-            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
-        {
-            bail!("GET {path}: response larger than {MAX_RESPONSE_BYTES} bytes");
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| anyhow::anyhow!("GET {path}: reading the response failed"))?
-        {
-            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                bail!("GET {path}: response larger than {MAX_RESPONSE_BYTES} bytes");
-            }
-            body.extend_from_slice(&chunk);
-        }
-        out.body = String::from_utf8_lossy(&body).into_owned();
+        out.body = http::read_capped(response, MAX_RESPONSE_BYTES, "GET", path).await?;
         Ok(out)
     }
 }

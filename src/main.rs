@@ -8,6 +8,7 @@ mod discord;
 mod executor;
 mod followup;
 mod github;
+mod http;
 mod poll;
 mod register;
 mod schedule;
