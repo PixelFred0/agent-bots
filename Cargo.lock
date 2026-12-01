@@ -15,6 +15,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

@@ -77,6 +77,24 @@ the owner's review or answer? Do not change anything.
 # poll_secs = 120                    # default 120, minimum 60
 # max_runs_per_hour = 6              # default 6, minimum 1; rolling-hour cap since daemon start; forgotten on restart
 
+# Sentry event source: poll Sentry projects for new unresolved issues, run a
+# read-only triage agent, and post the result in the watch's Discord channel.
+# The token is NOT set here: export SENTRY_AUTH_TOKEN (a token with only the
+# event:read scope). The same read-only rule as for GitHub applies.
+# Try it without starting any runs: agent-bots agent-bots.toml --poll-sentry-once
+#
+# [sentry]
+# base_url = "https://sentry.io"     # default; or https://de.sentry.io, or your self-hosted host
+#
+# [[sentry.watch]]
+# org = "example-org"
+# project = "example-project"
+# channel_id = 345678901234567890    # a claude channel from above
+# # environment = "production"       # optional
+# # min_level = "error"              # "warning", "error" (default) or "fatal"
+# poll_secs = 120                    # default 120, minimum 60
+# max_runs_per_hour = 6              # default 6, minimum 1
+
 [executors.t3]
 command = "t3"
 # provider = "claudeAgent"   # provider instance id; needs model

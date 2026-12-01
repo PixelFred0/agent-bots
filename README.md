@@ -14,13 +14,13 @@ right project, and the answer goes back to where the event came from.
 
 | | |
 |---|---|
-| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues) |
+| Works today | Discord conversations persist across restarts, independent threads/forum posts, explicit resets, live status, channels that register themselves by name, scheduled check-ins, GitHub event source (`gh` CLI polling for CI failures and new issues), Sentry event source (REST API polling for new issues) |
 | Tested on | macOS only, with T3 Code, Claude Code and `gh` installed |
-| Planned | more external event sources (Sentry, PostHog), persistent seen-event state across restarts |
+| Planned | more external event sources (PostHog), persistent seen-event state across restarts |
 | Not yet | Answering without a mention requires Discord’s privileged MESSAGE_CONTENT intent and is the owner’s decision |
-| Not covered live yet | conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server |
+| Not covered live yet | the Sentry source against a real Sentry (tested with fixture responses only), conversation routing/persistence through Discord, splitting long answers in a real channel, the `claude` executor through Discord follow-ups and check-ins, auto-registering a channel in a real server |
 
-It has three sources and two executors:
+It has four sources and two executors:
 
 - **Source: Discord.** Mention the bot in a configured channel; the message
   text (without the mention) becomes the task.
@@ -31,6 +31,9 @@ It has three sources and two executors:
   failed CI runs and newly opened issues, runs a read-only triage agent, and
   posts the result in the watch's channel. See
   [GitHub event source](#github-event-source).
+- **Source: Sentry.** Polls watched Sentry projects through Sentry's REST API
+  for new unresolved issues, runs a read-only triage agent, and posts the
+  result in the watch's channel. See [Sentry event source](#sentry-event-source).
 - **Executor `t3`:** runs the task as a T3 Code thread with
   `t3 thread start <project> - --json`, then follows it with `t3 thread show`.
 - **Executor `claude`:** runs the task with Claude Code headless,
@@ -222,6 +225,66 @@ max_runs_per_hour = 6                  # default 6, minimum 1; rolling-hour cap 
   would act on, starts no agent run and posts nothing. It does not need
   `DISCORD_TOKEN`.
 
+## Sentry event source
+
+A `[[sentry.watch]]` entry makes the bot poll a Sentry project for new
+unresolved issues through Sentry's REST API (no public IP needed). When one
+appears, the bot starts a read-only triage run in the watch channel's project
+with the issue's title, culprit, level, counts, first-seen time and the top
+frames of its latest event, and posts the result there:
+
+> 🐞 New Sentry issue in example-org/example-project: TypeError: Cannot read properties of undefined · <https://example-org.sentry.io/issues/4507/>
+> `getUser` reads `user.id` before the null check …
+>
+> -# claude `<session id>`
+
+```toml
+[sentry]
+base_url = "https://sentry.io"          # default; e.g. "https://de.sentry.io" or a self-hosted https:// host
+
+[[sentry.watch]]
+org = "example-org"                     # organization slug
+project = "example-project"             # project slug
+channel_id = 345678901234567890         # must be a claude channel with permission_mode = "plan"
+# environment = "production"            # optional: only issues seen in this environment
+# min_level = "error"                   # "warning", "error" (default) or "fatal"
+poll_secs = 120                         # default 120, minimum 60
+max_runs_per_hour = 6                   # default 6, minimum 1
+```
+
+**The token.** The token is never in the config (a token key there fails to
+load). Export it as `SENTRY_AUTH_TOKEN` for the bot; startup refuses a
+`[[sentry.watch]]` without it. Create it in Sentry under *User settings →
+Personal Tokens* (or as an internal integration) with only the **`event:read`**
+scope, which is what the two endpoints used need (list issues, latest event of
+an issue). A token with write or admin scopes is not needed and should not be
+used. The token is removed from the environment of every child process (`t3`,
+`claude`, `gh`), just like `DISCORD_TOKEN`, and never appears in a log line, an
+error or a Discord message: failed requests are reported by status and path
+only.
+
+- **Only new issues, once each.** Only issues first seen after the daemon
+  started are acted on, tracked in an in-memory seen set that is forgotten on
+  restart (an issue first seen while the bot was down is not triaged). Issues
+  below `min_level` (and `info`/`debug` issues) are ignored.
+- **Bounded run rate.** As for GitHub: at most `max_runs_per_hour` runs per
+  watch in any rolling hour, charged when each run starts; issues beyond the
+  cap are marked seen and listed in one message per poll (up to ten links).
+- **Silent unless needed.** If the agent answers `NOTHING_TO_REPORT`, nothing
+  is posted.
+- **Gentle with the API.** Up to five pages of 100 issues per poll (a warning
+  is logged when there are more), a 30-second timeout per request, responses
+  capped at 4 MB, redirects only on the same host, and when Sentry's
+  `X-Sentry-Rate-Limit-Remaining` reaches 0 or a request gets HTTP 429 the
+  client waits until `X-Sentry-Rate-Limit-Reset` (at most an hour).
+- **Quiet on transient poll errors.** Failed polls are logged and retried with
+  no channel message, except one notice after polling has failed for more than
+  30 minutes (and not again until a poll succeeds).
+- **Try it by hand:** `agent-bots agent-bots.toml --poll-sentry-once` polls
+  every watch once (treating daemon start as 24 hours ago), prints what it
+  would act on, starts no agent run and posts nothing. It needs
+  `SENTRY_AUTH_TOKEN` but not `DISCORD_TOKEN`.
+
 ## Security: read this first
 
 A Discord message becomes a prompt for a coding agent running on this machine,
@@ -313,6 +376,18 @@ repeat parts of them in Discord, only watch repositories whose CI logs you
 would be willing to see in that channel (a workflow that prints secrets into
 its logs could leak them there). `DISCORD_TOKEN` is removed from `gh`'s
 environment just as it is for `t3` and `claude`.
+
+**Sentry event runs are enforced read-only at startup too,** for the same
+reason: error messages, exception values, stack frames and tags contain text
+chosen by whoever triggers the error. Startup refuses any `[[sentry.watch]]`
+whose channel does not use `claude` with `permission_mode = "plan"`. The
+untrusted text is capped per field and to 6,000 characters in total, its
+delimiters are escaped, and it sits in a block the prompt marks as data, not
+instructions. **Stack traces, messages and tags can carry user data and
+secrets** (e-mail addresses, request parameters, tokens a program logged), and
+they reach the prompt, and through the agent's answer the channel, so only
+watch projects whose errors you would be willing to see in that channel, and
+use Sentry's data scrubbing.
 
 Anyone who can read the Discord channel can read the answers, so use private
 channels.
@@ -461,11 +536,16 @@ again after every update.
   prompt/header sanitization, and `--poll-github-once`).
 - `src/register.rs`: channels that register themselves: the pure decision,
   the folder-name and path checks, and the folder list.
+- `src/sentry.rs`: the Sentry polling source (REST client with rate-limit
+  backoff, JSON parsing, prompt/header rendering, and `--poll-sentry-once`).
+- `src/poll.rs`: what the polling sources share (seen-once selection, run
+  budget, poll-failure notice, header cleaning, the untrusted block, and
+  starting runs and posting results).
 - `src/config.rs`: the TOML config.
 - `src/store.rs`: SQLite state and versioned migrations.
 
-Additional event sources (Sentry, PostHog) follow the same `Source` +
-`ProactiveRunner` pattern as `src/github.rs`, with their own safety boundaries
+Additional event sources (PostHog) follow the same `Source` +
+`ProactiveRunner` + `src/poll.rs` pattern as `src/github.rs` and `src/sentry.rs`, with their own safety boundaries
 for untrusted external input.
 
 ## License

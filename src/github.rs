@@ -571,9 +571,8 @@ impl GhCli {
     }
 
     async fn run_gh(&self, args: &[String]) -> anyhow::Result<String> {
-        let child = Command::new(&self.command)
-            // Never let the Discord bot token reach a child process.
-            .env_remove(executor::DISCORD_TOKEN_VAR)
+        // Never let the bot's own tokens reach a child process.
+        let child = executor::without_secrets(&mut Command::new(&self.command))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

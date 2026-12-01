@@ -1,6 +1,7 @@
 //! The TOML config file, parsed and checked once at startup.
 //!
-//! Secrets never live here: the Discord token comes from `DISCORD_TOKEN`.
+//! Secrets never live here: the Discord token comes from `DISCORD_TOKEN`, the
+//! Sentry token from `SENTRY_AUTH_TOKEN`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use crate::github::{
     GithubConfig, MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_branch, validate_repo,
 };
 use crate::schedule::Schedule;
+use crate::sentry::SentryConfig;
 
 /// Placeholder in `prompt_template` that is replaced by the user's text.
 pub const TASK_PLACEHOLDER: &str = "{task}";
@@ -33,6 +35,9 @@ pub struct Config {
     /// GitHub repositories to poll for CI failures and new issues.
     #[serde(default)]
     pub github: GithubConfig,
+    /// Sentry projects to poll for new issues.
+    #[serde(default)]
+    pub sentry: SentryConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -376,7 +381,58 @@ impl Config {
             }
         }
 
+        config.validate_sentry()?;
+
         Ok(config)
+    }
+
+    fn validate_sentry(&self) -> anyhow::Result<()> {
+        use crate::sentry;
+        sentry::validate_base_url(&self.sentry.base_url)?;
+        for watch in &self.sentry.watch {
+            let name = format!("{}/{}", watch.org, watch.project);
+            sentry::validate_slug(&watch.org).context("sentry.watch org")?;
+            sentry::validate_slug(&watch.project).context("sentry.watch project")?;
+            if let Some(env) = &watch.environment {
+                sentry::validate_environment(env)
+                    .with_context(|| format!("sentry.watch for `{name}`"))?;
+            }
+            if watch.poll_secs < sentry::MIN_POLL_SECS {
+                bail!(
+                    "sentry.watch for `{name}`: poll_secs = {} must be at least {}",
+                    watch.poll_secs,
+                    sentry::MIN_POLL_SECS
+                );
+            }
+            if watch.max_runs_per_hour < sentry::MIN_MAX_RUNS_PER_HOUR {
+                bail!(
+                    "sentry.watch for `{name}`: max_runs_per_hour = {} must be at least {}",
+                    watch.max_runs_per_hour,
+                    sentry::MIN_MAX_RUNS_PER_HOUR
+                );
+            }
+            let Some(route) = self.discord.route(watch.channel_id) else {
+                bail!(
+                    "sentry.watch for `{name}`: channel {} is not listed under discord.channels",
+                    watch.channel_id
+                );
+            };
+            if route.executor != ExecutorKind::Claude
+                || self.executors.claude.permission_mode != PermissionMode::Plan
+            {
+                bail!(
+                    "sentry.watch for `{name}`: channel {} must use the `claude` executor with \
+                     `executors.claude.permission_mode = \"plan\"` (it uses `{}` with `{}`), \
+                     because error messages and stack traces contain text chosen by whoever \
+                     triggers the error and the run is unattended; plan mode is the only \
+                     read-only setting",
+                    watch.channel_id,
+                    route.executor,
+                    self.executors.claude.permission_mode.as_cli_arg()
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn render_prompt(&self, task: &str) -> String {
@@ -771,6 +827,112 @@ events = ["ci_failure"]
             ),
         ] {
             assert!(Config::parse(&with_github(body)).is_err(), "{why}");
+        }
+    }
+
+    fn with_sentry(body: &str) -> String {
+        format!("{}\n{body}\n", sample())
+    }
+
+    const SENTRY_WATCH: &str =
+        "[[sentry.watch]]\norg = \"example-org\"\nproject = \"example-project\"\nchannel_id = 1002";
+
+    #[test]
+    fn parses_sentry_watch_with_defaults() {
+        let config = Config::parse(&with_sentry(SENTRY_WATCH)).unwrap();
+        assert_eq!(config.sentry.base_url, "https://sentry.io");
+        let watch = &config.sentry.watch[0];
+        assert_eq!(watch.org, "example-org");
+        assert_eq!(watch.project, "example-project");
+        assert_eq!(watch.environment, None);
+        assert_eq!(watch.min_level, crate::sentry::SentryLevel::Error);
+        assert_eq!(watch.poll_secs, 120);
+        assert_eq!(watch.max_runs_per_hour, 6);
+
+        let text = with_sentry(&format!(
+            "[sentry]\nbase_url = \"https://de.sentry.io\"\n{SENTRY_WATCH}\nenvironment = \"production\"\nmin_level = \"fatal\"\npoll_secs = 60\nmax_runs_per_hour = 1"
+        ));
+        let config = Config::parse(&text).unwrap();
+        assert_eq!(config.sentry.base_url, "https://de.sentry.io");
+        let watch = &config.sentry.watch[0];
+        assert_eq!(watch.environment.as_deref(), Some("production"));
+        assert_eq!(watch.min_level, crate::sentry::SentryLevel::Fatal);
+    }
+
+    #[test]
+    fn rejects_sentry_watch_on_non_claude_or_non_plan_channel() {
+        let t3 = with_sentry(&SENTRY_WATCH.replace("1002", "1001"));
+        let err = Config::parse(&t3).unwrap_err().to_string();
+        assert!(err.contains("claude") && err.contains("plan"), "{err}");
+
+        let non_plan = with_sentry(SENTRY_WATCH).replace(
+            "permission_mode = \"plan\"",
+            "permission_mode = \"acceptEdits\"",
+        );
+        let err = Config::parse(&non_plan).unwrap_err().to_string();
+        assert!(err.contains("plan") && err.contains("acceptEdits"), "{err}");
+    }
+
+    #[test]
+    fn rejects_malformed_sentry_config_and_token_keys() {
+        for (body, why) in [
+            (
+                "[sentry]\nauth_token = \"sntrys_secret\"".to_string(),
+                "token key rejected",
+            ),
+            ("[sentry]\ntoken = \"x\"".to_string(), "token key rejected"),
+            (
+                "[sentry]\nbase_url = \"http://sentry.io\"".to_string(),
+                "plain http",
+            ),
+            (
+                "[sentry]\nbase_url = \"https://user:pw@sentry.io\"".to_string(),
+                "credentials in base_url",
+            ),
+            (
+                "[sentry]\nbase_url = \"https://sentry.io/api\"".to_string(),
+                "path in base_url",
+            ),
+            (
+                SENTRY_WATCH.replace("example-org", "Example-Org"),
+                "uppercase slug",
+            ),
+            (
+                SENTRY_WATCH.replace("example-project", "../x"),
+                "path in slug",
+            ),
+            (
+                SENTRY_WATCH.replace("example-project", "-x"),
+                "slug starting with dash",
+            ),
+            (SENTRY_WATCH.replace("1002", "9999"), "unconfigured channel"),
+            (
+                format!("{SENTRY_WATCH}\npoll_secs = 59"),
+                "poll_secs below 60",
+            ),
+            (
+                format!("{SENTRY_WATCH}\nmax_runs_per_hour = 0"),
+                "max_runs_per_hour below 1",
+            ),
+            (
+                format!("{SENTRY_WATCH}\nmin_level = \"info\""),
+                "unknown level",
+            ),
+            (
+                format!("{SENTRY_WATCH}\nenvironment = \"prod/eu\""),
+                "slash in environment",
+            ),
+            (
+                format!("{SENTRY_WATCH}\nenvironment = \"\""),
+                "empty environment",
+            ),
+            (format!("{SENTRY_WATCH}\nunknown = 1"), "unknown watch key"),
+            (
+                format!("{SENTRY_WATCH}\nauth_token = \"x\""),
+                "token key in watch",
+            ),
+        ] {
+            assert!(Config::parse(&with_sentry(&body)).is_err(), "{why}");
         }
     }
 }
