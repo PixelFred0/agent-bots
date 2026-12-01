@@ -2591,54 +2591,189 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn a_slack_schedule_posts_once_stores_the_run_and_the_next_mention_continues_it() {
-        let mut config = bot_config(ConversationMode::Continue);
+    fn schedule_into_channel(config: &mut Config, name: &str) {
         config.schedules.push(
             toml::from_str(&format!(
-                "name = \"check\"\nslack_channel_id = \"{CHANNEL}\"\nat = \"08:00\"\nprompt = \"look\""
+                "name = \"{name}\"\nslack_channel_id = \"{CHANNEL}\"\nat = \"08:00\"\nprompt = \"look\""
             ))
             .unwrap(),
         );
+    }
+
+    #[tokio::test]
+    async fn a_slack_schedule_posts_once_and_a_mention_in_its_thread_continues_it() {
+        let mut config = bot_config(ConversationMode::Continue);
+        schedule_into_channel(&mut config, "check");
         let config = Arc::new(config);
-        let executor = Answers::new(&["CI is red on main.", "It is green again."]);
+        let executor = Answers::new(&[
+            "Started.\nFOLLOW_UP_IN: 2h | look again",
+            "CI is red on main.",
+            "It is green again.",
+            "Back to my own work.",
+        ]);
         let api = FakeApi::new(SOCKET_URL);
         let store = Arc::new(Store::open_in_memory().unwrap());
-        let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
-
-        crate::schedule::run_once(runner, "check").await.unwrap();
-
-        let posts = api.posts.lock().unwrap().clone();
-        assert_eq!(posts.len(), 1, "{posts:?}");
-        assert_eq!(posts[0]["channel"], CHANNEL);
-        assert!(posts[0].get("thread_ts").is_none());
-        assert_eq!(posts[0]["link_names"], false);
-        assert_eq!(
-            posts[0]["text"],
-            format!(
-                "🔔 Check-in *check* in `example`\nCI is red on main.\n\n`t3` · 0:00 · <{OUR_LINK}|open in T3>"
-            )
-        );
-        let stored = store
-            .conversation("slack", CHANNEL, std::path::Path::new("/example"))
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.reference, "ref-1");
-
         let executors: Executors =
             HashMap::from([(ExecutorKind::T3, executor.clone() as Arc<dyn Executor>)]);
         let bot = SlackBot {
-            config,
+            config: config.clone(),
             executors: Arc::new(executors),
             store: store.clone(),
             locks: Arc::new(ConversationLocks::default()),
             api: api.clone(),
         };
-        bot.handle(slack_mention("is it still red?", None)).await;
+        // The owner's own channel conversation, with a pending follow-up.
+        bot.handle(slack_mention("my task", None)).await;
+        let owner_follow_up = store.follow_up("slack", CHANNEL).unwrap().unwrap();
+        let before = api.posts.lock().unwrap().len();
+
+        let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
+        crate::schedule::run_once(runner, "check").await.unwrap();
+
+        let posts = api.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), before + 1, "{posts:?}");
+        let post = &posts[before];
+        assert_eq!(post["channel"], CHANNEL);
+        assert!(post.get("thread_ts").is_none());
+        assert_eq!(post["link_names"], false);
+        assert_eq!(
+            post["text"],
+            format!(
+                "🔔 Check-in *check* in `example`\nCI is red on main.\n\n`t3` · 0:00 · <{OUR_LINK}|open in T3>"
+            )
+        );
+        // The FakeApi answers post N with ts 1700000000.00000N.
+        let thread = format!("1700000000.{:06}", before + 1);
+        let at = |id: &str| {
+            store
+                .conversation("slack", id, std::path::Path::new("/example"))
+                .unwrap()
+                .map(|c| c.reference)
+        };
+        assert_eq!(at(&format!("{CHANNEL}:{thread}")).as_deref(), Some("ref-2"));
+        // The owner's conversation and its follow-up are untouched.
+        assert_eq!(at(CHANNEL).as_deref(), Some("ref-1"));
+        assert_eq!(
+            store.follow_up("slack", CHANNEL).unwrap(),
+            Some(owner_follow_up)
+        );
+
+        // A mention in the check-in's thread continues the check-in's run ...
+        bot.handle(slack_mention("is it still red?", Some(&thread)))
+            .await;
+        // ... and a plain mention in the channel the owner's own.
+        bot.handle(slack_mention("and mine?", None)).await;
         let jobs = executor.jobs.lock().unwrap().clone();
-        assert_eq!(jobs.len(), 2);
-        assert_eq!(jobs[1].continue_from.as_deref(), Some("ref-1"));
-        assert_eq!(jobs[1].prompt, "is it still red?");
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[2].continue_from.as_deref(), Some("ref-2"));
+        assert_eq!(jobs[2].prompt, "is it still red?");
+        assert_eq!(jobs[3].continue_from.as_deref(), Some("ref-1"));
+        let last = api.posts.lock().unwrap().clone();
+        assert!(last.iter().any(|p| p["thread_ts"] == thread.as_str()));
+    }
+
+    #[tokio::test]
+    async fn two_schedules_into_one_slack_channel_at_once_get_two_threads() {
+        let mut config = bot_config(ConversationMode::Continue);
+        schedule_into_channel(&mut config, "one");
+        schedule_into_channel(&mut config, "two");
+        let config = Arc::new(config);
+        let executor = Answers::new(&["first finding", "second finding"]);
+        let api = FakeApi::new(SOCKET_URL);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let runner = proactive(config, executor.clone(), api.clone(), store.clone());
+        let (a, b) = tokio::join!(
+            crate::schedule::run_once(runner.clone(), "one"),
+            crate::schedule::run_once(runner.clone(), "two")
+        );
+        a.unwrap();
+        b.unwrap();
+        let posts = api.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 2);
+        let mut refs = Vec::new();
+        for n in 1..=2 {
+            let key = format!("{CHANNEL}:1700000000.{n:06}");
+            let run = store
+                .conversation("slack", &key, std::path::Path::new("/example"))
+                .unwrap()
+                .unwrap();
+            refs.push(run.reference);
+        }
+        refs.sort();
+        assert_eq!(refs, vec!["ref-1", "ref-2"], "each thread has its own run");
+        assert!(
+            store
+                .conversation("slack", CHANNEL, std::path::Path::new("/example"))
+                .unwrap()
+                .is_none(),
+            "the channel's conversation is not touched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slack_thread_follow_up_that_cannot_be_posted_is_logged_once_and_cleared() {
+        use crate::followup::{self, Fired, Firing};
+        let thread = "1700000001.000001";
+        let key = format!("{CHANNEL}:{thread}");
+        let config = Arc::new(bot_config(ConversationMode::Continue));
+        let executor = Answers::new(&["Started.\nFOLLOW_UP_IN: 1h | look", "Done."]);
+        let executors: Arc<Executors> = Arc::new(HashMap::from([(
+            ExecutorKind::T3,
+            executor.clone() as Arc<dyn Executor>,
+        )]));
+        let api = FakeApi::new(SOCKET_URL);
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let locks = Arc::new(ConversationLocks::default());
+        let bot = SlackBot {
+            config: config.clone(),
+            executors: executors.clone(),
+            store: store.clone(),
+            locks: locks.clone(),
+            api: api.clone(),
+        };
+        bot.handle(slack_mention("start", Some(thread))).await;
+        let row = store.follow_up("slack", &key).unwrap().unwrap();
+        let due = row.due_at + 60;
+        let firing = Firing {
+            config: config.clone(),
+            store: store.clone(),
+            locks,
+            executors,
+            clock: followup::Clock {
+                now: Arc::new(move || due),
+                local: |unix| {
+                    chrono::DateTime::from_timestamp(unix, 0)
+                        .unwrap()
+                        .naive_utc()
+                },
+                from_local: |local| Some(local.and_utc().timestamp()),
+            },
+        };
+        let Fired::Post(messages) = firing.fire_on(Platform::Slack, row.clone()).await.unwrap()
+        else {
+            panic!("expected a post");
+        };
+        // The thread is gone: Slack answers the next post with an error.
+        let attempts = api.attempts.lock().unwrap().len();
+        *api.limit_attempt.lock().unwrap() = Some((attempts, Duration::from_secs(1)));
+        let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
+        let place = followup::place_of(Platform::Slack, &row).unwrap();
+        runner.post_texts(&place, "test", &messages).await;
+        assert_eq!(
+            api.attempts.lock().unwrap().len(),
+            attempts + 1,
+            "one attempt, no retry loop"
+        );
+        assert!(store.follow_up("slack", &key).unwrap().is_none(), "cleared");
+        let again = followup::candidates_on(
+            Platform::Slack,
+            &store,
+            &config.follow_ups,
+            &firing.clock,
+            &std::collections::HashSet::new(),
+        )
+        .unwrap();
+        assert!(again.is_empty(), "nothing fires again");
     }
 
     #[tokio::test]

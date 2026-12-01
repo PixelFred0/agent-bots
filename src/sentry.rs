@@ -1078,6 +1078,7 @@ struct SentryHandler<'a> {
     client: &'a SentryClient,
     watch: &'a SentryWatch,
     route: &'a (dyn Route + Sync),
+    recheck: Option<&'a dyn poll::Recheck>,
     executor: &'a dyn Executor,
 }
 
@@ -1093,6 +1094,13 @@ impl poll::EventHandler<SentryIssue> for SentryHandler<'_> {
 
     fn skipped_notice(&self, skipped: &[SentryIssue]) -> Rich {
         skipped_issues_rich(self.watch, skipped, self.client.base())
+    }
+
+    async fn ready(&self) -> bool {
+        match self.recheck {
+            Some(recheck) => recheck.still_valid(self.route).await,
+            None => true,
+        }
     }
 }
 
@@ -1121,6 +1129,7 @@ pub async fn poll_and_act<'a>(
     resolve: impl FnOnce() -> anyhow::Result<(&'a (dyn Route + Sync), &'a dyn Executor)>,
     poster: &dyn poll::Poster,
     destination: &Destination,
+    recheck: Option<&dyn poll::Recheck>,
 ) -> anyhow::Result<()> {
     let label = format!("sentry {}", watch.name());
     let polled_at = now();
@@ -1140,10 +1149,11 @@ pub async fn poll_and_act<'a>(
                 client,
                 watch,
                 route,
+                recheck,
                 executor,
             };
             let store = state.store().cloned();
-            poll::act_on_events_at(
+            let unrun = poll::act_on_events_at(
                 issues,
                 &mut state.budget,
                 store.as_ref(),
@@ -1156,7 +1166,14 @@ pub async fn poll_and_act<'a>(
                 &label,
             )
             .await;
-            state.finish_poll(polled_at).await;
+            if unrun.is_empty() {
+                state.finish_poll(polled_at).await;
+            } else {
+                // Picked up again once the target resolves (within the
+                // catch-up window); the cutoff stays where it was.
+                let keys: Vec<_> = unrun.iter().map(|issue: &SentryIssue| issue.id).collect();
+                state.seen.forget(&keys);
+            }
         }
         Err(err) => {
             poll::report_poll_failure(
@@ -1241,6 +1258,11 @@ impl SentrySource {
                 || Ok((&target.route as &(dyn Route + Sync), executor.as_ref())),
                 proactive.as_ref(),
                 &destination,
+                Some(&source::TargetRecheck {
+                    runner: proactive.as_ref(),
+                    destination: &destination,
+                    label: &label,
+                }),
             )
             .await?;
         }
@@ -2242,6 +2264,7 @@ mod tests {
             || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
             &poster,
             &Destination::Discord(1002),
+            None,
         )
         .await
         .unwrap();

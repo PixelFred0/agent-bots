@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::config::Destination;
+use crate::conversation::Route;
 use crate::discord;
 use crate::source::{Message, Outcome, ProactiveRunner, Rich};
 use crate::store::Store;
@@ -193,6 +194,15 @@ impl<K: Hash + Eq + Clone> SeenEvents<K> {
         self.keys.len()
     }
 
+    /// Forgets keys whose events were not acted on, so a later poll selects
+    /// them again.
+    pub fn forget(&mut self, keys: &[K]) {
+        for key in keys {
+            self.keys.remove(key);
+            self.first_seen.remove(key);
+        }
+    }
+
     /// Notes `now` as the first-seen time of keys just selected.
     pub fn record(&mut self, keys: &[K], now: DateTime<Utc>) {
         for key in keys {
@@ -358,6 +368,18 @@ pub trait EventHandler<E: Sync>: Sync {
     fn describe(&self, event: &E) -> String;
     async fn triage(&self, event: &E) -> Outcome;
     fn skipped_notice(&self, skipped: &[E]) -> Rich;
+    /// Whether the target still resolves to the route the batch started
+    /// with, asked right before each run.
+    async fn ready(&self) -> bool {
+        true
+    }
+}
+
+/// Resolves a watch's target again before each event's run: a registered
+/// channel can be removed or re-registered while earlier runs execute.
+#[async_trait]
+pub trait Recheck: Sync {
+    async fn still_valid(&self, route: &(dyn Route + Sync)) -> bool;
 }
 
 /// Starts one run per event (charging `budget` at the moment each run
@@ -373,7 +395,7 @@ pub async fn act_on_events<E: Send + Sync>(
     destination: &Destination,
     label: &str,
 ) {
-    act_on_events_at(
+    let _ = act_on_events_at(
         events,
         budget,
         None,
@@ -392,6 +414,8 @@ pub async fn act_on_events<E: Send + Sync>(
 /// event written to it as seen (by `stored_key`): together with its charge at
 /// the moment its run starts, and for the skipped ones once their notice is
 /// posted. A crash part-way leaves the events not yet started unseen.
+/// Returns the events not run because the target no longer resolved
+/// ([`EventHandler::ready`]): neither run, stored as seen nor listed.
 #[allow(clippy::too_many_arguments)]
 pub async fn act_on_events_at<E: Send + Sync>(
     events: Vec<E>,
@@ -404,12 +428,17 @@ pub async fn act_on_events_at<E: Send + Sync>(
     poster: &dyn Poster,
     destination: &Destination,
     label: &str,
-) {
+) -> Vec<E> {
+    let mut unrun = Vec::new();
     let (to_run, mut skipped) = partition_by_budget(events, budget, now());
     for event in to_run {
         // Re-check and charge the rolling-hour budget at the moment each run
         // actually starts, so earlier runs' durations do not let more than
         // max_runs_per_hour starts fall into a single rolling hour.
+        if !unrun.is_empty() || !handler.ready().await {
+            unrun.push(event);
+            continue;
+        }
         let started = now();
         if !budget.try_acquire(started) {
             skipped.push(event);
@@ -438,6 +467,13 @@ pub async fn act_on_events_at<E: Send + Sync>(
             store.record_seen_ids(ids, now()).await;
         }
     }
+    if !unrun.is_empty() {
+        eprintln!(
+            "{label}: the target changed; {} event(s) left for a later poll",
+            unrun.len()
+        );
+    }
+    unrun
 }
 
 /// Logs a failed poll and, once it has been failing for over 30 minutes,

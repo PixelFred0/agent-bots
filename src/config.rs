@@ -638,7 +638,7 @@ impl Config {
                     bail!("{what}: slack_channel_id is not a Slack channel id (C… or G…)");
                 }
                 if slack.route(id).is_none() {
-                    bail!("{what}: Slack channel {id} is not listed under slack.channels");
+                    bail!("{what}: its slack_channel_id is not listed under slack.channels");
                 }
             }
         }
@@ -652,7 +652,7 @@ impl Config {
             && let Some(problem) = crate::source::read_only_problem(self, route.executor)
         {
             bail!(
-                "{what}: Slack channel {id}: {problem}, because the event text comes from \
+                "{what}: its Slack channel: {problem}, because the event text comes from \
                  strangers and the run is unattended; plan mode is the only read-only setting"
             );
         }
@@ -1410,9 +1410,8 @@ events = ["ci_failure"]
         );
         let err = Config::parse(&(with_slack_channel("claude") + entry)).unwrap_err();
         assert!(
-            err.to_string().contains(
-                "schedule `m`: Slack channel C0EXAMPLE99 is not listed under slack.channels"
-            ),
+            err.to_string()
+                .contains("schedule `m`: its slack_channel_id is not listed under slack.channels"),
             "{err}"
         );
         let bad = entry.replace("C0EXAMPLE99", "general");
@@ -1431,7 +1430,7 @@ events = ["ci_failure"]
         let err = Config::parse(&(with_slack_channel("t3") + &watch)).unwrap_err();
         assert!(
             err.to_string()
-                .contains("github.watch for `owner/name`: Slack channel C0EXAMPLE01: event runs must use the `claude` executor"),
+                .contains("github.watch for `owner/name`: its Slack channel: event runs must use the `claude` executor"),
             "{err}"
         );
         let sentry = format!(

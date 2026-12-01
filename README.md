@@ -182,9 +182,11 @@ escaped (`&`, `<`, `>`), names are not linked, posts are paced and retried on
 rate limits like answers to mentions, long messages are split below 3,500
 characters, links are written `<url>`, and the last line carries executor,
 duration and the T3 link. There is no run reference in the text. Instead the
-run becomes the Slack channel's current conversation, so **to continue a
-proactive message on Slack, mention the bot in that channel** (in a channel
-with `conversation = "continue"`, the default). Posting uses Slack's Web API,
+run becomes the conversation of the thread under the message (under its first
+part, when it was split), so **to continue a proactive message on Slack, reply
+in its thread and mention the bot**. The channel's own conversation (and its
+pending follow-up) is left alone: a plain mention in the channel continues
+your own run as before. Posting uses Slack's Web API,
 so proactive messages go out even while the Socket Mode connection is down.
 On Discord nothing changes: reply to the message to continue its run.
 

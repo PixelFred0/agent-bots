@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use crate::config::{
     ChannelRoute, Config, ConversationMode, Destination, ExecutorKind, PermissionMode, SlackChannel,
 };
-use crate::conversation::{Platform, Route};
+use crate::conversation::{ConversationLocks, Platform, Route};
 use crate::discord;
 use crate::executor::{Executor, Executors, Job, Progress, RunOutput};
 use crate::register;
@@ -379,6 +379,29 @@ pub fn read_only_problem(config: &Config, executor: ExecutorKind) -> Option<Stri
     })
 }
 
+/// Resolves a watch's target again right before each event's run
+/// ([`crate::poll::Recheck`]): the route must still be there, pass the
+/// read-only rule and name the same project and executor.
+pub struct TargetRecheck<'a> {
+    pub runner: &'a ProactiveRunner,
+    pub destination: &'a Destination,
+    pub label: &'a str,
+}
+
+#[async_trait]
+impl crate::poll::Recheck for TargetRecheck<'_> {
+    async fn still_valid(&self, route: &(dyn Route + Sync)) -> bool {
+        let mut presence = Presence::Ready;
+        self.runner
+            .target_for(self.destination, self.label, true, &mut presence)
+            .await
+            .is_some_and(|target| {
+                target.route.project() == route.project()
+                    && target.route.executor() == route.executor()
+            })
+    }
+}
+
 /// Where one conversation's messages go: a Discord channel or thread, or a
 /// Slack channel with the thread, if any.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -411,6 +434,8 @@ pub struct ProactiveRunner {
     pub slack: Option<Arc<dyn SlackApi>>,
     /// Registrations are read here; a Slack post stores its run here.
     pub store: Option<Arc<Store>>,
+    /// The conversation locks shared with the chat adapters.
+    pub locks: Arc<ConversationLocks>,
     pub config: Arc<Config>,
     pub executors: Arc<Executors>,
 }
@@ -423,6 +448,7 @@ impl ProactiveRunner {
             http: Http::new(token),
             slack: None,
             store: None,
+            locks: Arc::default(),
             config,
             executors,
         }
@@ -430,6 +456,11 @@ impl ProactiveRunner {
 
     pub fn with_slack(mut self, api: Option<Arc<dyn SlackApi>>) -> Self {
         self.slack = api;
+        self
+    }
+
+    pub fn with_locks(mut self, locks: Arc<ConversationLocks>) -> Self {
+        self.locks = locks;
         self
     }
 
@@ -559,34 +590,42 @@ impl ProactiveRunner {
             Destination::Discord(id) => discord::post(&self.http, *id, &message.discord).await,
             Destination::Slack(channel) => {
                 let api = self.slack.as_ref().context("[slack] is not set up")?;
-                let mut posted = false;
+                // The first post's timestamp names the thread under the
+                // message (a split message continues in the first part's
+                // thread); every part goes to the channel itself.
+                let mut first_ts = None;
                 let mut failed = None;
                 for text in &message.slack {
                     match api
                         .post(slack::message_body(channel, text, None, None))
                         .await
                     {
-                        Ok(_) => posted = true,
+                        Ok(ts) => {
+                            first_ts.get_or_insert(ts);
+                        }
                         Err(err) => failed = Some(err),
                     }
                 }
-                if let (true, Some((run, project)), Some(store)) =
-                    (posted, message.run.clone(), self.store.clone())
-                {
-                    let channel = channel.clone();
+                // The run becomes the conversation of that thread, the key a
+                // mention there uses: replying in the thread continues it.
+                // The channel's own conversation is left alone. The key is
+                // new, but its lock is taken all the same.
+                if let (Some(ts), Some((run, project)), Some(store)) = (
+                    first_ts.filter(|ts| slack::valid_ts(ts)),
+                    message.run.clone(),
+                    self.store.clone(),
+                ) {
+                    let key = format!("{channel}:{ts}");
+                    let lock = self.locks.for_conversation(Platform::Slack, &key);
+                    let _guard = lock.lock().await;
                     let saved = tokio::task::spawn_blocking(move || {
-                        store.set_conversation(
-                            Platform::Slack.store_name(),
-                            &channel,
-                            &run,
-                            &project,
-                        )
+                        store.set_conversation(Platform::Slack.store_name(), &key, &run, &project)
                     })
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r);
                     if let Err(err) = saved {
-                        eprintln!("{label}: could not save the conversation: {err:#}");
+                        eprintln!("{label}: could not save the thread's conversation: {err:#}");
                     }
                 }
                 failed.map_or(Ok(()), Err)
@@ -774,5 +813,83 @@ permission_mode = "{mode}"
             "🔔 &lt;!channel&gt; &amp; *name* in `a&lt;b&gt;` · \
              <https://github.com/o/n/issues/1?a=1&amp;b=2%7C%3C!here%3E>"
         );
+    }
+
+    /// A watch handler whose triage unregisters the channel during its first
+    /// run, the way the owner could while it executes.
+    struct Unregistering<'a> {
+        store: Arc<Store>,
+        route: TargetRoute,
+        recheck: TargetRecheck<'a>,
+        ran: std::sync::Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl crate::poll::EventHandler<u64> for Unregistering<'_> {
+        fn describe(&self, event: &u64) -> String {
+            event.to_string()
+        }
+        async fn triage(&self, event: &u64) -> Outcome {
+            self.ran.lock().unwrap().push(*event);
+            self.store
+                .unregister_channel("discord", REGISTERED)
+                .unwrap();
+            Outcome::Silent
+        }
+        fn skipped_notice(&self, _: &[u64]) -> Rich {
+            Rich::new()
+        }
+        async fn ready(&self) -> bool {
+            crate::poll::Recheck::still_valid(&self.recheck, &self.route).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registration_removed_during_a_run_stops_the_rest_of_the_batch_unseen() {
+        use crate::poll::{RunBudget, WatchStore, act_on_events_at, tests::RecordingPoster};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        register(&store, &root, REGISTERED, ExecutorKind::Claude);
+        let runner = runner(config(&root, "plan"), store.clone());
+        let destination = Destination::Discord(REGISTERED);
+        let target = runner
+            .target_for(&destination, "test", true, &mut Presence::default())
+            .await
+            .unwrap();
+        let handler = Unregistering {
+            store: store.clone(),
+            route: target.route,
+            recheck: TargetRecheck {
+                runner: &runner,
+                destination: &destination,
+                label: "test",
+            },
+            ran: Default::default(),
+        };
+        let watch = WatchStore::new(store.clone(), "github", "owner/name".into(), "test".into());
+        let now = chrono::Utc::now();
+        let unrun = act_on_events_at(
+            vec![1u64, 2, 3],
+            &mut RunBudget::new(10),
+            Some(&watch),
+            &|e: &u64| e.to_string(),
+            &|| now,
+            10,
+            &handler,
+            &RecordingPoster::default(),
+            &destination,
+            "test",
+        )
+        .await;
+        assert_eq!(handler.ran.into_inner().unwrap(), vec![1]);
+        assert_eq!(unrun, vec![2, 3]);
+        let seen: Vec<String> = store
+            .seen_since("github", "owner/name", 0)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(seen, vec!["1"], "the two not run are not seen");
     }
 }

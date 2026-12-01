@@ -129,13 +129,17 @@ async fn main() -> anyhow::Result<()> {
     let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
     let executors = Arc::new(executor::from_config(&config));
     let store = Arc::new(store::Store::open(&config.state_path)?);
+    // Shared so a follow-up or a proactive post never runs beside a user's run
+    // in its conversation.
+    let locks = Arc::new(discord::ConversationLocks::default());
     let slack_api = slack_tokens.map(slack::web_api).transpose()?;
     // One client for every proactive post: Discord over REST, Slack over the
     // Web API, so they go out even while a gateway or socket is down.
     let proactive = Arc::new(
         ProactiveRunner::new(&token, config.clone(), executors.clone())
             .with_slack(slack_api.as_ref().map(|(_, paced)| paced.clone()))
-            .with_store(store.clone()),
+            .with_store(store.clone())
+            .with_locks(locks.clone()),
     );
 
     if let Some(name) = run_schedule {
@@ -163,8 +167,6 @@ async fn main() -> anyhow::Result<()> {
             store.clone(),
         )?));
     }
-    // Shared so a follow-up never runs beside a user's run in its conversation.
-    let locks = Arc::new(discord::ConversationLocks::default());
     if config.follow_ups.enabled {
         sources.push(Box::new(followup::FollowUpSource::new(
             proactive.clone(),
