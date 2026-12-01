@@ -144,13 +144,28 @@ pub struct Store(Mutex<Connection>);
 
 impl Store {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        if parent.exists() {
+            // Someone else's folder (it may be the home folder): left as it is.
+            let mode = std::fs::metadata(parent)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                eprintln!(
+                    "store: the folder that holds the state file can be read by other users \
+                     (mode {:o}); consider `chmod 700` on it",
+                    mode & 0o777
+                );
+            }
+        } else {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+        }
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -244,11 +259,52 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets the conversation's run and its pending follow-up (`@bot new`).
-    pub fn clear_conversation(&self, platform: &str, id: &str) -> anyhow::Result<()> {
+    /// Stores the conversation's run only when the conversation has none
+    /// yet; returns whether it was stored. A conversation that a user's run
+    /// claimed first is never replaced.
+    pub fn insert_conversation_if_absent(
+        &self,
+        platform: &str,
+        id: &str,
+        run: &Conversation,
+        project: &Path,
+    ) -> anyhow::Result<bool> {
+        if !valid_reference(&run.reference) {
+            bail!("invalid executor reference");
+        }
+        let project = project
+            .to_str()
+            .context("project path is not valid UTF-8")?;
+        let inserted = self.lock()?.execute(
+            "INSERT INTO conversations (platform, conversation_id, executor, reference, updated_at, project)
+             VALUES (?1, ?2, ?3, ?4, unixepoch(), ?5)
+             ON CONFLICT(platform, conversation_id) DO NOTHING",
+            params![platform, id, run.executor.to_string(), run.reference, project],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// The projects the conversations of `platform` that point at `reference`
+    /// were started under (rows from schema version 1 carry none).
+    pub fn run_projects(&self, platform: &str, reference: &str) -> anyhow::Result<Vec<PathBuf>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT project FROM conversations
+             WHERE platform = ?1 AND reference = ?2 AND project IS NOT NULL",
+        )?;
+        let projects = statement
+            .query_map(params![platform, reference], |row| row.get::<_, String>(0))?
+            .map(|project| project.map(PathBuf::from))
+            .collect::<Result<_, _>>()?;
+        Ok(projects)
+    }
+
+    /// Forgets the conversation's run and its pending follow-up (`@bot new`);
+    /// returns whether a run was stored.
+    pub fn clear_conversation(&self, platform: &str, id: &str) -> anyhow::Result<bool> {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
-        tx.execute(
+        let removed = tx.execute(
             "DELETE FROM conversations WHERE platform = ?1 AND conversation_id = ?2",
             params![platform, id],
         )?;
@@ -257,7 +313,7 @@ impl Store {
             params![platform, id],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(removed > 0)
     }
 
     /// Stores the conversation's follow-up, replacing a pending one.
@@ -718,8 +774,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("state/state.db");
-        std::fs::create_dir(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, "").unwrap();
         let store = Store::open(&path).unwrap();
         store
             .set_conversation("discord", "123", &run(), P.as_ref())
@@ -744,6 +798,20 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn an_existing_folder_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("shared");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = folder.join("state.db");
+        Store::open(&path).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&folder), 0o755);
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]

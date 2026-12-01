@@ -32,7 +32,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Config, ConversationMode, ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, ConversationLocks, Decision, Platform, clock, decide, is_reset, one_line, project_name,
+    self, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, clock, decide, is_reset,
+    one_line, project_name,
 };
 use crate::executor::{self, Executors, Progress};
 use crate::followup;
@@ -716,11 +717,11 @@ impl Paced {
                     let Some(wait) = retry_after(&err) else {
                         return Err(err);
                     };
-                    if waited + wait > MAX_RETRY_WAIT {
+                    if waited.saturating_add(wait) > MAX_RETRY_WAIT {
                         return Err(err);
                     }
                     eprintln!("slack: {err}");
-                    waited += wait;
+                    waited = waited.saturating_add(wait);
                     gap = wait;
                     attempt += 1;
                 }
@@ -1009,23 +1010,39 @@ impl SlackBot {
         tokio::task::spawn_blocking(move || f(&store)).await?
     }
 
-    async fn remember(
-        &self,
-        id: &str,
-        run: Conversation,
-        route: &SlackChannel,
-    ) -> anyhow::Result<()> {
-        let (id, project) = (id.to_string(), route.project.clone());
-        self.store_call(move |store| {
-            store.set_conversation(PLATFORM.store_name(), &id, &run, &project)
-        })
-        .await
+    /// Saves the conversation's run; returns whether it was saved. A failure
+    /// is logged and does not stop the run (the answer says it was not saved).
+    async fn remember(&self, id: &str, run: Conversation, route: &SlackChannel) -> bool {
+        let (key, project) = (id.to_string(), route.project.clone());
+        match self
+            .store_call(move |store| {
+                store.set_conversation(PLATFORM.store_name(), &key, &run, &project)
+            })
+            .await
+        {
+            Ok(()) => {
+                self.locks.saved(PLATFORM, id);
+                true
+            }
+            Err(err) => {
+                eprintln!("slack: could not save conversation {id}: {err:#}");
+                false
+            }
+        }
     }
 
-    async fn clear(&self, id: &str) -> anyhow::Result<()> {
-        let id = id.to_string();
-        self.store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &id))
-            .await
+    /// Forgets the conversation's run: `Ok(true)` when one was stored. When
+    /// the store fails, the run is ignored for this process's lifetime.
+    async fn clear(&self, id: &str) -> anyhow::Result<bool> {
+        let key = id.to_string();
+        let result = self
+            .store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &key))
+            .await;
+        if let Err(err) = &result {
+            eprintln!("slack: could not reset conversation {id}: {err:#}");
+            self.locks.forget(PLATFORM, id);
+        }
+        result
     }
 }
 
@@ -1043,11 +1060,31 @@ impl MentionHandler for SlackBot {
         };
         let id = mention.conversation_id();
         let lock = self.locks.for_conversation(PLATFORM, &id);
-        let _guard = lock.lock().await;
+        let (_guard, queued) =
+            conversation::lock_or_queue(&lock, || self.say(&mention, QUEUED_NOTE)).await;
+        if let Some(ts) = queued {
+            conversation::remove_queued_note(
+                PLATFORM,
+                self.api.delete(&mention.channel, &ts),
+                || async {
+                    let body = message_body(
+                        &mention.channel,
+                        conversation::QUEUED_NOTE_STARTED,
+                        None,
+                        Some(&ts),
+                    );
+                    self.api.update(body).await
+                },
+            )
+            .await;
+        }
         let task = mention.task.clone();
 
         // Reset must work even when the stored row is invalid.
-        let stored = if is_reset(&task) || route.conversation == ConversationMode::Fresh {
+        let stored = if is_reset(&task)
+            || route.conversation == ConversationMode::Fresh
+            || self.locks.is_forgotten(PLATFORM, &id)
+        {
             Ok(None)
         } else {
             let (id, project) = (id.clone(), route.project.clone());
@@ -1073,11 +1110,10 @@ impl MentionHandler for SlackBot {
             } => (task, continuation, reset),
             Decision::Reset => {
                 let text = match self.clear(&id).await {
-                    Ok(()) => "Conversation forgotten. Mention me with a task to start a new run."
-                        .to_string(),
-                    Err(err) => format!("Cannot reset conversation: {}", escape(&err.to_string())),
+                    Ok(_) => "Conversation forgotten. Mention me with a task to start a new run.",
+                    Err(_) => conversation::FORGOTTEN_NOT_SAVED,
                 };
-                self.say(&mention, &text).await;
+                self.say(&mention, &escape(text)).await;
                 return;
             }
             Decision::Refuse(reason) => {
@@ -1085,10 +1121,15 @@ impl MentionHandler for SlackBot {
                 return;
             }
         };
-        if reset && let Err(err) = self.clear(&id).await {
-            let text = format!("Cannot reset conversation: {}", escape(&err.to_string()));
-            self.say(&mention, &text).await;
-            return;
+        let mut notes = Notes::default();
+        if reset {
+            match self.clear(&id).await {
+                Ok(existed) => notes.new_conversation = existed,
+                Err(_) => {
+                    notes.new_conversation = true;
+                    notes.not_saved = true;
+                }
+            }
         }
         let kind = route.executor;
         let Some(executor) = self.executors.get(&kind).cloned() else {
@@ -1096,6 +1137,11 @@ impl MentionHandler for SlackBot {
                 .await;
             return;
         };
+        // The reference the store holds for this conversation; a write is
+        // needed only when a run changes it.
+        let mut saved = stored
+            .filter(|stored| continuation.as_ref() == Some(stored))
+            .map(|stored| stored.reference);
         let mut job = conversation::job_for(&self.config, &route, &task, continuation, PLATFORM);
         // Follow-ups work in Slack conversations too: a new run learns the
         // directive (unless the shared code already added the paragraph).
@@ -1108,17 +1154,6 @@ impl MentionHandler for SlackBot {
                 job.prompt,
                 followup::prompt_paragraph(&self.config.follow_ups)
             );
-        }
-        if let Some(reference) = job.continue_from.clone() {
-            let run = Conversation {
-                executor: kind,
-                reference,
-            };
-            if let Err(err) = self.remember(&id, run, &route).await {
-                let text = format!("Could not save conversation: {}", escape(&err.to_string()));
-                self.say(&mention, &text).await;
-                return;
-            }
         }
         eprintln!(
             "slack: user {} in channel {}: running {kind} in {}{}",
@@ -1139,7 +1174,7 @@ impl MentionHandler for SlackBot {
         };
         let mut shown = status_text(&Progress::default(), None);
         let status = self.say(&mention, &shown).await;
-        let (progress_tx, progress_rx) = watch::channel(Progress::default());
+        let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
         let run = executor.run(&job, &progress_tx);
         tokio::pin!(run);
         let mut tick = tokio::time::interval(STATUS_EDIT_EVERY);
@@ -1147,6 +1182,21 @@ impl MentionHandler for SlackBot {
         let result = loop {
             tokio::select! {
                 result = &mut run => break result,
+                Ok(()) = progress_rx.changed() => {
+                    // Saved as soon as the executor knows it, so a restart
+                    // during the run does not lose the conversation.
+                    let reference = progress_rx.borrow().reference.clone();
+                    if let Some(reference) = reference.filter(|r| valid_reference(r))
+                        && saved.as_deref() != Some(reference.as_str())
+                    {
+                        let run = Conversation { executor: kind, reference: reference.clone() };
+                        if self.remember(&id, run, &route).await {
+                            saved = Some(reference);
+                        } else {
+                            notes.not_saved = true;
+                        }
+                    }
+                }
                 _ = tick.tick() => {
                     let text = status_text(&progress_rx.borrow(), None);
                     if text != shown && let Some(ts) = &status {
@@ -1172,14 +1222,16 @@ impl MentionHandler for SlackBot {
             Ok(out) => {
                 if let Some(new) = out.reference.filter(|r| valid_reference(r)) {
                     reference = Some(new.clone());
+                }
+                if let Some(new) = reference.clone()
+                    && saved.as_deref() != Some(new.as_str())
+                {
                     let run = Conversation {
                         executor: kind,
                         reference: new,
                     };
-                    if let Err(err) = self.remember(&id, run, &route).await {
-                        let text =
-                            format!("Could not save conversation: {}", escape(&err.to_string()));
-                        self.say(&mention, &text).await;
+                    if !self.remember(&id, run, &route).await {
+                        notes.not_saved = true;
                     }
                 }
                 // A directive on the last line is stripped and stored, and
@@ -1230,7 +1282,7 @@ impl MentionHandler for SlackBot {
                 )
             }
         };
-        let mut footer = render_footer(kind, elapsed, &progress);
+        let mut footer = render_footer(kind, elapsed, &progress) + &notes.suffix();
         if let Some(part) = part {
             footer.push_str(&format!(" · {}", escape(&part)));
         }
@@ -1347,6 +1399,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
+    use crate::conversation::{FORGOTTEN_NOT_SAVED, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE};
     use crate::executor::{Executor, Job, ProgressSender, RunOutput};
 
     const BOT: &str = "U0EXAMPLEBOT";
@@ -1638,6 +1691,7 @@ mod tests {
             link: Some(link.into()),
             latest: Some(HOSTILE.into()),
             waiting_for_input: false,
+            reference: None,
         }
     }
 
@@ -1737,6 +1791,7 @@ mod tests {
             link: Some(OUR_LINK.into()),
             latest: Some("Reading  the\ncode".into()),
             waiting_for_input: false,
+            reference: None,
         };
         assert_eq!(
             render_status(
@@ -2080,6 +2135,7 @@ mod tests {
                 link: Some(OUR_LINK.into()),
                 latest: Some(HOSTILE.into()),
                 waiting_for_input: false,
+                reference: None,
             });
             Ok(RunOutput {
                 reply: format!("answer {n} {HOSTILE}"),
@@ -2403,6 +2459,49 @@ mod tests {
         assert!(clock.now() - start <= CHANNEL_INTERVAL);
     }
 
+    #[tokio::test]
+    async fn a_huge_retry_after_following_an_earlier_retry_fails_without_overflow() {
+        #[derive(Default)]
+        struct ThenHuge(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl SlackApi for ThenHuge {
+            async fn open_connection(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn bot_user_id(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn post(&self, _body: Value) -> anyhow::Result<String> {
+                let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+                Err(RateLimited {
+                    method: "chat.postMessage".into(),
+                    retry_after: if first {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::MAX
+                    },
+                }
+                .into())
+            }
+            async fn update(&self, _body: Value) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            async fn delete(&self, _c: &str, _t: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+        }
+        let clock = Arc::new(FakeClock::default());
+        let api = Arc::new(ThenHuge::default());
+        let paced = Paced::new(api.clone(), clock.clone());
+        let err = paced
+            .post(message_body(CHANNEL, "x", None, None))
+            .await
+            .unwrap_err();
+        assert_eq!(retry_after(&err), Some(Duration::MAX));
+        assert_eq!(api.0.load(Ordering::SeqCst), 2);
+        assert!(clock.now() <= MAX_RETRY_WAIT);
+    }
+
     #[test]
     fn reconnecting_honours_retry_after_from_slack() {
         let (base, max) = (Duration::from_secs(1), Duration::from_secs(60));
@@ -2473,6 +2572,234 @@ mod tests {
         let posts = api.posts.lock().unwrap();
         assert_eq!(posts.len(), 2);
         assert!(posts[1]["text"].as_str().unwrap().starts_with("answer 1"));
+    }
+
+    /// Reports its reference at once, continues the run it is given (a new
+    /// run gets `ref-<n>`), and with `hold_first` keeps the first run going
+    /// until `release`. Logs when each run starts and ends.
+    #[derive(Default)]
+    struct GateExecutor {
+        hold_first: bool,
+        jobs: Mutex<Vec<Job>>,
+        events: Mutex<Vec<String>>,
+        started: Notify,
+        release: Notify,
+    }
+
+    #[async_trait]
+    impl Executor for GateExecutor {
+        async fn run(&self, job: &Job, progress: &ProgressSender) -> anyhow::Result<RunOutput> {
+            let n = {
+                let mut jobs = self.jobs.lock().unwrap();
+                jobs.push(job.clone());
+                jobs.len()
+            };
+            let reference = job.continue_from.clone().unwrap_or(format!("ref-{n}"));
+            self.events.lock().unwrap().push(format!("start {n}"));
+            progress.send_replace(Progress {
+                reference: Some(reference.clone()),
+                ..Progress::default()
+            });
+            self.started.notify_one();
+            if self.hold_first && n == 1 {
+                self.release.notified().await;
+            }
+            self.events.lock().unwrap().push(format!("end {n}"));
+            Ok(RunOutput {
+                reply: format!("answer {n}"),
+                reference: Some(reference),
+            })
+        }
+    }
+
+    /// A mention in the test channel.
+    fn at(text: &str, ts: &str) -> Mention {
+        let config = slack_config(Some(TEAM), ConversationMode::Continue);
+        filter(
+            &envelope("e", &format!("Ev{ts}"), mention_event(text, ts)),
+            &config,
+        )
+        .unwrap()
+    }
+
+    /// Lets other tasks and the blocking pool run until `check` holds; never
+    /// sleeps.
+    async fn until(what: &str, check: impl Fn() -> bool) {
+        for _ in 0..1_000_000 {
+            if check() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("never happened: {what}");
+    }
+
+    fn texts(api: &FakeApi) -> Vec<String> {
+        api.posts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| p["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn stored_reference(bot: &SlackBot) -> Option<String> {
+        bot.store
+            .conversation("slack", CHANNEL, std::path::Path::new("/example"))
+            .unwrap()
+            .map(|c| c.reference)
+    }
+
+    #[tokio::test]
+    async fn a_second_message_is_told_it_is_queued_and_runs_after_the_first() {
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(GateExecutor {
+            hold_first: true,
+            ..GateExecutor::default()
+        });
+        let bot = Arc::new(bot_with(api.clone(), executor.clone()));
+        let first = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(at("first", "1.1")).await }
+        });
+        executor.started.notified().await;
+        // Saved while the run is still going: a restart now keeps it.
+        until("the early save", || {
+            stored_reference(&bot).as_deref() == Some("ref-1")
+        })
+        .await;
+
+        let second = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(at("second", "1.2")).await }
+        });
+        until("the queued note", || {
+            texts(&api).iter().any(|t| t == QUEUED_NOTE)
+        })
+        .await;
+        assert_eq!(*executor.events.lock().unwrap(), ["start 1"]);
+        let note = texts(&api).iter().position(|t| t == QUEUED_NOTE).unwrap();
+        println!("queued note: {}", texts(&api)[note]);
+
+        executor.release.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(
+            *executor.events.lock().unwrap(),
+            ["start 1", "end 1", "start 2", "end 2"]
+        );
+        assert_eq!(
+            executor.jobs.lock().unwrap()[1].continue_from.as_deref(),
+            Some("ref-1")
+        );
+        // The note went away when the second run started.
+        let note_ts = format!("1700000000.{:06}", note + 1);
+        assert!(api.deletes.lock().unwrap().contains(&note_ts));
+    }
+
+    #[tokio::test]
+    async fn a_queued_note_that_cannot_be_deleted_shows_that_its_run_started() {
+        let api = FakeApi::new(SOCKET_URL);
+        api.fail_delete.store(true, Ordering::SeqCst);
+        let executor = Arc::new(GateExecutor {
+            hold_first: true,
+            ..GateExecutor::default()
+        });
+        let bot = Arc::new(bot_with(api.clone(), executor.clone()));
+        let first = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(at("first", "1.1")).await }
+        });
+        executor.started.notified().await;
+        let second = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(at("second", "1.2")).await }
+        });
+        until("the queued note", || {
+            texts(&api).iter().any(|t| t == QUEUED_NOTE)
+        })
+        .await;
+        let note = texts(&api).iter().position(|t| t == QUEUED_NOTE).unwrap();
+        executor.release.notify_one();
+        first.await.unwrap();
+        second.await.unwrap();
+        let note_ts = format!("1700000000.{:06}", note + 1);
+        let updates = api.updates.lock().unwrap().clone();
+        assert!(
+            updates.iter().any(|u| u["ts"] == json!(note_ts)
+                && u["text"] == json!(conversation::QUEUED_NOTE_STARTED)),
+            "{updates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_says_a_new_conversation_started_only_when_context_was_dropped() {
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(GateExecutor::default());
+        let bot = bot_with(api.clone(), executor.clone());
+        bot.handle(at("first", "1.1")).await;
+        bot.handle(at("New tests fail in CI", "1.2")).await;
+        let jobs = executor.jobs.lock().unwrap().clone();
+        assert_eq!(jobs[1].continue_from, None);
+        assert!(jobs[1].prompt.starts_with("Template: tests fail in CI\n"));
+        let answer = texts(&api).last().unwrap().clone();
+        println!("answer after `new`: {answer}");
+        assert!(
+            answer.ends_with(" · started a new conversation"),
+            "{answer}"
+        );
+        // Nothing stored: nothing dropped, nothing said.
+        bot.store.clear_conversation("slack", CHANNEL).unwrap();
+        bot.handle(at("new start", "1.3")).await;
+        let answer = texts(&api).last().unwrap().clone();
+        assert!(!answer.contains(NEW_CONVERSATION_NOTE), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_write_does_not_stop_runs_or_reset() {
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(GateExecutor::default());
+        let bot = bot_with(api.clone(), executor.clone());
+        bot.handle(at("first", "1.1")).await;
+        assert_eq!(stored_reference(&bot).as_deref(), Some("ref-1"));
+        bot.store.raw_batch(
+            "CREATE TRIGGER no_insert BEFORE INSERT ON conversations BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+             CREATE TRIGGER no_update BEFORE UPDATE ON conversations BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+             CREATE TRIGGER no_delete BEFORE DELETE ON conversations BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        );
+
+        // The same run continues: nothing to write, no warning.
+        bot.handle(at("second", "1.2")).await;
+        assert_eq!(
+            executor.jobs.lock().unwrap()[1].continue_from.as_deref(),
+            Some("ref-1")
+        );
+        let answer = texts(&api).last().unwrap().clone();
+        assert!(answer.starts_with("answer 2"), "{answer}");
+        assert!(!answer.contains(NOT_SAVED_NOTE), "{answer}");
+
+        // `new` alone: the row stays, but this process forgets it.
+        bot.handle(at("new", "1.3")).await;
+        assert_eq!(texts(&api).last().unwrap(), FORGOTTEN_NOT_SAVED);
+        assert_eq!(stored_reference(&bot).as_deref(), Some("ref-1"));
+        bot.handle(at("third", "1.4")).await;
+        assert_eq!(executor.jobs.lock().unwrap()[2].continue_from, None);
+        let answer = texts(&api).last().unwrap().clone();
+        println!("answer when the store cannot save: {answer}");
+        assert!(answer.starts_with("answer 3"), "{answer}");
+        assert!(
+            answer.ends_with(" · ⚠️ could not save this conversation"),
+            "{answer}"
+        );
+
+        // `new <task>` with a failing delete still starts fresh, and says so.
+        bot.handle(at("new fourth", "1.5")).await;
+        assert_eq!(executor.jobs.lock().unwrap()[3].continue_from, None);
+        let answer = texts(&api).last().unwrap().clone();
+        assert!(
+            answer.ends_with(" · started a new conversation · ⚠️ could not save this conversation"),
+            "{answer}"
+        );
     }
 
     /// Waits for `release` before answering.
@@ -2774,6 +3101,101 @@ mod tests {
         )
         .unwrap();
         assert!(again.is_empty(), "nothing fires again");
+    }
+
+    /// Issue #26's probe: a reply in the thread of a proactive message whose
+    /// later parts are still being posted continues the proactive run, and
+    /// finishing the post leaves the reply's run alone.
+    #[tokio::test]
+    async fn a_reply_while_a_split_proactive_post_is_still_posting_continues_its_run() {
+        #[derive(Default)]
+        struct HoldSecond {
+            posts: Mutex<Vec<Value>>,
+            release: Notify,
+        }
+        #[async_trait]
+        impl SlackApi for HoldSecond {
+            async fn open_connection(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn bot_user_id(&self) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            async fn post(&self, body: Value) -> anyhow::Result<String> {
+                let n = {
+                    let mut posts = self.posts.lock().unwrap();
+                    posts.push(body);
+                    posts.len()
+                };
+                if n == 2 {
+                    self.release.notified().await;
+                }
+                Ok(format!("1700000100.{n:06}"))
+            }
+            async fn update(&self, _body: Value) -> anyhow::Result<()> {
+                Ok(())
+            }
+            async fn delete(&self, _c: &str, _t: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        let held = Arc::new(HoldSecond::default());
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(FakeExecutor::default());
+        let bot = Arc::new(bot_with(api.clone(), executor.clone()));
+        let runner = proactive(
+            bot.config.clone(),
+            executor.clone(),
+            held.clone(),
+            bot.store.clone(),
+        );
+        let message = crate::source::Message {
+            discord: String::new(),
+            slack: vec!["part 1".into(), "part 2".into()],
+            run: Some((
+                Conversation {
+                    executor: ExecutorKind::T3,
+                    reference: "proactive-ref".into(),
+                },
+                "/example".into(),
+            )),
+        };
+        let posting = tokio::spawn({
+            let runner = runner.clone();
+            async move {
+                let destination = crate::config::Destination::Slack(CHANNEL.into());
+                runner.post(&destination, "test", &message).await;
+            }
+        });
+        let thread = "1700000100.000001";
+        let key = format!("{CHANNEL}:{thread}");
+        let stored = || {
+            bot.store
+                .conversation("slack", &key, std::path::Path::new("/example"))
+                .unwrap()
+                .map(|c| c.reference)
+        };
+        until("the thread's conversation", || {
+            stored().as_deref() == Some("proactive-ref")
+        })
+        .await;
+        // The second part is held while posting.
+        until("the second part", || held.posts.lock().unwrap().len() == 2).await;
+
+        let mut event = mention_event("and now?", "1700000101.000001");
+        event["thread_ts"] = json!(thread);
+        let config = slack_config(Some(TEAM), ConversationMode::Continue);
+        let mention = filter(&envelope("e", "EvT", event), &config).unwrap();
+        bot.handle(mention).await;
+        assert_eq!(
+            executor.jobs.lock().unwrap()[0].continue_from.as_deref(),
+            Some("proactive-ref")
+        );
+        assert_eq!(stored().as_deref(), Some("ref-1"));
+
+        held.release.notify_one();
+        posting.await.unwrap();
+        assert_eq!(stored().as_deref(), Some("ref-1"), "the reply's run stays");
     }
 
     #[tokio::test]

@@ -2,15 +2,16 @@
 //! run, continue one, reset the conversation, or refuse. Discord and Slack
 //! adapters both call this; they own only how messages arrive and are shown.
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
 use crate::executor::Job;
 use crate::followup;
-use crate::store::{Conversation, valid_reference};
+use crate::store::{Conversation, Store, valid_reference};
 
 /// The chat platform a conversation runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -180,12 +181,18 @@ type LockMap = HashMap<(Platform, String), Weak<tokio::sync::Mutex<()>>>;
 
 /// One lock per conversation. Shared by every chat adapter and the follow-up
 /// source, so a conversation never has two runs at once.
+///
+/// It also holds the conversations reset with `@bot new` whose stored run
+/// could not be deleted: for this process's lifetime they start fresh anyway.
 #[derive(Default)]
-pub struct ConversationLocks(Mutex<LockMap>);
+pub struct ConversationLocks {
+    locks: Mutex<LockMap>,
+    forgotten: Mutex<HashSet<(Platform, String)>>,
+}
 
 impl ConversationLocks {
     pub fn for_conversation(&self, platform: Platform, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.0.lock().unwrap();
+        let mut locks = self.locks.lock().unwrap();
         locks.retain(|_, lock| lock.strong_count() > 0);
         let key = (platform, id.to_string());
         if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
@@ -200,6 +207,120 @@ impl ConversationLocks {
     pub fn for_key(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
         self.for_conversation(Platform::Discord, &key.to_string())
     }
+
+    /// The store could not forget this conversation's run: ignore it anyway.
+    pub fn forget(&self, platform: Platform, id: &str) {
+        self.forgotten
+            .lock()
+            .unwrap()
+            .insert((platform, id.to_string()));
+    }
+
+    /// Whether the stored run must be ignored (see [`Self::forget`]).
+    pub fn is_forgotten(&self, platform: Platform, id: &str) -> bool {
+        self.forgotten
+            .lock()
+            .unwrap()
+            .contains(&(platform, id.to_string()))
+    }
+
+    /// A run was saved for the conversation: the store is right again.
+    pub fn saved(&self, platform: Platform, id: &str) {
+        self.forgotten
+            .lock()
+            .unwrap()
+            .remove(&(platform, id.to_string()));
+    }
+}
+
+/// What a message that must wait for the conversation's current run is told
+/// at once; removed when its own run starts.
+pub const QUEUED_NOTE: &str =
+    "⏳ Queued behind the current run in this conversation; it starts when that one ends.";
+
+/// Takes the conversation's lock. When another run holds it, `queued` posts
+/// the note first (it returns a handle to remove the note by), then waits.
+pub async fn lock_or_queue<N, Fut>(
+    lock: &Arc<tokio::sync::Mutex<()>>,
+    queued: impl FnOnce() -> Fut,
+) -> (tokio::sync::OwnedMutexGuard<()>, Option<N>)
+where
+    Fut: Future<Output = Option<N>>,
+{
+    if let Ok(guard) = lock.clone().try_lock_owned() {
+        return (guard, None);
+    }
+    let note = queued().await;
+    (lock.clone().lock_owned().await, note)
+}
+
+/// What the queued note becomes when it cannot be deleted.
+pub const QUEUED_NOTE_STARTED: &str = "Was queued behind an earlier run; it has started.";
+
+/// Removes the queued note once its run starts: `delete` it, else `edit` it
+/// to [`QUEUED_NOTE_STARTED`]; a failure of both is logged.
+pub async fn remove_queued_note<D, E>(platform: Platform, delete: D, edit: impl FnOnce() -> E)
+where
+    D: Future<Output = anyhow::Result<()>>,
+    E: Future<Output = anyhow::Result<()>>,
+{
+    let Err(err) = delete.await else { return };
+    let name = platform.store_name();
+    eprintln!("{name}: could not remove the queued note: {err:#}");
+    if let Err(err) = edit().await {
+        eprintln!("{name}: could not update the queued note either: {err:#}");
+    }
+}
+
+/// Short notes for the answer's status line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Notes {
+    /// `new` dropped a stored run: say so, as `new` can start an ordinary
+    /// sentence ("New tests fail…").
+    pub new_conversation: bool,
+    /// A store write failed: the next message may not continue this run.
+    pub not_saved: bool,
+}
+
+pub const NEW_CONVERSATION_NOTE: &str = "started a new conversation";
+pub const NOT_SAVED_NOTE: &str = "⚠️ could not save this conversation";
+
+impl Notes {
+    /// ` · note` for each note, to append to a status or footer line.
+    pub fn suffix(&self) -> String {
+        let mut out = String::new();
+        if self.new_conversation {
+            out.push_str(&format!(" · {NEW_CONVERSATION_NOTE}"));
+        }
+        if self.not_saved {
+            out.push_str(&format!(" · {NOT_SAVED_NOTE}"));
+        }
+        out
+    }
+}
+
+/// The reply to `@bot new` alone when the stored run could not be deleted.
+pub const FORGOTTEN_NOT_SAVED: &str = "Conversation forgotten until the bot restarts (⚠️ could not save that). Mention me with a task to start a new run.";
+
+/// Refusal for a reply that names a run the store knows under another project.
+pub const OTHER_PROJECT: &str =
+    "That run belongs to another project. Send @bot new <task> to start fresh here.";
+
+/// A run named in a message the user replied to may be continued only if the
+/// store does not know it under another project (the channel's project
+/// changed since, or the message was forwarded from another channel).
+pub fn check_reply(
+    store: &Store,
+    platform: Platform,
+    run: Conversation,
+    project: &Path,
+) -> anyhow::Result<Result<Conversation, &'static str>> {
+    let projects: Vec<PathBuf> = store.run_projects(platform.store_name(), &run.reference)?;
+    Ok(if projects.iter().any(|known| known != project) {
+        Err(OTHER_PROJECT)
+    } else {
+        Ok(run)
+    })
 }
 
 /// The folder name of a project, for status lines.
@@ -248,6 +369,146 @@ mod tests {
             &discord,
             &locks.for_conversation(Platform::Discord, "10")
         ));
+    }
+
+    #[tokio::test]
+    async fn a_busy_conversation_posts_the_queued_note_before_waiting() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        // Free: no note.
+        let (guard, note) = lock_or_queue(&lock, || async { Some("note") }).await;
+        assert_eq!(note, None);
+        // Busy: the note is posted while the first run still holds the lock.
+        let posted = Arc::new(Mutex::new(Vec::new()));
+        let waiting = {
+            let (lock, posted) = (lock.clone(), posted.clone());
+            tokio::spawn(async move {
+                let (_guard, note) = lock_or_queue(&lock, || async {
+                    posted.lock().unwrap().push(QUEUED_NOTE);
+                    Some("note-id")
+                })
+                .await;
+                note
+            })
+        };
+        while posted.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!waiting.is_finished(), "waits for the running run");
+        drop(guard);
+        assert_eq!(waiting.await.unwrap(), Some("note-id"));
+    }
+
+    #[tokio::test]
+    async fn a_queued_note_that_cannot_be_deleted_is_edited_to_a_final_text() {
+        let edited = Mutex::new(None);
+        remove_queued_note(
+            Platform::Discord,
+            async { anyhow::bail!("missing permissions") },
+            || async {
+                *edited.lock().unwrap() = Some(QUEUED_NOTE_STARTED);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(*edited.lock().unwrap(), Some(QUEUED_NOTE_STARTED));
+        // Deleted: no edit. Both failing: logged, no panic.
+        remove_queued_note(Platform::Slack, async { Ok(()) }, || async {
+            panic!("no edit after a delete")
+        })
+        .await;
+        remove_queued_note(Platform::Slack, async { anyhow::bail!("gone") }, || async {
+            anyhow::bail!("gone too")
+        })
+        .await;
+    }
+
+    #[test]
+    fn notes_render_as_status_suffixes() {
+        assert_eq!(Notes::default().suffix(), "");
+        let both = Notes {
+            new_conversation: true,
+            not_saved: true,
+        };
+        assert_eq!(
+            both.suffix(),
+            " · started a new conversation · ⚠️ could not save this conversation"
+        );
+    }
+
+    #[test]
+    fn forgetting_lasts_until_a_run_is_saved() {
+        let locks = ConversationLocks::default();
+        assert!(!locks.is_forgotten(Platform::Slack, "C1"));
+        locks.forget(Platform::Slack, "C1");
+        assert!(locks.is_forgotten(Platform::Slack, "C1"));
+        assert!(!locks.is_forgotten(Platform::Discord, "C1"));
+        locks.saved(Platform::Slack, "C1");
+        assert!(!locks.is_forgotten(Platform::Slack, "C1"));
+    }
+
+    struct TestRoute(PathBuf);
+
+    impl Route for TestRoute {
+        fn project(&self) -> &Path {
+            &self.0
+        }
+        fn executor(&self) -> ExecutorKind {
+            ExecutorKind::T3
+        }
+        fn worktree(&self) -> Option<&str> {
+            None
+        }
+        fn conversation(&self) -> ConversationMode {
+            ConversationMode::Continue
+        }
+    }
+
+    /// The review's trace: a channel runs in project A, is re-registered for
+    /// B, and someone replies to an old answer from A, then mentions plainly.
+    #[test]
+    fn a_reply_to_a_run_of_another_project_is_refused_and_the_next_mention_starts_fresh() {
+        let store = Store::open_in_memory().unwrap();
+        let (a, b) = (PathBuf::from("/example/a"), PathBuf::from("/example/b"));
+        let old_run = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread-a".into(),
+        };
+        store
+            .set_conversation("discord", "100", &old_run, &a)
+            .unwrap();
+
+        // Re-registered as B: the reply names thread-a, known under A.
+        let checked = check_reply(&store, Platform::Discord, old_run.clone(), &b).unwrap();
+        assert_eq!(checked, Err(OTHER_PROJECT));
+        // Nothing was stored under B.
+        assert_eq!(store.conversation("discord", "100", &b).unwrap(), None);
+
+        // A plain mention: the stored run of A counts as none, so a new run.
+        let route = TestRoute(b.clone());
+        let stored = store.conversation("discord", "100", &b).unwrap();
+        assert_eq!(
+            decide(&route, "go on", None, stored.as_ref()),
+            Decision::Run {
+                task: "go on".into(),
+                continuation: None,
+                reset: false
+            }
+        );
+
+        // In project A the same reply is fine, and a run the store does not
+        // know is too (it may come from a store that was reset).
+        assert_eq!(
+            check_reply(&store, Platform::Discord, old_run.clone(), &a).unwrap(),
+            Ok(old_run)
+        );
+        let unknown = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread-x".into(),
+        };
+        assert_eq!(
+            check_reply(&store, Platform::Discord, unknown.clone(), &b).unwrap(),
+            Ok(unknown)
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{AutoRegister, ChannelRoute, ConversationMode, DiscordConfig, ExecutorKind};
-use crate::discord::neutralize_footers;
+use crate::discord::defuse_bot_markers;
 use crate::github::validate_branch;
 use crate::store::{Registration, Store};
 
@@ -276,7 +276,7 @@ pub fn clean(text: &str) -> String {
         .filter(|c| !matches!(c, '`' | '\n' | '\r' | '\u{2028}' | '\u{2029}'))
         .take(100)
         .collect();
-    neutralize_footers(&flat)
+    defuse_bot_markers(&flat)
 }
 
 /// `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, and not `.` or `..`.

@@ -132,6 +132,14 @@ impl Executor for T3Executor {
         let (thread_id, run_id) = self.start(job).await?;
         let mut link = None;
         let mut failures = 0;
+        let reference = Some(thread_id.clone());
+        publish(
+            progress,
+            Progress {
+                reference: reference.clone(),
+                ..Progress::default()
+            },
+        );
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -159,6 +167,7 @@ impl Executor for T3Executor {
                                     link: link.clone(),
                                     latest,
                                     waiting_for_input: waiting,
+                                    reference: reference.clone(),
                                 },
                             );
                         }
@@ -167,6 +176,7 @@ impl Executor for T3Executor {
                                 progress,
                                 Progress {
                                     link,
+                                    reference: reference.clone(),
                                     ..Progress::default()
                                 },
                             );
@@ -180,6 +190,7 @@ impl Executor for T3Executor {
                                 progress,
                                 Progress {
                                     link,
+                                    reference: reference.clone(),
                                     ..Progress::default()
                                 },
                             );
@@ -455,9 +466,18 @@ esac"#
         assert!(seen.contains(&Progress {
             link: link.clone(),
             latest: Some("Reading src/".into()),
-            waiting_for_input: false
+            waiting_for_input: false,
+            reference: Some("mcp:abc".into()),
         }));
         assert_eq!(seen.last().unwrap().link, link);
+        // The thread id is known before the first look at the thread.
+        assert_eq!(
+            seen[0],
+            Progress {
+                reference: Some("mcp:abc".into()),
+                ..Progress::default()
+            }
+        );
 
         let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
         let expected = format!(

@@ -291,7 +291,7 @@ pub fn sanitize_header_field(text: &str, max_chars: usize) -> String {
     } else {
         trimmed.to_string()
     };
-    discord::neutralize_footers(&shortened)
+    discord::defuse_bot_markers(&shortened)
 }
 
 /// Accepts a link for a Discord `<...>` only if it contains no whitespace,
@@ -305,7 +305,7 @@ pub fn clean_link(url: &str) -> Option<String> {
     {
         return None;
     }
-    Some(discord::neutralize_footers(trimmed))
+    Some(discord::defuse_bot_markers(trimmed))
 }
 
 /// Keeps at most `max_chars` characters from the start of `text`.
@@ -493,7 +493,7 @@ pub async fn report_poll_failure(
             .text("⚠️ ")
             .append(what)
             .text(" has been failing for over 30 minutes:\n")
-            .text(discord::neutralize_footers(&err.to_string()));
+            .text(discord::defuse_bot_markers(&err.to_string()));
         poster
             .post(destination, label, &Message::notice(&notice))
             .await;

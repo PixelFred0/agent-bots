@@ -184,7 +184,7 @@ pub fn format_proactive_message(
             // added below may name the run.
             let reply = match out.reply.trim() {
                 "" => "(the agent gave no answer)".to_string(),
-                reply => discord::neutralize_footers(reply),
+                reply => discord::defuse_bot_markers(reply),
             };
             let footer = out
                 .reference
@@ -195,7 +195,7 @@ pub fn format_proactive_message(
         }
         Err(err) => format!(
             "{failed_header}{link}\n{}",
-            discord::neutralize_footers(&err.to_string())
+            discord::defuse_bot_markers(&err.to_string())
         ),
     }
 }
@@ -570,6 +570,32 @@ impl ProactiveRunner {
         }
     }
 
+    /// Makes the message's run the conversation of the Slack thread under its
+    /// first post, the key a mention there uses, so replying in the thread
+    /// continues it. The channel's own conversation is left alone, and so is a
+    /// conversation already stored under the thread's key (a user's run that
+    /// started there first).
+    async fn save_thread(&self, channel: &str, ts: &str, message: &Message, label: &str) {
+        let (Some((run, project)), Some(store)) = (message.run.clone(), self.store.clone()) else {
+            return;
+        };
+        if !slack::valid_ts(ts) {
+            return;
+        }
+        let key = format!("{channel}:{ts}");
+        let lock = self.locks.for_conversation(Platform::Slack, &key);
+        let _guard = lock.lock().await;
+        let saved = tokio::task::spawn_blocking(move || {
+            store.insert_conversation_if_absent(Platform::Slack.store_name(), &key, &run, &project)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if let Err(err) = saved {
+            eprintln!("{label}: could not save the thread's conversation: {err:#}");
+        }
+    }
+
     /// Posts a message where it belongs and logs a failure.
     pub async fn post(&self, destination: &Destination, label: &str, message: &Message) {
         if let Err(err) = self.try_post(destination, label, message).await {
@@ -600,32 +626,14 @@ impl ProactiveRunner {
                         .post(slack::message_body(channel, text, None, None))
                         .await
                     {
-                        Ok(ts) => {
-                            first_ts.get_or_insert(ts);
+                        Ok(ts) if first_ts.is_none() => {
+                            // Saved before the other parts are posted: a
+                            // reply in the thread meanwhile continues the run.
+                            self.save_thread(channel, &ts, message, label).await;
+                            first_ts = Some(ts);
                         }
+                        Ok(_) => {}
                         Err(err) => failed = Some(err),
-                    }
-                }
-                // The run becomes the conversation of that thread, the key a
-                // mention there uses: replying in the thread continues it.
-                // The channel's own conversation is left alone. The key is
-                // new, but its lock is taken all the same.
-                if let (Some(ts), Some((run, project)), Some(store)) = (
-                    first_ts.filter(|ts| slack::valid_ts(ts)),
-                    message.run.clone(),
-                    self.store.clone(),
-                ) {
-                    let key = format!("{channel}:{ts}");
-                    let lock = self.locks.for_conversation(Platform::Slack, &key);
-                    let _guard = lock.lock().await;
-                    let saved = tokio::task::spawn_blocking(move || {
-                        store.set_conversation(Platform::Slack.store_name(), &key, &run, &project)
-                    })
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|r| r);
-                    if let Err(err) = saved {
-                        eprintln!("{label}: could not save the thread's conversation: {err:#}");
                     }
                 }
                 failed.map_or(Ok(()), Err)
