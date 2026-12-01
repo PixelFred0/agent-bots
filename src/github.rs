@@ -43,6 +43,19 @@ pub const MIN_MAX_RUNS_PER_HOUR: usize = 1;
 /// Page size requested from `gh run list` and `gh issue list`.
 const GH_LIST_LIMIT: usize = 100;
 
+/// The fields `gh run list --json` returns for a failed run.
+const RUN_FIELDS: &str =
+    "databaseId,attempt,workflowName,headBranch,displayTitle,url,createdAt,updatedAt,startedAt";
+
+/// A run's id, with the attempt when it is a re-run (`123` or `123 attempt 2`).
+fn run_label(run: &WorkflowRun) -> String {
+    if run.attempt > 1 {
+        format!("{} attempt {}", run.database_id, run.attempt)
+    } else {
+        run.database_id.to_string()
+    }
+}
+
 /// Timeout for a single `gh` CLI invocation.
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -221,6 +234,12 @@ pub struct WorkflowRun {
     /// A run counts as new by this time, not by `created_at`, so a run that
     /// started before a restart or the start and failed after it is reported.
     pub updated_at: DateTime<Utc>,
+    /// Which attempt of the run this is: 1, or more after a re-run. A failure
+    /// is identified by run id and attempt ([`EventKey::CiFailure`]).
+    pub attempt: u32,
+    /// When this attempt started (a re-run starts again); `created_at` when
+    /// `gh` leaves it out.
+    pub attempt_started_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,6 +278,10 @@ struct RawWorkflowRun {
     created_at: String,
     #[serde(default)]
     updated_at: Option<String>,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default)]
+    started_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -299,8 +322,9 @@ pub fn parse_default_branch(json: &str) -> anyhow::Result<String> {
     Ok(name)
 }
 
-/// Parses `gh run list ... --json databaseId,workflowName,headBranch,displayTitle,url,createdAt,updatedAt`.
-/// A run without `updatedAt` uses its `createdAt`.
+/// Parses `gh run list ... --json` with [`RUN_FIELDS`]. A run without
+/// `updatedAt` or `startedAt` uses its `createdAt`, one without `attempt` is
+/// attempt 1.
 pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
     let raw: Vec<RawWorkflowRun> =
         serde_json::from_str(json).context("parsing `gh run list` JSON")?;
@@ -315,6 +339,12 @@ pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
                     .with_timezone(&Utc),
                 None => created_at,
             };
+            let attempt_started_at = match &r.started_at {
+                Some(text) => DateTime::parse_from_rfc3339(text)
+                    .with_context(|| format!("invalid startedAt `{text}` in workflow run"))?
+                    .with_timezone(&Utc),
+                None => created_at,
+            };
             Ok(WorkflowRun {
                 database_id: r.database_id,
                 workflow_name: r.workflow_name,
@@ -323,6 +353,8 @@ pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
                 url: r.url,
                 created_at,
                 updated_at,
+                attempt: r.attempt.unwrap_or(1).max(1),
+                attempt_started_at,
             })
         })
         .collect()
@@ -359,24 +391,29 @@ pub fn parse_open_issues(json: &str) -> anyhow::Result<Vec<Issue>> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKey {
-    CiFailure(u64),
+    /// A failed attempt of a workflow run: run id and attempt number. Each
+    /// failed attempt is reported once; a re-run that fails is a new one.
+    CiFailure(u64, u32),
     IssueOpened(u64),
 }
 
 impl poll::StoredKey for EventKey {
     fn to_stored(&self) -> String {
         match self {
-            EventKey::CiFailure(id) => format!("ci:{id}"),
+            EventKey::CiFailure(id, attempt) => format!("ci:{id}:{attempt}"),
             EventKey::IssueOpened(number) => format!("issue:{number}"),
         }
     }
 
     fn from_stored(text: &str) -> Option<Self> {
-        let (kind, id) = text.split_once(':')?;
-        let id = id.parse().ok()?;
+        let (kind, rest) = text.split_once(':')?;
         match kind {
-            "ci" => Some(EventKey::CiFailure(id)),
-            "issue" => Some(EventKey::IssueOpened(id)),
+            // Older builds stored the run id alone: that run's first attempt.
+            "ci" => {
+                let (id, attempt) = rest.split_once(':').unwrap_or((rest, "1"));
+                Some(EventKey::CiFailure(id.parse().ok()?, attempt.parse().ok()?))
+            }
+            "issue" => Some(EventKey::IssueOpened(rest.parse().ok()?)),
             _ => None,
         }
     }
@@ -385,7 +422,7 @@ impl poll::StoredKey for EventKey {
 impl GithubEvent {
     pub fn key(&self) -> EventKey {
         match self {
-            GithubEvent::CiFailure(r) => EventKey::CiFailure(r.database_id),
+            GithubEvent::CiFailure(r) => EventKey::CiFailure(r.database_id, r.attempt),
             GithubEvent::IssueOpened(i) => EventKey::IssueOpened(i.number),
         }
     }
@@ -397,22 +434,33 @@ pub enum GithubEvent {
     IssueOpened(Issue),
 }
 
-/// Selects failed runs updated (failed) strictly after `started_at` on one of
-/// `watched_branches` that have not been seen yet, oldest first, and marks
-/// them seen.
+/// Selects failed attempts updated (failed) strictly after `started_at` on
+/// one of `watched_branches` that have not been seen yet, oldest first, and
+/// marks them seen.
+///
+/// An attempt that started more than [`poll::CATCH_UP_LIMIT`] before `now` is
+/// never new: its seen entry (kept [`poll::SEEN_RETENTION`] after it was
+/// first seen, which is after it started) may be gone, and a later update of
+/// it must not report it again. So whether an attempt is reported does not
+/// depend on when old seen entries are cleaned up.
 pub fn select_new_runs(
     runs: &[WorkflowRun],
     started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
     watched_branches: &[String],
     seen: &mut HashSet<EventKey>,
 ) -> Vec<WorkflowRun> {
+    let oldest_attempt = now - poll::CATCH_UP_LIMIT;
     poll::select_new(
         runs,
         started_at,
         seen,
         |run| run.updated_at,
-        |run| EventKey::CiFailure(run.database_id),
-        |run| watched_branches.iter().any(|b| b == &run.head_branch),
+        |run| EventKey::CiFailure(run.database_id, run.attempt),
+        |run| {
+            run.attempt_started_at > oldest_attempt
+                && watched_branches.iter().any(|b| b == &run.head_branch)
+        },
     )
 }
 
@@ -543,6 +591,7 @@ pub fn ci_failure_prompt(repo: &str, run: &WorkflowRun, failed_log: &str) -> Str
     format!(
         "A GitHub Actions workflow failed in {repo}.\n\
          Run ID: {id}\n\
+         Attempt: {attempt}\n\
          Workflow: {workflow}\n\
          Branch: {branch}\n\
          URL: {url}\n\n\
@@ -559,6 +608,7 @@ pub fn ci_failure_prompt(repo: &str, run: &WorkflowRun, failed_log: &str) -> Str
          owner's attention (for example a known transient flake), answer with exactly \
          {SILENCE_SENTINEL} and nothing else.",
         id = run.database_id,
+        attempt = run.attempt,
     )
 }
 
@@ -598,7 +648,8 @@ pub fn issue_opened_prompt(repo: &str, issue: &Issue) -> String {
 pub trait GhClient: Send + Sync {
     async fn default_branch(&self, repo: &str) -> anyhow::Result<String>;
     async fn list_failed_runs(&self, repo: &str, branch: &str) -> anyhow::Result<Vec<WorkflowRun>>;
-    async fn failed_run_log(&self, repo: &str, run_id: u64) -> anyhow::Result<String>;
+    async fn failed_run_log(&self, repo: &str, run_id: u64, attempt: u32)
+    -> anyhow::Result<String>;
     async fn list_open_issues(&self, repo: &str) -> anyhow::Result<Vec<Issue>>;
 }
 
@@ -682,13 +733,18 @@ impl GhClient for GhCli {
             "--limit".into(),
             GH_LIST_LIMIT.to_string(),
             "--json".into(),
-            "databaseId,workflowName,headBranch,displayTitle,url,createdAt,updatedAt".into(),
+            RUN_FIELDS.into(),
         ];
         let stdout = self.run_gh(&args).await?;
         parse_failed_runs(&stdout)
     }
 
-    async fn failed_run_log(&self, repo: &str, run_id: u64) -> anyhow::Result<String> {
+    async fn failed_run_log(
+        &self,
+        repo: &str,
+        run_id: u64,
+        attempt: u32,
+    ) -> anyhow::Result<String> {
         validate_repo(repo)?;
         let id = run_id.to_string();
         validate_numeric_id(&id)?;
@@ -698,6 +754,8 @@ impl GhClient for GhCli {
             id,
             "-R".into(),
             repo.into(),
+            "--attempt".into(),
+            attempt.to_string(),
             "--log-failed".into(),
         ];
         self.run_gh(&args).await
@@ -734,6 +792,7 @@ pub async fn poll_watch_events(
     gh: &dyn GhClient,
     watch: &GithubWatch,
     started_at: DateTime<Utc>,
+    now: DateTime<Utc>,
     seen: &mut HashSet<EventKey>,
     cached_default_branch: &mut Option<String>,
 ) -> anyhow::Result<Vec<GithubEvent>> {
@@ -785,7 +844,7 @@ pub async fn poll_watch_events(
 
     let mut events = Vec::new();
     if let Some((branches, runs)) = fetched_runs {
-        for run in select_new_runs(&runs, started_at, &branches, seen) {
+        for run in select_new_runs(&runs, started_at, now, &branches, seen) {
             events.push(GithubEvent::CiFailure(run));
         }
     }
@@ -808,7 +867,7 @@ pub async fn triage_event(
 ) -> Outcome {
     let (job, header, failed_header) = match event {
         GithubEvent::CiFailure(run) => {
-            let log = match gh.failed_run_log(repo, run.database_id).await {
+            let log = match gh.failed_run_log(repo, run.database_id, run.attempt).await {
                 Ok(log) => log,
                 Err(err) => {
                     eprintln!(
@@ -821,7 +880,7 @@ pub async fn triage_event(
             let job = Job {
                 project: route.project().to_path_buf(),
                 prompt: ci_failure_prompt(repo, run, &log),
-                title: format!("CI failed: {repo} #{}", run.database_id),
+                title: format!("CI failed: {repo} #{}", run_label(run)),
                 worktree: None,
                 continue_from: None,
             };
@@ -904,6 +963,7 @@ pub async fn poll_and_act<'a>(
         gh,
         watch,
         since,
+        polled_at,
         state.seen.keys_mut(),
         cached_default_branch,
     )
@@ -1076,9 +1136,16 @@ pub async fn poll_once(config: &Config) -> anyhow::Result<()> {
     for watch in &config.github.watch {
         let mut seen = HashSet::new();
         let mut cached_default_branch = None;
-        let events = poll_watch_events(&gh, watch, since, &mut seen, &mut cached_default_branch)
-            .await
-            .with_context(|| format!("polling {}", watch.repo))?;
+        let events = poll_watch_events(
+            &gh,
+            watch,
+            since,
+            Utc::now(),
+            &mut seen,
+            &mut cached_default_branch,
+        )
+        .await
+        .with_context(|| format!("polling {}", watch.repo))?;
 
         println!(
             "Watch {} -> {} (events since {}):",
@@ -1228,17 +1295,18 @@ mod tests {
 
         // Daemon started at 00:00:00Z; only main is watched.
         let started = utc("2026-12-01T00:00:00Z");
-        let picked_runs = select_new_runs(&runs, started, &["main".into()], &mut seen);
+        let now = utc("2026-12-01T01:00:00Z");
+        let picked_runs = select_new_runs(&runs, started, now, &["main".into()], &mut seen);
         assert_eq!(picked_runs.len(), 1);
         assert_eq!(picked_runs[0].database_id, 46510523707);
 
         // Second poll with the same runs returns nothing (seen once).
-        assert!(select_new_runs(&runs, started, &["main".into()], &mut seen).is_empty());
+        assert!(select_new_runs(&runs, started, now, &["main".into()], &mut seen).is_empty());
 
         // Daemon started after run creation returns nothing.
         let mut fresh_seen = HashSet::new();
         let later = utc("2026-12-01T00:10:00Z");
-        assert!(select_new_runs(&runs, later, &["main".into()], &mut fresh_seen).is_empty());
+        assert!(select_new_runs(&runs, later, now, &["main".into()], &mut fresh_seen).is_empty());
 
         // Issues after 00:21:00Z picks only #43, and only once.
         let picked_issues = select_new_issues(&issues, utc("2026-12-01T00:21:00Z"), &mut seen);
@@ -1279,6 +1347,8 @@ mod tests {
             url: "https://github.com/owner/name/actions/runs/99".into(),
             created_at: utc("2026-12-01T00:10:00Z"),
             updated_at: utc("2026-12-01T00:10:00Z"),
+            attempt: 1,
+            attempt_started_at: utc("2026-12-01T00:10:00Z"),
         };
         let header = ci_failure_header("owner/name", &hostile_run);
         assert!(
@@ -1331,6 +1401,8 @@ mod tests {
             url: "https://github.com/owner/name/actions/runs/99".into(),
             created_at: utc("2026-12-01T00:10:00Z"),
             updated_at: utc("2026-12-01T00:10:00Z"),
+            attempt: 1,
+            attempt_started_at: utc("2026-12-01T00:10:00Z"),
         };
         let issue = Issue {
             number: 7,
@@ -1402,6 +1474,8 @@ mod tests {
             url: "https://github.com/owner/name/actions/runs/123".into(),
             created_at: utc("2026-12-01T00:10:00Z"),
             updated_at: utc("2026-12-01T00:10:00Z"),
+            attempt: 1,
+            attempt_started_at: utc("2026-12-01T00:10:00Z"),
         };
         let huge_log = format!("{}TAIL_MARKER", "a".repeat(MAX_LOG_TAIL_CHARS + 500));
         let prompt = ci_failure_prompt("owner/name", &run, &huge_log);
@@ -1457,7 +1531,12 @@ mod tests {
                 .collect())
         }
 
-        async fn failed_run_log(&self, _repo: &str, _run_id: u64) -> anyhow::Result<String> {
+        async fn failed_run_log(
+            &self,
+            _repo: &str,
+            _run_id: u64,
+            _attempt: u32,
+        ) -> anyhow::Result<String> {
             Ok(self.failed_log.into())
         }
 
@@ -1517,9 +1596,16 @@ mod tests {
         let mut cached_branch = None;
         let started = utc("2026-12-01T00:00:00Z");
 
-        let events = poll_watch_events(&gh, &watch, started, &mut seen, &mut cached_branch)
-            .await
-            .unwrap();
+        let events = poll_watch_events(
+            &gh,
+            &watch,
+            started,
+            started + TimeDelta::hours(1),
+            &mut seen,
+            &mut cached_branch,
+        )
+        .await
+        .unwrap();
         assert_eq!(cached_branch.as_deref(), Some("main"));
         assert_eq!(events.len(), 1);
 
@@ -1714,6 +1800,7 @@ exit 1
             &cli,
             &watch,
             utc("2026-12-01T00:00:00Z"),
+            utc("2026-12-01T01:00:00Z"),
             &mut seen,
             &mut cached,
         )
@@ -1998,7 +2085,8 @@ exit 1
         assert!(!dir.path().join("state").exists());
     }
 
-    /// `gh run list` JSON for failed runs `(id, created at, updated at)` on main.
+    /// `gh run list` JSON for failed runs `(id, created at, updated at)` on
+    /// main, as gh printed it before `attempt` and `startedAt` were asked for.
     fn runs_json(runs: &[(u64, DateTime<Utc>, DateTime<Utc>)]) -> &'static str {
         let items: Vec<String> = runs
             .iter()
@@ -2011,6 +2099,18 @@ exit 1
             })
             .collect();
         Box::leak(format!("[{}]", items.join(",")).into_boxed_str())
+    }
+
+    /// `gh run list` JSON for one failed attempt of run 7 on main.
+    fn attempt_json(attempt: u32, started: DateTime<Utc>, updated: DateTime<Utc>) -> &'static str {
+        Box::leak(
+            format!(
+                r#"[{{"databaseId": 7, "attempt": {attempt}, "workflowName": "CI", "headBranch": "main", "displayTitle": "Run 7", "url": "https://github.com/owner/name/actions/runs/7", "createdAt": "2026-12-01T09:00:00Z", "startedAt": "{}", "updatedAt": "{}"}}]"#,
+                started.to_rfc3339(),
+                updated.to_rfc3339()
+            )
+            .into_boxed_str(),
+        )
     }
 
     /// Starts each job's run and then never finishes it, after telling `started`.
@@ -2151,5 +2251,85 @@ exit 1
         let mut state = start_watch(&dir, 5, at(30)).await;
         assert_eq!(poll_runs_at(&mut state, failed, at(31)).await, 1);
         assert_eq!(poll_runs_at(&mut state, failed, at(33)).await, 0, "once");
+    }
+
+    #[tokio::test]
+    async fn each_failed_attempt_is_reported_once_whenever_it_happens() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        let mut state = start_watch(&dir, 5, t0).await;
+
+        // Attempt 1 starts at 10:01 and fails at 10:04: reported once.
+        let first = attempt_json(1, at(1), at(4));
+        assert_eq!(poll_runs_at(&mut state, first, at(5)).await, 1);
+        assert_eq!(poll_runs_at(&mut state, first, at(6)).await, 0, "once");
+        // GitHub updates the same attempt later (an annotation, a log): not
+        // a new failure.
+        let touched = attempt_json(1, at(1), at(40));
+        assert_eq!(poll_runs_at(&mut state, touched, at(41)).await, 0);
+
+        // Re-run: attempt 2 starts at 11:00 and fails too: reported once.
+        let second = attempt_json(2, at(60), at(65));
+        assert_eq!(poll_runs_at(&mut state, second, at(66)).await, 1);
+        assert_eq!(poll_runs_at(&mut state, second, at(67)).await, 0, "once");
+        drop(state);
+
+        // Two days later the seen rows of both are cleaned up. An update of
+        // attempt 2 still reports nothing, across a restart too.
+        let later = at(48 * 60);
+        let mut state = start_watch(&dir, 5, later).await;
+        let stale = attempt_json(2, at(60), later - TimeDelta::minutes(1));
+        assert_eq!(
+            poll_runs_at(&mut state, stale, later + TimeDelta::minutes(1)).await,
+            0
+        );
+        assert_eq!(state.seen.len(), 0, "the old rows are gone");
+        // A third attempt that fails now is new.
+        let third = attempt_json(3, later, later + TimeDelta::minutes(2));
+        assert_eq!(
+            poll_runs_at(&mut state, third, later + TimeDelta::minutes(3)).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_id_stored_by_an_older_build_counts_as_its_first_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        {
+            // What the previous build wrote: the run id alone.
+            let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+            let watch = WatchStore::new(store, "github", "owner/name".into(), "test".into());
+            watch.record_seen_ids(vec!["ci:7".into()], at(4)).await;
+            watch.set_cutoff(at(5)).await;
+        }
+        let mut state = start_watch(&dir, 5, at(10)).await;
+        assert!(state.seen.keys_mut().contains(&EventKey::CiFailure(7, 1)));
+        // The failure it reported is not reported again after the upgrade.
+        let first = attempt_json(1, at(1), at(4));
+        assert_eq!(poll_runs_at(&mut state, first, at(11)).await, 0);
+        // A re-run that fails is.
+        let second = attempt_json(2, at(20), at(25));
+        assert_eq!(poll_runs_at(&mut state, second, at(26)).await, 1);
+    }
+
+    #[test]
+    fn ci_keys_round_trip_with_the_attempt() {
+        use poll::StoredKey;
+        for key in [
+            EventKey::CiFailure(7, 1),
+            EventKey::CiFailure(7, 3),
+            EventKey::IssueOpened(9),
+        ] {
+            assert_eq!(EventKey::from_stored(&key.to_stored()), Some(key));
+        }
+        assert_eq!(
+            EventKey::from_stored("ci:7"),
+            Some(EventKey::CiFailure(7, 1))
+        );
+        assert_eq!(EventKey::from_stored("ci:7:x"), None);
+        assert_eq!(EventKey::from_stored("issue:9:2"), None);
     }
 }

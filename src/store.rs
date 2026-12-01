@@ -523,7 +523,7 @@ impl Store {
     pub fn set_cutoff(&self, source: &str, watch: &str, cutoff: i64) -> anyhow::Result<()> {
         self.lock()?.execute(
             "INSERT INTO event_cutoffs (source, watch, cutoff) VALUES (?1, ?2, ?3)
-             ON CONFLICT(source, watch) DO UPDATE SET cutoff = excluded.cutoff",
+             ON CONFLICT(source, watch) DO UPDATE SET cutoff = MAX(cutoff, excluded.cutoff)",
             params![source, watch, cutoff],
         )?;
         Ok(())
@@ -1110,6 +1110,8 @@ mod tests {
         store.record_charge("github", "owner/name", 3_000).unwrap();
         store.set_cutoff("github", "owner/name", 4_000).unwrap();
         store.set_cutoff("github", "owner/name", 6_000).unwrap();
+        // A wall clock that went backwards does not move the cutoff back.
+        store.set_cutoff("github", "owner/name", 5_000).unwrap();
         drop(store);
         let store = Store::open(path).unwrap();
         let mut seen = store.seen_since("github", "owner/name", 0).unwrap();

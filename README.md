@@ -509,6 +509,15 @@ has looked (its cutoff, the start of its last successful poll).
 - **CI runs count by when they failed.** A run is compared by its `updatedAt`
   (about when it failed), not when it started, so a run that started before a
   restart or the first start and failed after it is reported, once.
+- **One report per failed attempt.** A CI failure is identified by its run id
+  and attempt number, so each failed attempt is reported once, whenever it
+  happens: a re-run that fails again is a new failure, a later update of an
+  attempt already reported is not. An attempt that started more than 24 hours
+  ago is never new, so this does not depend on when old seen rows are cleaned
+  up. Rows from builds before this one hold the run id alone; they count as
+  that run's first attempt.
+- **The cutoff never moves back.** When the wall clock jumps backwards, the
+  stored cutoff keeps the later of the stored and the new time.
 
 ## Slack
 
