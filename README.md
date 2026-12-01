@@ -117,6 +117,13 @@ the config file says so instead). Registered channels then behave exactly like
 configured ones: conversations, `new`, threads under them. A channel in the
 config always wins over a registration for the same id. Registrations are
 stored in the SQLite state (schema version 2) and loaded at startup.
+Scheduled check-ins and GitHub watches name a `channel_id` from the config file;
+they cannot target an auto-registered channel yet.
+
+A conversation remembers the project folder its run was started in. If the
+channel now routes to another folder (unregistered and registered again under
+a new name), the next message starts a fresh run there, in the channel and in
+its threads.
 
 Folder names must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`, and the resolved
 folder must be directly inside the resolved root, so `..`, slashes and symlinks
@@ -230,6 +237,12 @@ as your user.
   category). Keep only projects the bot may work in under that root. Users not
   on the allowlist, bots and messages without a mention get no reaction in
   unregistered channels, so folder names are never shown to them.
+  A registered folder is checked again (still a folder directly inside the
+  root, no symlink out) at startup and before every run; a failing one starts
+  nothing and says `@bot unregister` clears it. A folder swapped between that
+  check and the agent's start is not caught: closing that window needs
+  directory handles, and whoever can swap folders under the root already has
+  your account.
 - The task reaches `t3` / `claude` on stdin. No shell is involved, so shell
   metacharacters in a message are just text.
 - Replies are sent with all pings disabled, so agent output cannot ping

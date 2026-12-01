@@ -268,6 +268,9 @@ impl Config {
             if auto.worktree.is_some() && auto.executor != ExecutorKind::T3 {
                 bail!("discord.auto_register: `worktree` is only supported by the t3 executor");
             }
+            if let Some(worktree) = &auto.worktree {
+                validate_branch(worktree).context("discord.auto_register.worktree")?;
+            }
             auto.projects_root = expand_home(&auto.projects_root)?;
             if !auto.projects_root.is_dir() {
                 bail!(

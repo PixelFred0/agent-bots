@@ -8,8 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{AutoRegister, ChannelRoute, ConversationMode, DiscordConfig};
+use crate::config::{AutoRegister, ChannelRoute, ConversationMode, DiscordConfig, ExecutorKind};
 use crate::discord::neutralize_footers;
+use crate::github::validate_branch;
 use crate::store::{Registration, Store};
 
 const PLATFORM: &str = "discord";
@@ -175,6 +176,57 @@ pub fn route_of(registration: &Registration) -> ChannelRoute {
     }
 }
 
+/// The routes of stored registrations that still pass every check: a valid
+/// worktree for a t3 executor, and a project folder that is still directly
+/// inside the projects root. Others are skipped with a log line. Without
+/// `[discord.auto_register]` no registration is used.
+pub fn load_routes(discord: &DiscordConfig, stored: &[Registration]) -> Vec<ChannelRoute> {
+    stored
+        .iter()
+        .filter_map(
+            |registration| match check_registration(discord, registration) {
+                Ok(()) => Some(route_of(registration)),
+                Err(why) => {
+                    eprintln!(
+                        "discord: skipping registered channel {}: {why}",
+                        registration.channel_id
+                    );
+                    None
+                }
+            },
+        )
+        .collect()
+}
+
+fn check_registration(discord: &DiscordConfig, registration: &Registration) -> Result<(), String> {
+    if let Some(worktree) = &registration.worktree {
+        if registration.executor != ExecutorKind::T3 {
+            return Err("`worktree` is only supported by the t3 executor".into());
+        }
+        validate_branch(worktree).map_err(|err| err.to_string())?;
+    }
+    if !project_still_inside(discord, &registration.project) {
+        return Err(GONE.into());
+    }
+    Ok(())
+}
+
+/// Said when a registered folder fails the containment check before a run.
+pub const GONE: &str = "the registered folder is gone or no longer inside the projects root; `@bot unregister` clears this channel";
+
+/// Whether a stored project path is still a folder directly inside the
+/// projects root, by the same check as [`project_in_root`]. Run it before
+/// every run of a registered route: the folder can change after registering.
+pub fn project_still_inside(discord: &DiscordConfig, project: &Path) -> bool {
+    let Some(auto) = discord.auto_register.as_ref() else {
+        return false;
+    };
+    let Some(name) = project.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    project_in_root(&auto.projects_root, name).is_ok_and(|found| found == project)
+}
+
 /// What `unregister` does in a routed channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unregister {
@@ -323,7 +375,6 @@ pub fn list_folders(root: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ExecutorKind;
 
     const GUILD: u64 = 123456789012345678;
     const CATEGORY: u64 = 234567890123456789;
@@ -668,6 +719,72 @@ mod tests {
         let listed = list_folders(base);
         assert_eq!(listed.len(), MAX_LISTED);
         assert_eq!(listed[0], "a.project");
+    }
+
+    #[test]
+    fn a_folder_swapped_for_a_symlink_out_of_the_root_is_refused_at_load_and_use() {
+        let temp = root();
+        let base = temp.path().join("root");
+        std::fs::create_dir_all(base.join("project")).unwrap();
+        std::fs::create_dir(temp.path().join("outside")).unwrap();
+        let config = discord(&base, None);
+        let registration = Registration {
+            channel_id: CHANNEL,
+            project: project_in_root(&base, "project").unwrap(),
+            executor: ExecutorKind::T3,
+            worktree: Some("main".into()),
+        };
+        let routes = load_routes(&config, std::slice::from_ref(&registration));
+        assert_eq!(routes.len(), 1);
+        assert!(project_still_inside(&config, &routes[0].project));
+
+        std::fs::remove_dir(base.join("project")).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("outside"), base.join("project")).unwrap();
+        assert!(!project_still_inside(&config, &routes[0].project), "at use");
+        assert!(
+            load_routes(&config, std::slice::from_ref(&registration)).is_empty(),
+            "at load"
+        );
+
+        std::fs::remove_file(base.join("project")).unwrap();
+        assert!(
+            !project_still_inside(&config, &registration.project),
+            "gone"
+        );
+        let no_table = DiscordConfig {
+            auto_register: None,
+            ..discord(&base, None)
+        };
+        std::fs::create_dir(base.join("project")).unwrap();
+        assert!(load_routes(&config, std::slice::from_ref(&registration)).len() == 1);
+        assert!(load_routes(&no_table, &[registration]).is_empty());
+    }
+
+    #[test]
+    fn a_bad_stored_worktree_or_combination_is_skipped() {
+        let temp = root();
+        std::fs::create_dir(temp.path().join("project")).unwrap();
+        let config = discord(temp.path(), None);
+        let good = Registration {
+            channel_id: CHANNEL,
+            project: project_in_root(temp.path(), "project").unwrap(),
+            executor: ExecutorKind::T3,
+            worktree: None,
+        };
+        for (executor, worktree) in [
+            (ExecutorKind::T3, "--upload-pack=evil"),
+            (ExecutorKind::T3, "a b"),
+            (ExecutorKind::T3, ""),
+            (ExecutorKind::Claude, "main"),
+        ] {
+            let bad = Registration {
+                executor,
+                worktree: Some(worktree.into()),
+                ..good.clone()
+            };
+            assert!(load_routes(&config, &[bad]).is_empty(), "{worktree:?}");
+        }
+        assert_eq!(load_routes(&config, &[good]).len(), 1);
     }
 
     #[test]

@@ -69,16 +69,26 @@ impl Store {
         Ok(Self(Mutex::new(connection)))
     }
 
-    pub fn conversation(&self, platform: &str, id: &str) -> anyhow::Result<Option<Conversation>> {
-        let connection = self
-            .0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?;
-        let row: Option<(String, String)> = connection.query_row(
-            "SELECT executor, reference FROM conversations WHERE platform = ?1 AND conversation_id = ?2",
-            params![platform, id], |row| Ok((row.get(0)?, row.get(1)?)),
+    /// The stored run of a conversation, if it was started in `project`. A run
+    /// started under another project (the channel now routes elsewhere) counts
+    /// as none; a row without a project (from schema version 1) is accepted.
+    pub fn conversation(
+        &self,
+        platform: &str,
+        id: &str,
+        project: &Path,
+    ) -> anyhow::Result<Option<Conversation>> {
+        let connection = self.lock()?;
+        let row: Option<(String, String, Option<String>)> = connection.query_row(
+            "SELECT executor, reference, project FROM conversations WHERE platform = ?1 AND conversation_id = ?2",
+            params![platform, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         ).optional()?;
-        row.map(|(kind, reference)| {
+        let row = row.filter(|(_, _, stored)| {
+            stored
+                .as_deref()
+                .is_none_or(|stored| Path::new(stored) == project)
+        });
+        row.map(|(kind, reference, _)| {
             if !valid_reference(&reference) {
                 bail!("invalid stored reference; send @bot new <task>");
             }
@@ -97,16 +107,21 @@ impl Store {
         platform: &str,
         id: &str,
         run: &Conversation,
+        project: &Path,
     ) -> anyhow::Result<()> {
         if !valid_reference(&run.reference) {
             bail!("invalid executor reference");
         }
-        self.0.lock().map_err(|_| anyhow::anyhow!("store lock poisoned"))?.execute(
-            "INSERT INTO conversations (platform, conversation_id, executor, reference, updated_at)
-             VALUES (?1, ?2, ?3, ?4, unixepoch())
+        let project = project
+            .to_str()
+            .context("project path is not valid UTF-8")?;
+        self.lock()?.execute(
+            "INSERT INTO conversations (platform, conversation_id, executor, reference, updated_at, project)
+             VALUES (?1, ?2, ?3, ?4, unixepoch(), ?5)
              ON CONFLICT(platform, conversation_id) DO UPDATE SET executor = excluded.executor,
-             reference = excluded.reference, updated_at = excluded.updated_at",
-            params![platform, id, run.executor.to_string(), run.reference],
+             reference = excluded.reference, updated_at = excluded.updated_at,
+             project = excluded.project",
+            params![platform, id, run.executor.to_string(), run.reference, project],
         )?;
         Ok(())
     }
@@ -242,6 +257,7 @@ fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
             created_at INTEGER NOT NULL,
             PRIMARY KEY(platform, channel_id)
         );
+        ALTER TABLE conversations ADD COLUMN project TEXT;
         CREATE TABLE pending_registrations (
             platform TEXT NOT NULL, channel_id TEXT NOT NULL, asked_at INTEGER NOT NULL,
             PRIMARY KEY(platform, channel_id)
@@ -263,14 +279,27 @@ mod tests {
         }
     }
 
+    const P: &str = "/projects/example";
+
     #[test]
     fn round_trip_and_clear() {
         let store = Store::open_in_memory().unwrap();
-        store.set_conversation("discord", "123", &run()).unwrap();
-        assert_eq!(store.conversation("discord", "123").unwrap(), Some(run()));
-        assert_eq!(store.conversation("slack", "123").unwrap(), None);
+        store
+            .set_conversation("discord", "123", &run(), P.as_ref())
+            .unwrap();
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            Some(run())
+        );
+        assert_eq!(
+            store.conversation("slack", "123", P.as_ref()).unwrap(),
+            None
+        );
         store.clear_conversation("discord", "123").unwrap();
-        assert_eq!(store.conversation("discord", "123").unwrap(), None);
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -281,12 +310,14 @@ mod tests {
         std::fs::create_dir(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "").unwrap();
         let store = Store::open(&path).unwrap();
-        store.set_conversation("discord", "123", &run()).unwrap();
+        store
+            .set_conversation("discord", "123", &run(), P.as_ref())
+            .unwrap();
         drop(store);
         assert_eq!(
             Store::open(&path)
                 .unwrap()
-                .conversation("discord", "123")
+                .conversation("discord", "123", P.as_ref())
                 .unwrap(),
             Some(run())
         );
@@ -312,18 +343,22 @@ mod tests {
                 reference: reference.into(),
                 ..run()
             };
-            assert!(store.set_conversation("discord", "123", &run).is_err());
+            assert!(
+                store
+                    .set_conversation("discord", "123", &run, P.as_ref())
+                    .is_err()
+            );
         }
         store
             .0
             .lock()
             .unwrap()
             .execute(
-                "INSERT INTO conversations VALUES (?1, ?2, ?3, ?4, 0)",
+                "INSERT INTO conversations VALUES (?1, ?2, ?3, ?4, 0, NULL)",
                 params!["discord", "123", "t3", "--help"],
             )
             .unwrap();
-        assert!(store.conversation("discord", "123").is_err());
+        assert!(store.conversation("discord", "123", P.as_ref()).is_err());
     }
 
     fn registration() -> Registration {
@@ -374,7 +409,10 @@ mod tests {
                 .unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.conversation("discord", "123").unwrap(), Some(run()));
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            Some(run())
+        );
         store.register_channel("discord", &registration()).unwrap();
         store.set_pending("discord", 42).unwrap();
         drop(store);
@@ -385,12 +423,44 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, 2);
-        assert_eq!(store.conversation("discord", "123").unwrap(), Some(run()));
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            Some(run())
+        );
         assert_eq!(
             store.registrations("discord").unwrap(),
             vec![registration()]
         );
         assert!(store.is_pending("discord", 42).unwrap());
+        // A row from version 1 has no project and is accepted for any.
+        assert_eq!(
+            store
+                .conversation("discord", "123", Path::new("/projects/any"))
+                .unwrap(),
+            Some(run())
+        );
+    }
+
+    #[test]
+    fn a_run_from_another_project_is_no_stored_run() {
+        let store = Store::open_in_memory().unwrap();
+        let other = Path::new("/projects/other");
+        store
+            .set_conversation("discord", "123", &run(), P.as_ref())
+            .unwrap();
+        assert_eq!(store.conversation("discord", "123", other).unwrap(), None);
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            Some(run())
+        );
+        // Starting over in the other project replaces the row.
+        store
+            .set_conversation("discord", "123", &run(), other)
+            .unwrap();
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            None
+        );
     }
 
     #[test]

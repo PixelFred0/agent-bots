@@ -63,11 +63,10 @@ impl Source for DiscordSource {
     }
 
     async fn run(self: Box<Self>) -> anyhow::Result<()> {
-        let registered = self
-            .store
-            .registrations("discord")?
-            .iter()
-            .map(|r| (r.channel_id, register::route_of(r)))
+        let stored = self.store.registrations("discord")?;
+        let registered = register::load_routes(&self.config.discord, &stored)
+            .into_iter()
+            .map(|route| (route.channel_id, route))
             .collect();
         let handler = Handler {
             registered: Mutex::new(registered),
@@ -122,10 +121,15 @@ impl Handler {
         .await?
     }
 
-    async fn remember(&self, channel: u64, run: Conversation) -> anyhow::Result<()> {
+    async fn remember(
+        &self,
+        channel: u64,
+        run: Conversation,
+        project: std::path::PathBuf,
+    ) -> anyhow::Result<()> {
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
-            store.set_conversation("discord", &channel.to_string(), &run)
+            store.set_conversation("discord", &channel.to_string(), &run, &project)
         })
         .await?
     }
@@ -414,6 +418,20 @@ impl EventHandler for Handler {
             }
         };
         let route = &route;
+        if self.config.discord.route(route.channel_id).is_none() {
+            // A registered folder is checked again before every run.
+            let config = self.config.clone();
+            let project = route.project.clone();
+            let inside = tokio::task::spawn_blocking(move || {
+                register::project_still_inside(&config.discord, &project)
+            })
+            .await
+            .unwrap_or(false);
+            if !inside {
+                reply(&ctx, &msg, &format!("Not started: {}.", register::GONE)).await;
+                return;
+            }
+        }
         let follow_up = match msg.referenced_message.as_deref() {
             Some(parent) if parent.author.id == bot_id && !is_reset(&task) => {
                 let content = if parent.content.is_empty() {
@@ -446,16 +464,17 @@ impl EventHandler for Handler {
         // Reset must work even when the stored row is invalid.
         let reset = is_reset(&task);
         let store = self.store.clone();
-        let stored = if reset
-            || follow_up.is_some()
-            || route.conversation == ConversationMode::Fresh
-        {
-            Ok(None)
-        } else {
-            tokio::task::spawn_blocking(move || store.conversation("discord", &channel.to_string()))
+        let stored =
+            if reset || follow_up.is_some() || route.conversation == ConversationMode::Fresh {
+                Ok(None)
+            } else {
+                let project = route.project.clone();
+                tokio::task::spawn_blocking(move || {
+                    store.conversation("discord", &channel.to_string(), &project)
+                })
                 .await
                 .unwrap()
-        };
+            };
         let stored = match stored {
             Ok(stored) => stored,
             Err(err) => {
@@ -513,6 +532,7 @@ impl EventHandler for Handler {
                         executor: kind,
                         reference: reference.clone(),
                     },
+                    route.project.clone(),
                 )
                 .await
         {
@@ -590,7 +610,7 @@ impl EventHandler for Handler {
                         executor: kind,
                         reference: reference.clone(),
                     };
-                    if let Err(err) = self.remember(channel, run).await {
+                    if let Err(err) = self.remember(channel, run, route.project.clone()).await {
                         reply(&ctx, &msg, &format!("Could not save conversation: {err}")).await;
                     }
                 }
@@ -965,7 +985,7 @@ fn title_for(task: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
     use crate::config::ExecutorKind;
@@ -1009,7 +1029,9 @@ mod tests {
         reply: Option<&Conversation>,
     ) -> Option<Job> {
         let route = &config.discord.channels[0];
-        let stored = store.conversation("discord", &id.to_string()).unwrap();
+        let stored = store
+            .conversation("discord", &id.to_string(), &route.project)
+            .unwrap();
         match decide(route, text, reply, stored.as_ref()) {
             Decision::Run {
                 task,
@@ -1024,7 +1046,7 @@ mod tests {
                 let job = job_for(config, route, &task, continuation.clone());
                 if let Some(run) = continuation {
                     store
-                        .set_conversation("discord", &id.to_string(), &run)
+                        .set_conversation("discord", &id.to_string(), &run, &route.project)
                         .unwrap();
                 }
                 Some(job)
@@ -1051,7 +1073,9 @@ mod tests {
             executor: ExecutorKind::T3,
             reference: "returned-by-executor".into(),
         };
-        store.set_conversation("discord", "10", &output).unwrap();
+        store
+            .set_conversation("discord", "10", &output, Path::new("/example"))
+            .unwrap();
         let second = planned(&config, &store, 10, "second", None).unwrap();
         assert_eq!(
             second.continue_from.as_deref(),
@@ -1068,10 +1092,22 @@ mod tests {
         let reset = planned(&config, &store, 10, "NeW next task", None).unwrap();
         assert_eq!(reset.continue_from, None);
         assert_eq!(reset.prompt, "Template: next task");
-        assert_eq!(store.conversation("discord", "10").unwrap(), None);
-        store.set_conversation("discord", "10", &output).unwrap();
+        assert_eq!(
+            store
+                .conversation("discord", "10", Path::new("/example"))
+                .unwrap(),
+            None
+        );
+        store
+            .set_conversation("discord", "10", &output, Path::new("/example"))
+            .unwrap();
         assert!(planned(&config, &store, 10, "new", None).is_none());
-        assert_eq!(store.conversation("discord", "10").unwrap(), None);
+        assert_eq!(
+            store
+                .conversation("discord", "10", Path::new("/example"))
+                .unwrap(),
+            None
+        );
         assert!(
             matches!(decide(&config.discord.channels[0], "newspaper", None, None),
             Decision::Run { task, reset: false, .. } if task == "newspaper")
@@ -1090,7 +1126,9 @@ mod tests {
             executor: ExecutorKind::T3,
             reference: "check-in-output".into(),
         };
-        store.set_conversation("discord", "10", &old).unwrap();
+        store
+            .set_conversation("discord", "10", &old, Path::new("/example"))
+            .unwrap();
         for mode in [ConversationMode::Continue, ConversationMode::Fresh] {
             config.discord.channels[0].conversation = mode;
             assert_eq!(
@@ -1101,7 +1139,9 @@ mod tests {
                 Some("check-in-output")
             );
             assert_eq!(
-                store.conversation("discord", "10").unwrap(),
+                store
+                    .conversation("discord", "10", Path::new("/example"))
+                    .unwrap(),
                 Some(reply.clone())
             );
         }
@@ -1201,6 +1241,52 @@ mod tests {
         assert_eq!(job.prompt, "Template: first");
     }
 
+    #[test]
+    fn a_re_registered_channel_and_its_threads_start_fresh_in_the_new_project() {
+        let config = test_config();
+        let store = Store::open_in_memory().unwrap();
+        let route = |project: &str| ChannelRoute {
+            channel_id: 20,
+            conversation: ConversationMode::Continue,
+            project: PathBuf::from(project),
+            executor: ExecutorKind::T3,
+            worktree: None,
+        };
+        let run_in_a = Conversation {
+            executor: ExecutorKind::T3,
+            reference: "thread-in-a".into(),
+        };
+        let a = route("/projects/a");
+        // A run in project A in the channel (20) and in a thread under it (21).
+        for id in ["20", "21"] {
+            store
+                .set_conversation("discord", id, &run_in_a, &a.project)
+                .unwrap();
+        }
+        // unregister, rename the channel to project B, mention the bot again.
+        store.unregister_channel("discord", 20).unwrap();
+        let b = route("/projects/b");
+        for id in ["20", "21"] {
+            let stored = store.conversation("discord", id, &b.project).unwrap();
+            assert_eq!(stored, None, "conversation {id}");
+            let Decision::Run {
+                task, continuation, ..
+            } = decide(&b, "next task", None, stored.as_ref())
+            else {
+                panic!("expected a run");
+            };
+            let job = job_for(&config, &b, &task, continuation);
+            assert_eq!(job.continue_from, None);
+            assert_eq!(job.project, PathBuf::from("/projects/b"));
+            assert_eq!(job.prompt, "Template: next task");
+        }
+        // Back in A, the old run still continues.
+        assert_eq!(
+            store.conversation("discord", "20", &a.project).unwrap(),
+            Some(run_in_a)
+        );
+    }
+
     #[tokio::test]
     async fn different_conversations_execute_concurrently() {
         let locks = ConversationLocks::default();
@@ -1261,6 +1347,7 @@ mod tests {
                     executor: ExecutorKind::T3,
                     reference: "first-result".into(),
                 },
+                Path::new("/example"),
             )
             .unwrap();
         drop(first);
