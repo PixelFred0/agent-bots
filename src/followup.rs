@@ -2052,6 +2052,7 @@ mod tests {
         std::fs::create_dir(&project).unwrap();
         let mut config = enabled();
         config.discord.auto_register = Some(crate::config::AutoRegister {
+            require_mention: true,
             guild_id: 1,
             projects_root: root_path.clone(),
             executor: ExecutorKind::T3,

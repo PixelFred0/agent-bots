@@ -117,8 +117,8 @@ pub fn handle_unrouted(
             executor: auto.executor,
             worktree: auto.worktree.clone(),
         };
-        store.register_channel(PLATFORM, &registration)?;
-        Ok(route_of(&registration))
+        store.register_channel_with_mention(PLATFORM, &registration, auto.require_mention)?;
+        Ok(route_with_mention(&registration, auto.require_mention))
     };
     Ok(match decide_unrouted(facts, discord, pending) {
         Step::Ignore => Outcome::Ignore,
@@ -165,9 +165,11 @@ pub fn handle_unrouted(
     })
 }
 
-/// The route a registration gives its channel.
-pub fn route_of(registration: &Registration) -> ChannelRoute {
+/// The route a registration gives its channel, with its stored
+/// `require_mention`.
+pub fn route_with_mention(registration: &Registration, require_mention: bool) -> ChannelRoute {
     ChannelRoute {
+        require_mention,
         channel_id: registration.channel_id,
         conversation: ConversationMode::Continue,
         project: registration.project.clone(),
@@ -181,11 +183,20 @@ pub fn route_of(registration: &Registration) -> ChannelRoute {
 /// inside the projects root. Others are skipped with a log line. Without
 /// `[discord.auto_register]` no registration is used.
 pub fn load_routes(discord: &DiscordConfig, stored: &[Registration]) -> Vec<ChannelRoute> {
+    let stored: Vec<(Registration, bool)> = stored.iter().map(|r| (r.clone(), true)).collect();
+    load_routes_with_mention(discord, &stored)
+}
+
+/// [`load_routes`] for registrations read with their `require_mention`.
+pub fn load_routes_with_mention(
+    discord: &DiscordConfig,
+    stored: &[(Registration, bool)],
+) -> Vec<ChannelRoute> {
     stored
         .iter()
-        .filter_map(
-            |registration| match check_registration(discord, registration) {
-                Ok(()) => Some(route_of(registration)),
+        .filter_map(|(registration, require_mention)| {
+            match check_registration(discord, registration) {
+                Ok(()) => Some(route_with_mention(registration, *require_mention)),
                 Err(why) => {
                     eprintln!(
                         "discord: skipping registered channel {}: {why}",
@@ -193,8 +204,8 @@ pub fn load_routes(discord: &DiscordConfig, stored: &[Registration]) -> Vec<Chan
                     );
                     None
                 }
-            },
-        )
+            }
+        })
         .collect()
 }
 
@@ -384,6 +395,7 @@ mod tests {
         DiscordConfig {
             allowed_user_ids: vec![1],
             channels: vec![ChannelRoute {
+                require_mention: true,
                 channel_id: 10,
                 conversation: ConversationMode::Continue,
                 project: "/configured".into(),
@@ -391,6 +403,7 @@ mod tests {
                 worktree: None,
             }],
             auto_register: Some(AutoRegister {
+                require_mention: true,
                 guild_id: GUILD,
                 projects_root: root.into(),
                 executor: ExecutorKind::T3,
@@ -516,6 +529,41 @@ mod tests {
             ..use_it.clone()
         };
         assert_eq!(decide_unrouted(&stranger, &config, true), Step::Ignore);
+    }
+
+    #[test]
+    fn a_plain_message_never_registers_and_a_mention_stores_the_configured_setting() {
+        let temp = root();
+        let mut config = discord(temp.path(), None);
+        config.auto_register.as_mut().unwrap().require_mention = false;
+        std::fs::create_dir(temp.path().join("example-project")).unwrap();
+        let store = Store::open_in_memory().unwrap();
+
+        // Even with `require_mention = false` for new registrations, and even
+        // while a question is pending, a plain message is ignored.
+        let plain = Facts {
+            mentions_bot: false,
+            ..facts("example-project", "use example-project")
+        };
+        assert_eq!(decide_unrouted(&plain, &config, true), Step::Ignore);
+        assert!(matches!(
+            handle_unrouted(&plain, &config, &store).unwrap(),
+            Outcome::Ignore
+        ));
+        assert!(store.registrations("discord").unwrap().is_empty());
+
+        // A mention registers, with the setting stored and on the route.
+        let mention = facts("example-project", "fix the build");
+        let Outcome::Start { route, .. } = handle_unrouted(&mention, &config, &store).unwrap()
+        else {
+            panic!("expected a start");
+        };
+        assert!(!route.require_mention);
+        let stored = store.registrations_with_mention("discord").unwrap();
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].1);
+        let routes = load_routes_with_mention(&config, &stored);
+        assert!(!routes[0].require_mention);
     }
 
     #[test]

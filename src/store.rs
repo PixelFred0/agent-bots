@@ -705,9 +705,23 @@ impl Store {
 
     /// Every registered channel of `platform`.
     pub fn registrations(&self, platform: &str) -> anyhow::Result<Vec<Registration>> {
+        Ok(self
+            .registrations_with_mention(platform)?
+            .into_iter()
+            .map(|(registration, _)| registration)
+            .collect())
+    }
+
+    /// Every registered channel of `platform`, with whether a message there
+    /// must mention the bot. Rows from before schema 5 have no stored value
+    /// and count as `true`.
+    pub fn registrations_with_mention(
+        &self,
+        platform: &str,
+    ) -> anyhow::Result<Vec<(Registration, bool)>> {
         let connection = self.lock()?;
         let mut statement = connection.prepare(
-            "SELECT channel_id, project, executor, worktree FROM registered_channels
+            "SELECT channel_id, project, executor, worktree, require_mention FROM registered_channels
              WHERE platform = ?1 ORDER BY created_at",
         )?;
         let rows = statement.query_map(params![platform], |row| {
@@ -716,25 +730,40 @@ impl Store {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<bool>>(4)?,
             ))
         })?;
         rows.map(|row| {
-            let (id, project, executor, worktree) = row?;
-            Ok(Registration {
-                channel_id: id.parse().context("invalid stored channel id")?,
-                project: project.into(),
-                executor: parse_executor(&executor)?,
-                worktree,
-            })
+            let (id, project, executor, worktree, require_mention) = row?;
+            Ok((
+                Registration {
+                    channel_id: id.parse().context("invalid stored channel id")?,
+                    project: project.into(),
+                    executor: parse_executor(&executor)?,
+                    worktree,
+                },
+                require_mention.unwrap_or(true),
+            ))
         })
         .collect()
     }
 
-    /// Registers a channel and drops its pending question, in one transaction.
+    /// Registers a channel where the bot must be mentioned.
+    #[cfg(test)]
     pub fn register_channel(
         &self,
         platform: &str,
         registration: &Registration,
+    ) -> anyhow::Result<()> {
+        self.register_channel_with_mention(platform, registration, true)
+    }
+
+    /// Registers a channel and drops its pending question, in one transaction.
+    pub fn register_channel_with_mention(
+        &self,
+        platform: &str,
+        registration: &Registration,
+        require_mention: bool,
     ) -> anyhow::Result<()> {
         let project = registration
             .project
@@ -744,11 +773,19 @@ impl Store {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
         tx.execute(
-            "INSERT INTO registered_channels (platform, channel_id, project, executor, worktree, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, unixepoch())
+            "INSERT INTO registered_channels (platform, channel_id, project, executor, worktree, require_mention, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, unixepoch())
              ON CONFLICT(platform, channel_id) DO UPDATE SET project = excluded.project,
-             executor = excluded.executor, worktree = excluded.worktree, created_at = excluded.created_at",
-            params![platform, id, project, registration.executor.to_string(), registration.worktree],
+             executor = excluded.executor, worktree = excluded.worktree,
+             require_mention = excluded.require_mention, created_at = excluded.created_at",
+            params![
+                platform,
+                id,
+                project,
+                registration.executor.to_string(),
+                registration.worktree,
+                require_mention
+            ],
         )?;
         tx.execute(
             "DELETE FROM pending_registrations WHERE platform = ?1 AND channel_id = ?2",
@@ -791,7 +828,7 @@ impl Store {
 }
 
 /// The newest schema this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
     let tx = connection.transaction()?;
@@ -865,6 +902,14 @@ fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
         PRAGMA user_version = 4;",
         )
         .context("migrating state schema to version 4")?;
+    }
+    if version < 5 {
+        // NULL (every row from before) means the bot must be mentioned.
+        tx.execute_batch(
+            "ALTER TABLE registered_channels ADD COLUMN require_mention INTEGER;
+        PRAGMA user_version = 5;",
+        )
+        .context("migrating state schema to version 5")?;
     }
     tx.commit()?;
     Ok(())
@@ -1004,6 +1049,76 @@ mod tests {
     }
 
     #[test]
+    fn require_mention_is_stored_with_a_registration_and_round_trips() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.db");
+        let store = Store::open(&path).unwrap();
+        store
+            .register_channel_with_mention("discord", &registration(), false)
+            .unwrap();
+        let mut other = registration();
+        other.channel_id = 42;
+        store.register_channel("discord", &other).unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.registrations_with_mention("discord").unwrap(),
+            vec![(registration(), false), (other, true)]
+        );
+        // Registering again overwrites the stored value.
+        store.register_channel("discord", &registration()).unwrap();
+        assert!(
+            store
+                .registrations_with_mention("discord")
+                .unwrap()
+                .iter()
+                .all(|(_, require)| *require)
+        );
+    }
+
+    /// Asserts every registration of a migrated file counts as `true`.
+    fn migrated_registrations_require_a_mention(path: &Path) {
+        let store = Store::open(path).unwrap();
+        let rows = store.registrations_with_mention("discord").unwrap();
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|(_, require)| *require));
+        let version: u32 = store
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn version_4_database_migrates_in_place_and_old_registrations_require_a_mention() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.db");
+        {
+            let store = Store::open(&path).unwrap();
+            // Roll the file back to exactly what version 4 created.
+            store.raw_batch(
+                "DROP TABLE registered_channels;
+                 CREATE TABLE registered_channels (
+                    platform TEXT NOT NULL, channel_id TEXT NOT NULL,
+                    project TEXT NOT NULL, executor TEXT NOT NULL, worktree TEXT,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY(platform, channel_id)
+                 );
+                 INSERT INTO registered_channels VALUES ('discord', '123456789012345678', '/projects/example-project', 't3', 'main', 0);
+                 PRAGMA user_version = 4;",
+            );
+        }
+        migrated_registrations_require_a_mention(&path);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.registrations("discord").unwrap(),
+            vec![registration()]
+        );
+        check_event_state_round_trip(&path);
+    }
+
+    #[test]
     fn version_1_database_migrates_in_place_and_reopens() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("state.db");
@@ -1037,7 +1152,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         check_event_state_round_trip(&path);
         assert_eq!(
             store.conversation("discord", "123", P.as_ref()).unwrap(),
@@ -1056,6 +1171,8 @@ mod tests {
                 .unwrap(),
             Some(run())
         );
+        drop(store);
+        migrated_registrations_require_a_mention(&path);
     }
 
     #[test]
@@ -1206,7 +1323,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
         check_event_state_round_trip(&path);
         assert_eq!(
             store.conversation("discord", "123", P.as_ref()).unwrap(),
@@ -1221,6 +1338,8 @@ mod tests {
             store.follow_up("discord", "123").unwrap(),
             Some(follow_up("thread:example-1", P))
         );
+        drop(store);
+        migrated_registrations_require_a_mention(&path);
     }
 
     /// Writes event-source state, reopens the file and reads it back.
@@ -1281,6 +1400,14 @@ mod tests {
             // Roll the file back to exactly what version 3 created.
             store.raw_batch(
                 "DROP TABLE event_seen; DROP TABLE event_charges; DROP TABLE event_cutoffs;
+                 DROP TABLE registered_channels;
+                 CREATE TABLE registered_channels (
+                    platform TEXT NOT NULL, channel_id TEXT NOT NULL,
+                    project TEXT NOT NULL, executor TEXT NOT NULL, worktree TEXT,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY(platform, channel_id)
+                 );
+                 INSERT INTO registered_channels VALUES ('discord', '123456789012345678', '/projects/example-project', 't3', 'main', 0);
                  PRAGMA user_version = 3;",
             );
         }
@@ -1291,6 +1418,7 @@ mod tests {
         );
         drop(store);
         check_event_state_round_trip(&path);
+        migrated_registrations_require_a_mention(&path);
     }
 
     #[test]
@@ -1331,7 +1459,7 @@ mod tests {
     fn refuses_a_newer_schema() {
         let connection = Connection::open_in_memory().unwrap();
         connection
-            .execute_batch("PRAGMA user_version = 5;")
+            .execute_batch("PRAGMA user_version = 6;")
             .unwrap();
         assert!(Store::from_connection(connection).is_err());
     }

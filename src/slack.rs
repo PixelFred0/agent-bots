@@ -6,8 +6,10 @@
 //! "Using Socket Mode" (hello, envelopes, acknowledgement by `envelope_id`,
 //! `disconnect` with `refresh_requested`), the `apps.connections.open`,
 //! `auth.test`, `chat.postMessage`, `chat.update` and `chat.delete` method
-//! pages, the `app_mention` event page, and "Formatting message text"
-//! (escaping `&`, `<` and `>`).
+//! pages, the `app_mention` event page, the `message`, `message.channels` and
+//! `message.groups` event pages (plain messages in channels with
+//! `require_mention = false`), and "Formatting message text" (escaping `&`,
+//! `<` and `>`).
 //!
 //! The pure parts come first (tokens, socket messages, event filtering,
 //! escaping, splitting, status and final text); then the socket loop behind
@@ -32,8 +34,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Config, ConversationMode, ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, clock, decide, is_reset,
-    one_line, project_name,
+    self, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, clock, decide_message,
+    is_reset_for, one_line, project_name,
 };
 use crate::executor::{self, Executors, Progress};
 use crate::followup;
@@ -156,10 +158,19 @@ pub struct Mention {
     pub ts: String,
     /// Set when the mention was posted inside a thread.
     pub thread_ts: Option<String>,
+    /// False for a plain `message` event in a channel with
+    /// `require_mention = false`: there command words need the whole message.
+    pub mentions_bot: bool,
 }
 
 impl Mention {
     /// The store key: the channel, or the channel and thread for a thread.
+    /// The message's identity across event types: an `app_mention` and the
+    /// `message` event for the same message share it.
+    pub fn message_key(&self) -> String {
+        format!("{}@{}", self.channel, self.ts)
+    }
+
     pub fn conversation_id(&self) -> String {
         match &self.thread_ts {
             Some(thread) => format!("{}:{thread}", self.channel),
@@ -181,6 +192,9 @@ pub enum Ignored {
     NotAllowlisted,
     UnconfiguredChannel,
     Malformed,
+    /// A plain `message` event that is not a task (see
+    /// [`conversation::intake`]). Silent: carries no text, is not logged.
+    Plain(conversation::Ignore),
 }
 
 #[derive(Deserialize)]
@@ -235,8 +249,13 @@ pub fn mention_from(
         return Err(Ignored::NotAnEvent);
     }
     let event = callback.event.ok_or(Ignored::Malformed)?;
-    if event.kind.as_deref() != Some("app_mention") {
-        return Err(Ignored::NotAnAppMention);
+    let plain = match event.kind.as_deref() {
+        Some("app_mention") => false,
+        Some("message") => true,
+        _ => return Err(Ignored::NotAnAppMention),
+    };
+    if plain {
+        return plain_message(callback.team_id, callback.event_id, event, config, bot_user);
     }
     if event.subtype.is_some() {
         return Err(Ignored::Subtype);
@@ -282,6 +301,65 @@ pub fn mention_from(
         task: task_text(&text, bot_user),
         ts,
         thread_ts: event.thread_ts,
+        mentions_bot: true,
+    })
+}
+
+/// A `message` event (`message.channels`, `message.groups`): a task only in a
+/// configured channel with `require_mention = false`, from an allowlisted
+/// person, with no subtype (joins, edits, deletions, bot and thread-broadcast
+/// messages all carry one), not from a bot or an app, not edited, with text
+/// that is not empty and does not start with `//`. Anything else is dropped
+/// here, its text with it.
+fn plain_message(
+    team_id: Option<String>,
+    event_id: Option<String>,
+    event: RawEvent,
+    config: &SlackConfig,
+    bot_user: &str,
+) -> Result<Mention, Ignored> {
+    use conversation::{Incoming, intake};
+    if let Some(team) = &config.team_id
+        && team_id.as_deref() != Some(team.as_str())
+    {
+        return Err(Ignored::WrongTeam);
+    }
+    let channel = event.channel.ok_or(Ignored::Malformed)?;
+    let Some(route) = config.route(&channel) else {
+        return Err(Ignored::UnconfiguredChannel);
+    };
+    let text = event.text.unwrap_or_default();
+    let mentions_bot = text.contains(&format!("<@{bot_user}"));
+    let task = task_text(&text, bot_user);
+    let user = event.user.unwrap_or_default();
+    let from_bot = event.bot_id.is_some()
+        || event.bot_profile.is_some()
+        || event.app_id.is_some()
+        || user == bot_user;
+    let incoming = Incoming::new(
+        config.allowed_user_ids.contains(&user),
+        from_bot,
+        event.subtype.is_none() && event.edited.is_none(),
+        // A mention arrives as an `app_mention` too and is handled from
+        // there; here it only counts as a plain message would.
+        false,
+        &task,
+    );
+    intake(incoming, Some(route.require_mention)).map_err(Ignored::Plain)?;
+    let (Some(event_id), Some(ts)) = (event_id, event.ts) else {
+        return Err(Ignored::Malformed);
+    };
+    if !valid_ts(&ts) || event.thread_ts.as_deref().is_some_and(|t| !valid_ts(t)) {
+        return Err(Ignored::Malformed);
+    }
+    Ok(Mention {
+        event_id,
+        channel,
+        user,
+        task,
+        ts,
+        thread_ts: event.thread_ts,
+        mentions_bot,
     })
 }
 
@@ -315,6 +393,14 @@ pub fn task_text(text: &str, bot_user: &str) -> String {
         .replace("&amp;", "&")
         .trim()
         .to_string()
+}
+
+/// Whether a message is new: neither its event id nor its channel and ts
+/// were seen. Records both.
+pub fn first_delivery(seen: &mut SeenEvents, mention: &Mention) -> bool {
+    let new_event = seen.first_time(&mention.event_id);
+    let new_message = seen.first_time(&mention.message_key());
+    new_event && new_message
 }
 
 /// Event ids already acted on, oldest dropped first.
@@ -950,7 +1036,9 @@ impl SocketMode {
     fn dispatch(&self, kind: &str, payload: &Value) {
         match mention_from(kind, payload, &self.config, &self.bot_user) {
             Ok(mention) => {
-                if !self.seen.lock().unwrap().first_time(&mention.event_id) {
+                // A mention in a mention-free channel arrives twice: as an
+                // `app_mention` and as a `message`. Both carry its channel and ts.
+                if !first_delivery(&mut self.seen.lock().unwrap(), &mention) {
                     eprintln!("slack: event delivered again, ignored");
                     return;
                 }
@@ -1095,7 +1183,7 @@ impl MentionHandler for SlackBot {
 
         // Reset must work even when the stored row is invalid.
         let memory_off = !self.store.is_open();
-        let stored = if is_reset(&task)
+        let stored = if is_reset_for(&task, mention.mentions_bot)
             || memory_off
             || route.conversation == ConversationMode::Fresh
             || self.locks.is_forgotten(PLATFORM, &id)
@@ -1117,25 +1205,28 @@ impl MentionHandler for SlackBot {
                 return;
             }
         };
-        let (task, continuation, reset) = match decide(&route, &task, None, stored.as_ref()) {
-            Decision::Run {
-                task,
-                continuation,
-                reset,
-            } => (task, continuation, reset),
-            Decision::Reset => {
-                let text = match self.clear(&id).await {
-                    Ok(_) => "Conversation forgotten. Mention me with a task to start a new run.",
-                    Err(_) => conversation::FORGOTTEN_NOT_SAVED,
-                };
-                self.say(&mention, &escape(text)).await;
-                return;
-            }
-            Decision::Refuse(reason) => {
-                self.say(&mention, &escape(reason)).await;
-                return;
-            }
-        };
+        let (task, continuation, reset) =
+            match decide_message(&route, &task, mention.mentions_bot, None, stored.as_ref()) {
+                Decision::Run {
+                    task,
+                    continuation,
+                    reset,
+                } => (task, continuation, reset),
+                Decision::Reset => {
+                    let text = match self.clear(&id).await {
+                        Ok(_) => {
+                            "Conversation forgotten. Mention me with a task to start a new run."
+                        }
+                        Err(_) => conversation::FORGOTTEN_NOT_SAVED,
+                    };
+                    self.say(&mention, &escape(text)).await;
+                    return;
+                }
+                Decision::Refuse(reason) => {
+                    self.say(&mention, &escape(reason)).await;
+                    return;
+                }
+            };
         let mut notes = Notes {
             memory_off,
             ..Notes::default()
@@ -1437,6 +1528,7 @@ mod tests {
             allowed_user_ids: vec![USER.into()],
             team_id: team.map(Into::into),
             channels: vec![SlackChannel {
+                require_mention: true,
                 channel_id: CHANNEL.into(),
                 conversation,
                 project: "/example".into(),
@@ -1545,6 +1637,185 @@ mod tests {
         assert_eq!(ack("env-1"), r#"{"envelope_id":"env-1"}"#);
     }
 
+    // ---- mention-free channels ----
+
+    const FREE: &str = "C0EXAMPLE02";
+    const PRIVATE_FREE: &str = "G0EXAMPLE03";
+
+    /// CHANNEL needs a mention; FREE (public) and PRIVATE_FREE do not.
+    fn mention_free_config() -> SlackConfig {
+        let mut config = slack_config(Some(TEAM), ConversationMode::Continue);
+        let base = config.channels[0].clone();
+        for id in [FREE, PRIVATE_FREE] {
+            config.channels.push(SlackChannel {
+                channel_id: id.into(),
+                require_mention: false,
+                ..base.clone()
+            });
+        }
+        config
+    }
+
+    /// A `message` event shaped like the examples on Slack's
+    /// `message.channels` (`channel_type` "channel") and `message.groups`
+    /// (`channel_type` "group") event pages, ids replaced by placeholders.
+    fn message_event(channel: &str, text: &str, ts: &str) -> Value {
+        json!({
+            "type": "message",
+            "channel": channel,
+            "user": USER,
+            "text": text,
+            "ts": ts,
+            "event_ts": ts,
+            "channel_type": if channel.starts_with('G') { "group" } else { "channel" }
+        })
+    }
+
+    fn message_with(channel: &str, key: &str, value: Value) -> Value {
+        let mut event = message_event(channel, "fix the build", "1700000001.000100");
+        event[key] = value;
+        envelope("E1", "Ev1", event)
+    }
+
+    #[test]
+    fn plain_message_events_pass_only_in_mention_free_channels() {
+        let config = mention_free_config();
+        for channel in [FREE, PRIVATE_FREE] {
+            let event = message_event(channel, "fix the build", "1700000001.000100");
+            let mention = filter(&envelope("E1", "Ev1", event), &config).unwrap();
+            assert_eq!(mention.channel, channel);
+            assert_eq!(mention.task, "fix the build");
+            assert!(!mention.mentions_bot);
+            assert_eq!(mention.thread_ts, None);
+        }
+        // A reply in a thread of a mention-free channel continues that thread.
+        let in_thread = message_with(FREE, "thread_ts", json!("1700000000.000001"));
+        let mention = filter(&in_thread, &config).unwrap();
+        assert_eq!(
+            mention.conversation_id(),
+            format!("{FREE}:1700000000.000001")
+        );
+        // The same message in a channel that needs a mention, or one with no
+        // route: dropped.
+        let event = message_event(CHANNEL, "fix the build", "1700000001.000100");
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", event), &config),
+            Err(Ignored::Plain(conversation::Ignore::NoMention))
+        );
+        let event = message_event("C0EXAMPLE09", "fix the build", "1700000001.000100");
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", event), &config),
+            Err(Ignored::UnconfiguredChannel)
+        );
+    }
+
+    #[test]
+    fn plain_message_events_drop_bots_apps_edits_subtypes_strangers_empty_and_notes() {
+        use conversation::Ignore;
+        let config = mention_free_config();
+        let cases = [
+            ("bot_id", json!("B0EXAMPLE01"), Ignore::FromABot),
+            (
+                "bot_profile",
+                json!({"id": "B0EXAMPLE01"}),
+                Ignore::FromABot,
+            ),
+            ("app_id", json!("A0EXAMPLE01"), Ignore::FromABot),
+            ("user", json!(BOT), Ignore::FromABot),
+            ("user", json!("U0STRANGER1"), Ignore::NotAllowlisted),
+            ("subtype", json!("channel_join"), Ignore::NotOrdinary),
+            ("subtype", json!("bot_message"), Ignore::NotOrdinary),
+            ("subtype", json!("message_changed"), Ignore::NotOrdinary),
+            ("subtype", json!("thread_broadcast"), Ignore::NotOrdinary),
+            (
+                "edited",
+                json!({"user": USER, "ts": "1700000002.000100"}),
+                Ignore::NotOrdinary,
+            ),
+            ("text", json!(""), Ignore::Empty),
+            ("text", json!(format!("<@{BOT}>")), Ignore::Empty),
+            ("text", json!("// a note for people"), Ignore::Note),
+        ];
+        for (key, value, why) in cases {
+            assert_eq!(
+                filter(&message_with(FREE, key, value.clone()), &config),
+                Err(Ignored::Plain(why)),
+                "{key} = {value}"
+            );
+        }
+        // A missing text counts as empty, not malformed.
+        let mut event = message_event(FREE, "x", "1700000001.000100");
+        event.as_object_mut().unwrap().remove("text");
+        assert_eq!(
+            filter(&envelope("E1", "Ev1", event), &config),
+            Err(Ignored::Plain(Ignore::Empty))
+        );
+        // Another workspace.
+        let other = mention_free_config();
+        let mut wrong = message_with(FREE, "text", json!("hi"));
+        wrong["payload"]["team_id"] = json!("T0EXAMPLE09");
+        assert_eq!(filter(&wrong, &other), Err(Ignored::WrongTeam));
+    }
+
+    #[test]
+    fn the_ignore_path_returns_no_text_on_slack() {
+        let config = mention_free_config();
+        let secret = "s3cret-text-not-for-the-bot";
+        for (channel, key, value) in [
+            ("C0EXAMPLE09", "user", json!(USER)),
+            (CHANNEL, "user", json!(USER)),
+            (FREE, "user", json!("U0STRANGER1")),
+            (FREE, "bot_id", json!("B0EXAMPLE01")),
+            (FREE, "subtype", json!("channel_join")),
+        ] {
+            let mut event = message_event(channel, &format!("// {secret}"), "1700000001.000100");
+            event[key] = value;
+            let result = filter(&envelope("E1", "Ev1", event), &config);
+            assert!(result.is_err());
+            assert!(!format!("{result:?}").contains("s3cret"), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn a_mention_in_a_mention_free_channel_is_handled_once() {
+        let config = mention_free_config();
+        let ts = "1700000001.000100";
+        let text = format!("<@{BOT}> new fix the build");
+        // Slack sends both: an `app_mention` and a `message`, with different
+        // event ids, for the same channel and ts. Either may come first.
+        let mut app_mention = mention_event("new fix the build", ts);
+        app_mention["channel"] = json!(FREE);
+        let app_mention = filter(&envelope("E1", "Ev1", app_mention), &config).unwrap();
+        let message = filter(
+            &envelope("E2", "Ev2", message_event(FREE, &text, ts)),
+            &config,
+        )
+        .unwrap();
+        assert!(app_mention.mentions_bot && message.mentions_bot);
+        for (first, second) in [(&app_mention, &message), (&message, &app_mention)] {
+            let mut seen = SeenEvents::default();
+            assert!(first_delivery(&mut seen, first));
+            assert!(!first_delivery(&mut seen, second));
+            // A redelivery of the first is dropped too.
+            assert!(!first_delivery(&mut seen, first));
+        }
+        // The mention's command words apply: `new <task>` resets.
+        assert!(is_reset_for(&message.task, message.mentions_bot));
+        // A different message in the same channel is new.
+        let mut seen = SeenEvents::default();
+        assert!(first_delivery(&mut seen, &message));
+        let next = filter(
+            &envelope(
+                "E3",
+                "Ev3",
+                message_event(FREE, "and the tests", "1700000002.000100"),
+            ),
+            &config,
+        )
+        .unwrap();
+        assert!(first_delivery(&mut seen, &next));
+    }
+
     #[test]
     fn only_allowlisted_human_mentions_in_configured_channels_pass() {
         let config = slack_config(Some(TEAM), ConversationMode::Continue);
@@ -1597,8 +1868,13 @@ mod tests {
             with("channel", json!("C0EXAMPLE02")).err(),
             Some(Ignored::UnconfiguredChannel)
         );
+        // A plain message where the channel needs a mention.
         assert_eq!(
             with("type", json!("message")).err(),
+            Some(Ignored::Plain(conversation::Ignore::NoMention))
+        );
+        assert_eq!(
+            with("type", json!("reaction_added")).err(),
             Some(Ignored::NotAnAppMention)
         );
         assert_eq!(with("ts", json!("1; rm")).err(), Some(Ignored::Malformed));
@@ -2929,6 +3205,7 @@ mod tests {
             task: task.into(),
             ts: "1700000009.000001".into(),
             thread_ts: thread_ts.map(Into::into),
+            mentions_bot: true,
         }
     }
 

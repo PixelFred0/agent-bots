@@ -758,6 +758,7 @@ mod tests {
 
     fn route() -> ChannelRoute {
         ChannelRoute {
+            require_mention: true,
             channel_id: 1,
             conversation: crate::config::ConversationMode::Continue,
             project: PathBuf::from("/code/my-app"),
