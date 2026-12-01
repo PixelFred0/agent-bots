@@ -95,6 +95,16 @@ the owner's review or answer? Do not change anything.
 # poll_secs = 120                    # default 120, minimum 60
 # max_runs_per_hour = 6              # default 6, minimum 1
 
+# Follow-ups the agent schedules for itself: it may end an answer with
+# `FOLLOW_UP_IN: 2h | check the deploy`, and the bot continues the same run in
+# the same channel then, posting only if there is something new. Off by default.
+# [follow_ups]
+# enabled = true
+# max_per_day = 4              # per conversation, rolling 24 hours (1 to 24)
+# min_delay_minutes = 5        # minimum 1
+# max_delay_hours = 72         # maximum 168
+# quiet_hours = "22:00-07:00"  # due follow-ups wait until the window ends
+
 [executors.t3]
 command = "t3"
 # provider = "claudeAgent"   # provider instance id; needs model

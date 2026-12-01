@@ -30,6 +30,108 @@ pub struct Registration {
     pub worktree: Option<String>,
 }
 
+/// A follow-up the agent scheduled for itself in one conversation (at most one
+/// per conversation; a new one replaces it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowUp {
+    pub conversation_id: String,
+    /// Where the follow-up's message goes (the channel or thread).
+    pub channel_id: u64,
+    /// The channel whose route ran the conversation (the parent for a thread).
+    pub route_channel_id: u64,
+    /// Unix seconds.
+    pub due_at: i64,
+    /// The agent's own words, already cleaned (`followup::clean_note`).
+    pub note: String,
+    /// The run to continue.
+    pub run: Conversation,
+    pub project: PathBuf,
+    /// Unix seconds.
+    pub created_at: i64,
+}
+
+/// The checks a stored follow-up must pass before it is used: the same
+/// reference rule as a stored conversation, a plain absolute project path and
+/// a note as `followup::clean_note` leaves it.
+fn check_follow_up(follow_up: &FollowUp) -> anyhow::Result<()> {
+    if !valid_reference(&follow_up.run.reference) {
+        bail!("invalid follow-up reference");
+    }
+    if !follow_up.project.is_absolute()
+        || follow_up
+            .project
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("invalid follow-up project");
+    }
+    let note = &follow_up.note;
+    if note.trim().is_empty()
+        || note.chars().count() > crate::followup::NOTE_MAX
+        || note.chars().any(|c| c.is_control() || c == '`')
+    {
+        bail!("invalid follow-up note");
+    }
+    Ok(())
+}
+
+type FollowUpRow = (
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    i64,
+);
+
+fn follow_up_from_row(row: FollowUpRow) -> anyhow::Result<FollowUp> {
+    let (
+        conversation_id,
+        channel,
+        route_channel,
+        due_at,
+        note,
+        executor,
+        reference,
+        project,
+        created_at,
+    ) = row;
+    let follow_up = FollowUp {
+        conversation_id,
+        channel_id: channel.parse().context("invalid stored channel id")?,
+        route_channel_id: route_channel.parse().context("invalid stored channel id")?,
+        due_at,
+        note,
+        run: Conversation {
+            executor: parse_executor(&executor)?,
+            reference,
+        },
+        project: project.into(),
+        created_at,
+    };
+    check_follow_up(&follow_up)?;
+    Ok(follow_up)
+}
+
+const FOLLOW_UP_COLUMNS: &str = "conversation_id, channel_id, route_channel_id, due_at, note, executor, reference, project, created_at";
+
+fn read_follow_up(row: &rusqlite::Row<'_>) -> rusqlite::Result<FollowUpRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        row.get(8)?,
+    ))
+}
+
 fn parse_executor(kind: &str) -> anyhow::Result<ExecutorKind> {
     Ok(match kind {
         "t3" => ExecutorKind::T3,
@@ -115,7 +217,9 @@ impl Store {
         let project = project
             .to_str()
             .context("project path is not valid UTF-8")?;
-        self.lock()?.execute(
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        tx.execute(
             "INSERT INTO conversations (platform, conversation_id, executor, reference, updated_at, project)
              VALUES (?1, ?2, ?3, ?4, unixepoch(), ?5)
              ON CONFLICT(platform, conversation_id) DO UPDATE SET executor = excluded.executor,
@@ -123,18 +227,150 @@ impl Store {
              project = excluded.project",
             params![platform, id, run.executor.to_string(), run.reference, project],
         )?;
+        // A follow-up belongs to one run: when the conversation moves to
+        // another run or project, the pending follow-up is dropped.
+        tx.execute(
+            "DELETE FROM follow_ups WHERE platform = ?1 AND conversation_id = ?2
+             AND (executor != ?3 OR reference != ?4 OR project != ?5)",
+            params![
+                platform,
+                id,
+                run.executor.to_string(),
+                run.reference,
+                project
+            ],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
+    /// Forgets the conversation's run and its pending follow-up (`@bot new`).
     pub fn clear_conversation(&self, platform: &str, id: &str) -> anyhow::Result<()> {
-        self.0
-            .lock()
-            .map_err(|_| anyhow::anyhow!("store lock poisoned"))?
-            .execute(
-                "DELETE FROM conversations WHERE platform = ?1 AND conversation_id = ?2",
-                params![platform, id],
-            )?;
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        tx.execute(
+            "DELETE FROM conversations WHERE platform = ?1 AND conversation_id = ?2",
+            params![platform, id],
+        )?;
+        tx.execute(
+            "DELETE FROM follow_ups WHERE platform = ?1 AND conversation_id = ?2",
+            params![platform, id],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Stores the conversation's follow-up, replacing a pending one.
+    pub fn set_follow_up(&self, platform: &str, follow_up: &FollowUp) -> anyhow::Result<()> {
+        check_follow_up(follow_up)?;
+        let project = follow_up
+            .project
+            .to_str()
+            .context("project path is not valid UTF-8")?;
+        self.lock()?.execute(
+            "INSERT INTO follow_ups (platform, conversation_id, channel_id, route_channel_id, due_at,
+             note, executor, reference, project, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(platform, conversation_id) DO UPDATE SET channel_id = excluded.channel_id,
+             route_channel_id = excluded.route_channel_id, due_at = excluded.due_at,
+             note = excluded.note, executor = excluded.executor, reference = excluded.reference,
+             project = excluded.project, created_at = excluded.created_at",
+            params![
+                platform,
+                follow_up.conversation_id,
+                follow_up.channel_id.to_string(),
+                follow_up.route_channel_id.to_string(),
+                follow_up.due_at,
+                follow_up.note,
+                follow_up.run.executor.to_string(),
+                follow_up.run.reference,
+                project,
+                follow_up.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The conversation's pending follow-up; a stored row that fails the
+    /// checks is an error.
+    pub fn follow_up(&self, platform: &str, id: &str) -> anyhow::Result<Option<FollowUp>> {
+        let connection = self.lock()?;
+        let row = connection
+            .query_row(
+                &format!(
+                    "SELECT {FOLLOW_UP_COLUMNS} FROM follow_ups
+                     WHERE platform = ?1 AND conversation_id = ?2"
+                ),
+                params![platform, id],
+                read_follow_up,
+            )
+            .optional()?;
+        row.map(follow_up_from_row).transpose()
+    }
+
+    /// Every pending follow-up of `platform`, by conversation id; a row that
+    /// fails the checks comes back as an error to drop.
+    pub fn follow_ups(
+        &self,
+        platform: &str,
+    ) -> anyhow::Result<Vec<(String, anyhow::Result<FollowUp>)>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(&format!(
+            "SELECT {FOLLOW_UP_COLUMNS} FROM follow_ups WHERE platform = ?1 ORDER BY due_at"
+        ))?;
+        let rows = statement.query_map(params![platform], read_follow_up)?;
+        rows.map(|row| {
+            let row = row?;
+            Ok((row.0.clone(), follow_up_from_row(row)))
+        })
+        .collect()
+    }
+
+    /// Drops the conversation's pending follow-up; returns whether there was one.
+    pub fn clear_follow_up(&self, platform: &str, id: &str) -> anyhow::Result<bool> {
+        Ok(self.lock()?.execute(
+            "DELETE FROM follow_ups WHERE platform = ?1 AND conversation_id = ?2",
+            params![platform, id],
+        )? > 0)
+    }
+
+    /// Follow-ups fired in the conversation after `since` (unix seconds).
+    pub fn fired_since(&self, platform: &str, id: &str, since: i64) -> anyhow::Result<u32> {
+        Ok(self.lock()?.query_row(
+            "SELECT COUNT(*) FROM follow_ups_fired
+             WHERE platform = ?1 AND conversation_id = ?2 AND fired_at > ?3",
+            params![platform, id, since],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Takes the pending follow-up off the list and counts it as fired at
+    /// `now`, in one transaction, before its run starts: a crash during the
+    /// run does not fire it again.
+    pub fn mark_fired(&self, platform: &str, id: &str, now: i64) -> anyhow::Result<()> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        tx.execute(
+            "DELETE FROM follow_ups WHERE platform = ?1 AND conversation_id = ?2",
+            params![platform, id],
+        )?;
+        tx.execute(
+            "INSERT INTO follow_ups_fired (platform, conversation_id, fired_at) VALUES (?1, ?2, ?3)",
+            params![platform, id, now],
+        )?;
+        // Only the last day counts; keep two.
+        tx.execute(
+            "DELETE FROM follow_ups_fired WHERE fired_at < ?1",
+            params![now - 2 * 86_400],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Runs one statement with one parameter, for tests that plant bad rows.
+    #[cfg(test)]
+    pub fn raw_execute(&self, sql: &str, value: &str) {
+        self.lock().unwrap().execute(sql, params![value]).unwrap();
     }
 
     fn lock(&self) -> anyhow::Result<std::sync::MutexGuard<'_, Connection>> {
@@ -231,7 +467,7 @@ impl Store {
 }
 
 /// The newest schema this build reads and writes.
-const SCHEMA_VERSION: u32 = 2;
+const SCHEMA_VERSION: u32 = 3;
 
 fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
     let tx = connection.transaction()?;
@@ -264,6 +500,25 @@ fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
         ); PRAGMA user_version = 2;",
         )
         .context("migrating state schema to version 2")?;
+    }
+    if version < 3 {
+        tx.execute_batch(
+            "CREATE TABLE follow_ups (
+            platform TEXT NOT NULL, conversation_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL, route_channel_id TEXT NOT NULL,
+            due_at INTEGER NOT NULL, note TEXT NOT NULL,
+            executor TEXT NOT NULL, reference TEXT NOT NULL, project TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(platform, conversation_id)
+        );
+        CREATE TABLE follow_ups_fired (
+            platform TEXT NOT NULL, conversation_id TEXT NOT NULL, fired_at INTEGER NOT NULL
+        );
+        CREATE INDEX follow_ups_fired_by_conversation
+            ON follow_ups_fired(platform, conversation_id, fired_at);
+        PRAGMA user_version = 3;",
+        )
+        .context("migrating state schema to version 3")?;
     }
     tx.commit()?;
     Ok(())
@@ -415,6 +670,9 @@ mod tests {
         );
         store.register_channel("discord", &registration()).unwrap();
         store.set_pending("discord", 42).unwrap();
+        store
+            .set_follow_up("discord", &follow_up("thread:example-1", P))
+            .unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
         let version: u32 = store
@@ -422,7 +680,7 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(
             store.conversation("discord", "123", P.as_ref()).unwrap(),
             Some(run())
@@ -432,6 +690,7 @@ mod tests {
             vec![registration()]
         );
         assert!(store.is_pending("discord", 42).unwrap());
+        assert!(store.follow_up("discord", "123").unwrap().is_some());
         // A row from version 1 has no project and is accepted for any.
         assert_eq!(
             store
@@ -463,11 +722,153 @@ mod tests {
         );
     }
 
+    fn follow_up(reference: &str, project: &str) -> FollowUp {
+        FollowUp {
+            conversation_id: "123".into(),
+            channel_id: 123,
+            route_channel_id: 100,
+            due_at: 7200,
+            note: "check the deploy".into(),
+            run: Conversation {
+                executor: ExecutorKind::T3,
+                reference: reference.into(),
+            },
+            project: project.into(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn a_follow_up_is_replaced_cleared_by_new_and_dropped_when_the_run_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let pending = |store: &Store| store.follow_up("discord", "123").unwrap();
+        store
+            .set_conversation("discord", "123", &run(), P.as_ref())
+            .unwrap();
+        store
+            .set_follow_up("discord", &follow_up("thread:example-1", P))
+            .unwrap();
+        let newer = FollowUp {
+            note: "newer".into(),
+            ..follow_up("thread:example-1", P)
+        };
+        store.set_follow_up("discord", &newer).unwrap();
+        assert_eq!(pending(&store), Some(newer.clone()));
+        assert_eq!(store.follow_ups("slack").unwrap().len(), 0);
+        // The same run stored again keeps it.
+        store
+            .set_conversation("discord", "123", &run(), P.as_ref())
+            .unwrap();
+        assert_eq!(pending(&store), Some(newer.clone()));
+        // `new` clears it with the conversation.
+        store.clear_conversation("discord", "123").unwrap();
+        assert_eq!(pending(&store), None);
+        // Another reference, executor or project drops it.
+        for other in [
+            Conversation {
+                reference: "thread:example-2".into(),
+                ..run()
+            },
+            Conversation {
+                executor: ExecutorKind::Claude,
+                ..run()
+            },
+        ] {
+            store.set_follow_up("discord", &newer).unwrap();
+            store
+                .set_conversation("discord", "123", &other, P.as_ref())
+                .unwrap();
+            assert_eq!(pending(&store), None);
+        }
+        store.set_follow_up("discord", &newer).unwrap();
+        store
+            .set_conversation("discord", "123", &run(), "/projects/other".as_ref())
+            .unwrap();
+        assert_eq!(pending(&store), None);
+        assert!(store.clear_follow_up("discord", "123").is_ok());
+    }
+
+    #[test]
+    fn firing_takes_the_follow_up_and_counts_over_a_rolling_day() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .set_follow_up("discord", &follow_up("thread:example-1", P))
+            .unwrap();
+        store.mark_fired("discord", "123", 1000).unwrap();
+        assert_eq!(store.follow_up("discord", "123").unwrap(), None);
+        store.mark_fired("discord", "123", 5000).unwrap();
+        assert_eq!(store.fired_since("discord", "123", 0).unwrap(), 2);
+        assert_eq!(store.fired_since("discord", "123", 1000).unwrap(), 1);
+        assert_eq!(store.fired_since("discord", "124", 0).unwrap(), 0);
+        // Entries older than two days are pruned on the next firing.
+        store
+            .mark_fired("discord", "124", 1000 + 3 * 86_400)
+            .unwrap();
+        assert_eq!(store.fired_since("discord", "123", 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn version_2_database_migrates_in_place_and_keeps_its_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.db");
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE conversations (
+                    platform TEXT NOT NULL, conversation_id TEXT NOT NULL,
+                    executor TEXT NOT NULL, reference TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                    project TEXT,
+                    PRIMARY KEY(platform, conversation_id)
+                );
+                CREATE TABLE registered_channels (
+                    platform TEXT NOT NULL, channel_id TEXT NOT NULL,
+                    project TEXT NOT NULL, executor TEXT NOT NULL, worktree TEXT,
+                    created_at INTEGER NOT NULL,
+                    PRIMARY KEY(platform, channel_id)
+                );
+                CREATE TABLE pending_registrations (
+                    platform TEXT NOT NULL, channel_id TEXT NOT NULL, asked_at INTEGER NOT NULL,
+                    PRIMARY KEY(platform, channel_id)
+                ); PRAGMA user_version = 2;
+                INSERT INTO conversations VALUES ('discord', '123', 't3', 'thread:example-1', 0, '/projects/example');
+                INSERT INTO registered_channels VALUES ('discord', '123456789012345678', '/projects/example-project', 't3', 'main', 0);
+                INSERT INTO pending_registrations VALUES ('discord', '42', 0);",
+                )
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        store
+            .set_follow_up("discord", &follow_up("thread:example-1", P))
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let version: u32 = store
+            .lock()
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 3);
+        assert_eq!(
+            store.conversation("discord", "123", P.as_ref()).unwrap(),
+            Some(run())
+        );
+        assert_eq!(
+            store.registrations("discord").unwrap(),
+            vec![registration()]
+        );
+        assert!(store.is_pending("discord", 42).unwrap());
+        assert_eq!(
+            store.follow_up("discord", "123").unwrap(),
+            Some(follow_up("thread:example-1", P))
+        );
+    }
+
     #[test]
     fn refuses_a_newer_schema() {
         let connection = Connection::open_in_memory().unwrap();
         connection
-            .execute_batch("PRAGMA user_version = 3;")
+            .execute_batch("PRAGMA user_version = 4;")
             .unwrap();
         assert!(Store::from_connection(connection).is_err());
     }

@@ -38,6 +38,9 @@ pub struct Config {
     /// Sentry projects to poll for new issues.
     #[serde(default)]
     pub sentry: SentryConfig,
+    /// Follow-ups the agent schedules for itself; see `followup.rs`.
+    #[serde(default)]
+    pub follow_ups: crate::followup::FollowUpsConfig,
 }
 
 #[derive(Debug, Deserialize)]
