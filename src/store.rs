@@ -367,6 +367,140 @@ impl Store {
         Ok(())
     }
 
+    /// Records events of one watch as seen at `first_seen` (unix ms); an event
+    /// already recorded keeps its first time.
+    pub fn record_seen(
+        &self,
+        source: &str,
+        watch: &str,
+        event_ids: &[String],
+        first_seen: i64,
+    ) -> anyhow::Result<()> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        for id in event_ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO event_seen (source, watch, event_id, first_seen)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![source, watch, id, first_seen],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The events of one watch first seen at or after `since` (unix ms).
+    pub fn seen_since(
+        &self,
+        source: &str,
+        watch: &str,
+        since: i64,
+    ) -> anyhow::Result<Vec<(String, i64)>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT event_id, first_seen FROM event_seen
+             WHERE source = ?1 AND watch = ?2 AND first_seen >= ?3",
+        )?;
+        let rows = statement.query_map(params![source, watch, since], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Records one run of a watch starting at `at` (unix ms): its event as
+    /// seen and its charge, in one transaction.
+    pub fn record_start(
+        &self,
+        source: &str,
+        watch: &str,
+        event_id: &str,
+        at: i64,
+    ) -> anyhow::Result<()> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO event_seen (source, watch, event_id, first_seen)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![source, watch, event_id, at],
+        )?;
+        tx.execute(
+            "INSERT INTO event_charges (source, watch, charged_at) VALUES (?1, ?2, ?3)",
+            params![source, watch, at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Records one run started by a watch at `at` (unix ms).
+    #[cfg(test)]
+    pub fn record_charge(&self, source: &str, watch: &str, at: i64) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO event_charges (source, watch, charged_at) VALUES (?1, ?2, ?3)",
+            params![source, watch, at],
+        )?;
+        Ok(())
+    }
+
+    /// The runs one watch started after `since` (unix ms), oldest first.
+    pub fn charges_since(&self, source: &str, watch: &str, since: i64) -> anyhow::Result<Vec<i64>> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT charged_at FROM event_charges
+             WHERE source = ?1 AND watch = ?2 AND charged_at > ?3 ORDER BY charged_at",
+        )?;
+        let rows = statement.query_map(params![source, watch, since], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The time (unix ms) up to which one watch has looked, if it ever polled.
+    pub fn cutoff(&self, source: &str, watch: &str) -> anyhow::Result<Option<i64>> {
+        Ok(self
+            .lock()?
+            .query_row(
+                "SELECT cutoff FROM event_cutoffs WHERE source = ?1 AND watch = ?2",
+                params![source, watch],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_cutoff(&self, source: &str, watch: &str, cutoff: i64) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO event_cutoffs (source, watch, cutoff) VALUES (?1, ?2, ?3)
+             ON CONFLICT(source, watch) DO UPDATE SET cutoff = excluded.cutoff",
+            params![source, watch, cutoff],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes seen events first seen before `seen_before` and charges made
+    /// at or before `charges_before` (unix ms), for every watch; returns the
+    /// number of rows deleted.
+    pub fn delete_event_state_before(
+        &self,
+        seen_before: i64,
+        charges_before: i64,
+    ) -> anyhow::Result<usize> {
+        let mut connection = self.lock()?;
+        let tx = connection.transaction()?;
+        let seen = tx.execute(
+            "DELETE FROM event_seen WHERE first_seen < ?1",
+            params![seen_before],
+        )?;
+        let charges = tx.execute(
+            "DELETE FROM event_charges WHERE charged_at <= ?1",
+            params![charges_before],
+        )?;
+        tx.commit()?;
+        Ok(seen + charges)
+    }
+
+    /// Runs a batch of statements, for tests that break the schema.
+    #[cfg(test)]
+    pub fn raw_batch(&self, sql: &str) {
+        self.lock().unwrap().execute_batch(sql).unwrap();
+    }
+
     /// Runs one statement with one parameter, for tests that plant bad rows.
     #[cfg(test)]
     pub fn raw_execute(&self, sql: &str, value: &str) {
@@ -467,7 +601,7 @@ impl Store {
 }
 
 /// The newest schema this build reads and writes.
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
 fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
     let tx = connection.transaction()?;
@@ -519,6 +653,28 @@ fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
         PRAGMA user_version = 3;",
         )
         .context("migrating state schema to version 3")?;
+    }
+    if version < 4 {
+        // Event-source state (`poll::WatchStore`). Times are unix milliseconds;
+        // `watch` is built from validated config values only.
+        tx.execute_batch(
+            "CREATE TABLE event_seen (
+            source TEXT NOT NULL, watch TEXT NOT NULL, event_id TEXT NOT NULL,
+            first_seen INTEGER NOT NULL,
+            PRIMARY KEY(source, watch, event_id)
+        );
+        CREATE INDEX event_seen_by_time ON event_seen(first_seen);
+        CREATE TABLE event_charges (
+            source TEXT NOT NULL, watch TEXT NOT NULL, charged_at INTEGER NOT NULL
+        );
+        CREATE INDEX event_charges_by_watch ON event_charges(source, watch, charged_at);
+        CREATE TABLE event_cutoffs (
+            source TEXT NOT NULL, watch TEXT NOT NULL, cutoff INTEGER NOT NULL,
+            PRIMARY KEY(source, watch)
+        );
+        PRAGMA user_version = 4;",
+        )
+        .context("migrating state schema to version 4")?;
     }
     tx.commit()?;
     Ok(())
@@ -680,7 +836,8 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
+        check_event_state_round_trip(&path);
         assert_eq!(
             store.conversation("discord", "123", P.as_ref()).unwrap(),
             Some(run())
@@ -848,7 +1005,8 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, 4);
+        check_event_state_round_trip(&path);
         assert_eq!(
             store.conversation("discord", "123", P.as_ref()).unwrap(),
             Some(run())
@@ -864,11 +1022,98 @@ mod tests {
         );
     }
 
+    /// Writes event-source state, reopens the file and reads it back.
+    fn check_event_state_round_trip(path: &Path) {
+        let store = Store::open(path).unwrap();
+        store
+            .record_seen(
+                "github",
+                "owner/name",
+                &["ci:1".into(), "issue:2".into()],
+                1_000,
+            )
+            .unwrap();
+        store
+            .record_seen("github", "owner/name", &["ci:1".into()], 5_000)
+            .unwrap();
+        store
+            .record_seen("sentry", "o/p/", &["7".into()], 2_000)
+            .unwrap();
+        store.record_charge("github", "owner/name", 3_000).unwrap();
+        store.set_cutoff("github", "owner/name", 4_000).unwrap();
+        store.set_cutoff("github", "owner/name", 6_000).unwrap();
+        drop(store);
+        let store = Store::open(path).unwrap();
+        let mut seen = store.seen_since("github", "owner/name", 0).unwrap();
+        seen.sort();
+        // The first time an event was seen is kept.
+        assert_eq!(
+            seen,
+            vec![("ci:1".into(), 1_000), ("issue:2".into(), 1_000)]
+        );
+        assert_eq!(store.seen_since("sentry", "o/p/", 0).unwrap().len(), 1);
+        assert_eq!(
+            store.charges_since("github", "owner/name", 0).unwrap(),
+            vec![3_000]
+        );
+        assert!(
+            store
+                .charges_since("github", "other/repo", 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.cutoff("github", "owner/name").unwrap(), Some(6_000));
+        assert_eq!(store.cutoff("sentry", "o/p/").unwrap(), None);
+    }
+
+    #[test]
+    fn version_3_database_migrates_in_place_and_keeps_its_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("state.db");
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .set_follow_up("discord", &follow_up("thread:example-1", P))
+                .unwrap();
+            // Roll the file back to exactly what version 3 created.
+            store.raw_batch(
+                "DROP TABLE event_seen; DROP TABLE event_charges; DROP TABLE event_cutoffs;
+                 PRAGMA user_version = 3;",
+            );
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.follow_up("discord", "123").unwrap(),
+            Some(follow_up("thread:example-1", P))
+        );
+        drop(store);
+        check_event_state_round_trip(&path);
+    }
+
+    #[test]
+    fn deletes_event_state_older_than_the_given_times() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .record_seen("github", "w", &["old".into()], 100)
+            .unwrap();
+        store
+            .record_seen("github", "w", &["new".into()], 200)
+            .unwrap();
+        store.record_charge("github", "w", 100).unwrap();
+        store.record_charge("github", "w", 200).unwrap();
+        assert_eq!(store.delete_event_state_before(200, 100).unwrap(), 2);
+        assert_eq!(
+            store.seen_since("github", "w", 0).unwrap(),
+            vec![("new".into(), 200)]
+        );
+        assert_eq!(store.charges_since("github", "w", 0).unwrap(), vec![200]);
+    }
+
     #[test]
     fn refuses_a_newer_schema() {
         let connection = Connection::open_in_memory().unwrap();
         connection
-            .execute_batch("PRAGMA user_version = 4;")
+            .execute_batch("PRAGMA user_version = 5;")
             .unwrap();
         assert!(Store::from_connection(connection).is_err());
     }

@@ -26,9 +26,11 @@ use tokio::task::JoinSet;
 use crate::config::{ChannelRoute, Config};
 use crate::executor::{self, Executor, Executors, Job};
 use crate::poll::{
-    self, PollHealth, RunBudget, UntrustedBlock, cap_head, clean_link, sanitize_header_field,
+    self, PollHealth, UntrustedBlock, WatchState, WatchStore, cap_head, clean_link,
+    sanitize_header_field,
 };
 use crate::source::{self, Outcome, ProactiveRunner, SILENCE_SENTINEL, Source};
+use crate::store::Store;
 
 /// Default polling interval in seconds.
 pub const DEFAULT_POLL_SECS: u64 = 120;
@@ -1120,10 +1122,87 @@ impl poll::EventHandler<SentryIssue> for SentryHandler<'_> {
     }
 }
 
+/// The store key of a watch: org, project and environment, all validated
+/// config values, never response text.
+pub fn watch_key(watch: &SentryWatch) -> String {
+    format!(
+        "{}/{}/{}",
+        watch.org,
+        watch.project,
+        watch.environment.as_deref().unwrap_or("")
+    )
+}
+
+/// One poll of one watch at the clock's time: selects the new issues, stores
+/// them as seen with the cutoff, and starts their runs under the cap. A
+/// failed poll is reported through `health`; only a missing route or
+/// executor (`resolve`) is an error.
+#[allow(clippy::too_many_arguments)]
+pub async fn poll_and_act<'a>(
+    client: &SentryClient,
+    watch: &SentryWatch,
+    state: &mut WatchState<u64>,
+    health: &mut PollHealth,
+    now: &(dyn Fn() -> DateTime<Utc> + Sync),
+    resolve: impl FnOnce() -> anyhow::Result<(&'a ChannelRoute, &'a dyn Executor)>,
+    poster: &dyn poll::Poster,
+) -> anyhow::Result<()> {
+    let label = format!("sentry {}", watch.name());
+    let polled_at = now();
+    let since = state.since(polled_at);
+    match poll_watch(client, watch, since, state.seen.keys_mut()).await {
+        Ok(issues) => {
+            health.on_success();
+            let keys: Vec<u64> = issues.iter().map(|issue| issue.id).collect();
+            state.after_poll(&keys, polled_at).await;
+            if issues.is_empty() {
+                state.finish_poll(polled_at).await;
+                return Ok(());
+            }
+            let (route, executor) =
+                resolve().with_context(|| format!("sentry watch for {}", watch.name()))?;
+            let handler = SentryHandler {
+                client,
+                watch,
+                route,
+                executor,
+            };
+            let store = state.store().cloned();
+            poll::act_on_events_at(
+                issues,
+                &mut state.budget,
+                store.as_ref(),
+                &|issue: &SentryIssue| issue.id.to_string(),
+                now,
+                watch.max_runs_per_hour,
+                &handler,
+                poster,
+                watch.channel_id,
+                &label,
+            )
+            .await;
+            state.finish_poll(polled_at).await;
+        }
+        Err(err) => {
+            poll::report_poll_failure(
+                health,
+                poster,
+                watch.channel_id,
+                &label,
+                &format!("Sentry polling for `{}`", watch.name()),
+                &err,
+            )
+            .await;
+        }
+    }
+    Ok(())
+}
+
 /// The source that polls every `[[sentry.watch]]` entry.
 pub struct SentrySource {
     proactive: Arc<ProactiveRunner>,
     client: Arc<SentryClient>,
+    store: Arc<Store>,
 }
 
 impl SentrySource {
@@ -1132,73 +1211,53 @@ impl SentrySource {
         sentry_token: String,
         config: Arc<Config>,
         executors: Arc<Executors>,
+        store: Arc<Store>,
     ) -> anyhow::Result<Self> {
         let client = Arc::new(client_for(&config, sentry_token)?);
         Ok(Self {
             proactive: Arc::new(ProactiveRunner::new(discord_token, config, executors)),
             client,
+            store,
         })
     }
 
     async fn follow_watch(
         proactive: Arc<ProactiveRunner>,
         client: Arc<SentryClient>,
+        store: Arc<Store>,
         watch: SentryWatch,
     ) -> anyhow::Result<()> {
-        let started_at = Utc::now();
-        let mut seen = HashSet::new();
-        let mut health = PollHealth::default();
-        let mut budget = RunBudget::new(watch.max_runs_per_hour);
-        let interval = Duration::from_secs(watch.poll_secs);
         let label = format!("sentry {}", watch.name());
+        let store = WatchStore::new(store, "sentry", watch_key(&watch), label.clone());
+        let mut state = WatchState::start(Some(store), watch.max_runs_per_hour, Utc::now()).await;
+        let mut health = PollHealth::default();
+        let interval = Duration::from_secs(watch.poll_secs);
 
         eprintln!(
-            "{label}: polling every {}s for new issues at level {} or above (cap {} runs/hour)",
+            "{label}: polling every {}s for new issues at level {} or above (cap {} runs/hour), \
+             issues since {}",
             watch.poll_secs,
             watch.min_level.as_str(),
-            watch.max_runs_per_hour
+            watch.max_runs_per_hour,
+            state.since(Utc::now()).to_rfc3339()
         );
 
         loop {
             tokio::time::sleep(interval).await;
-            match poll_watch(&client, &watch, started_at, &mut seen).await {
-                Ok(issues) => {
-                    health.on_success();
-                    if issues.is_empty() {
-                        continue;
-                    }
-                    let (route, executor) = proactive
+            poll_and_act(
+                &client,
+                &watch,
+                &mut state,
+                &mut health,
+                &Utc::now,
+                || {
+                    proactive
                         .route_and_executor(watch.channel_id)
-                        .with_context(|| format!("sentry watch for {}", watch.name()))?;
-                    let handler = SentryHandler {
-                        client: &client,
-                        watch: &watch,
-                        route,
-                        executor: executor.as_ref(),
-                    };
-                    poll::act_on_events(
-                        issues,
-                        &mut budget,
-                        watch.max_runs_per_hour,
-                        &handler,
-                        proactive.as_ref(),
-                        watch.channel_id,
-                        &label,
-                    )
-                    .await;
-                }
-                Err(err) => {
-                    poll::report_poll_failure(
-                        &mut health,
-                        proactive.as_ref(),
-                        watch.channel_id,
-                        &label,
-                        &format!("Sentry polling for `{}`", watch.name()),
-                        &err,
-                    )
-                    .await;
-                }
-            }
+                        .map(|(route, executor)| (route, executor.as_ref()))
+                },
+                proactive.as_ref(),
+            )
+            .await?;
         }
     }
 }
@@ -1214,7 +1273,8 @@ impl Source for SentrySource {
         for watch in self.proactive.config.sentry.watch.clone() {
             let proactive = self.proactive.clone();
             let client = self.client.clone();
-            loops.spawn(async move { Self::follow_watch(proactive, client, watch).await });
+            let store = self.store.clone();
+            loops.spawn(async move { Self::follow_watch(proactive, client, store, watch).await });
         }
         match loops.join_next().await {
             Some(ended) => ended.context("a sentry watch loop crashed")?,
@@ -1239,11 +1299,16 @@ pub async fn poll_once(config: &Config, token: String) -> anyhow::Result<()> {
         println!("No [[sentry.watch]] entries configured.");
         return Ok(());
     }
-    let since = Utc::now() - TimeDelta::hours(24);
     let client = client_for(config, token)?;
+    poll_once_with(config, &client).await
+}
+
+/// [`poll_once`] with the client given. It never opens the state store.
+async fn poll_once_with(config: &Config, client: &SentryClient) -> anyhow::Result<()> {
+    let since = Utc::now() - TimeDelta::hours(24);
     for watch in &config.sentry.watch {
         let mut seen = HashSet::new();
-        let issues = poll_watch(&client, watch, since, &mut seen)
+        let issues = poll_watch(client, watch, since, &mut seen)
             .await
             .with_context(|| format!("polling {}", watch.name()))?;
         println!(
@@ -2137,5 +2202,105 @@ mod tests {
         assert_eq!(outcome, Outcome::Silent);
         let jobs = executor.jobs.into_inner().unwrap();
         assert!(jobs[0].prompt.contains("(latest event unavailable)"));
+    }
+
+    // --- State across restarts -------------------------------------------
+
+    fn issues_json(issues: &[(u64, DateTime<Utc>)]) -> String {
+        let items: Vec<String> = issues
+            .iter()
+            .map(|(id, at)| {
+                format!(
+                    r#"{{"id": "{id}", "shortId": "EXAMPLE-PROJECT-{id}", "title": "Error {id}", "culprit": "app/x.ts", "level": "error", "count": "1", "userCount": 1, "firstSeen": "{}", "permalink": "https://example-org.sentry.io/issues/{id}/"}}"#,
+                    at.to_rfc3339()
+                )
+            })
+            .collect();
+        format!("[{}]", items.join(","))
+    }
+
+    async fn start_watch(dir: &tempfile::TempDir, now: DateTime<Utc>) -> WatchState<u64> {
+        let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+        let store = WatchStore::new(store, "sentry", watch_key(&watch()), "test".into());
+        WatchState::start(Some(store), 5, now).await
+    }
+
+    /// One poll at `now`; returns the titles of the jobs started.
+    async fn poll_at(
+        state: &mut WatchState<u64>,
+        issues: &[(u64, DateTime<Utc>)],
+        now: DateTime<Utc>,
+    ) -> Vec<String> {
+        let mut responses = vec![(ORG_ISSUES_PATH, ok(&issues_json(issues)))];
+        let event_paths: Vec<String> = issues
+            .iter()
+            .map(|(id, _)| format!("/api/0/organizations/example-org/issues/{id}/events/latest/"))
+            .collect();
+        for path in &event_paths {
+            responses.push((path.as_str(), ok(EVENT_FIXTURE)));
+        }
+        let client = SentryClient::new(FakeTransport::new(responses), base());
+        let executor = RecordingExecutor {
+            reply: "Looked at it.".into(),
+            jobs: Mutex::new(Vec::new()),
+        };
+        let route = route();
+        let poster = crate::poll::tests::RecordingPoster::default();
+        poll_and_act(
+            &client,
+            &watch(),
+            state,
+            &mut PollHealth::default(),
+            &|| now,
+            || Ok((&route, &executor as &dyn Executor)),
+            &poster,
+        )
+        .await
+        .unwrap();
+        executor
+            .jobs
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|j| j.title)
+            .collect()
+    }
+
+    #[test]
+    fn the_watch_key_comes_from_config_values() {
+        let mut w = watch();
+        assert_eq!(watch_key(&w), "example-org/example-project/");
+        w.environment = Some("production".into());
+        assert_eq!(watch_key(&w), "example-org/example-project/production");
+    }
+
+    #[tokio::test]
+    async fn an_issue_seen_before_a_restart_does_not_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let at = |minutes| t0 + TimeDelta::minutes(minutes);
+        let mut state = start_watch(&dir, t0).await;
+        assert_eq!(poll_at(&mut state, &[(4501, at(2))], at(5)).await.len(), 1);
+        drop(state);
+        let mut state = start_watch(&dir, at(60)).await;
+        let ran = poll_at(&mut state, &[(4501, at(2)), (4502, at(30))], at(61)).await;
+        assert_eq!(ran.len(), 1);
+        assert!(ran[0].contains("4502"), "{ran:?}");
+    }
+
+    #[tokio::test]
+    async fn poll_sentry_once_writes_no_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config =
+            toml::from_str("prompt_template = \"{task}\"\n[discord]\nallowed_user_ids = [1]")
+                .unwrap();
+        config.state_path = dir.path().join("state/state.db");
+        config.sentry.watch = vec![watch()];
+        let client = SentryClient::new(
+            FakeTransport::new(vec![(ORG_ISSUES_PATH, ok("[]"))]),
+            base(),
+        );
+        poll_once_with(&config, &client).await.unwrap();
+        assert!(!dir.path().join("state").exists());
     }
 }

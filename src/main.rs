@@ -127,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("warning: discord.allowed_user_ids is empty, so the bot will ignore everyone");
     }
 
+    let store = Arc::new(store::Store::open(&config.state_path)?);
     let mut sources: Vec<Box<dyn Source>> = Vec::new();
     if !config.schedules.is_empty() {
         sources.push(Box::new(ScheduleSource::new(
@@ -140,6 +141,7 @@ async fn main() -> anyhow::Result<()> {
             &token,
             config.clone(),
             executors.clone(),
+            store.clone(),
         )));
     }
     if let Some(sentry_token) = sentry_token {
@@ -148,9 +150,9 @@ async fn main() -> anyhow::Result<()> {
             sentry_token,
             config.clone(),
             executors.clone(),
+            store.clone(),
         )?));
     }
-    let store = Arc::new(store::Store::open(&config.state_path)?);
     // Shared so a follow-up never runs beside a user's run in its conversation.
     let locks = Arc::new(discord::ConversationLocks::default());
     if config.follow_ups.enabled {

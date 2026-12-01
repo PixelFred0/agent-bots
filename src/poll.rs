@@ -1,22 +1,48 @@
 //! Shared pieces of the polling event sources (GitHub, Sentry): the
 //! after-start/seen-once selection, the rolling-hour run budget, the
-//! poll-health notice, header cleaning, the untrusted data block, and the loop
-//! body that starts each event's run and posts the result.
+//! poll-health notice, header cleaning, the untrusted data block, the loop
+//! body that starts each event's run and posts the result, and the state a
+//! watch keeps in the store across restarts ([`WatchState`]).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::discord;
 use crate::source::{Outcome, ProactiveRunner};
+use crate::store::Store;
 
 /// How long consecutive poll failures must persist before one notice is posted.
 pub const FAILURE_NOTICE_AFTER: TimeDelta = TimeDelta::minutes(30);
 
 /// Maximum skipped events listed in a single rate-limit notice.
 pub const MAX_SKIPPED_LINKS: usize = 10;
+
+/// How far back a watch looks: at startup it resumes from its stored cutoff
+/// but never from further back than this, so a long outage is not replayed in
+/// bulk; while running, events created longer ago than this are ignored.
+pub const CATCH_UP_LIMIT: TimeDelta = TimeDelta::hours(24);
+
+/// A restarted watch looks this far back before its stored cutoff, for
+/// events the provider lists late: one stamped in the cutoff's own second, or
+/// listed a little after its timestamp. Seen events drop what was handled.
+pub const RESUME_OVERLAP: TimeDelta = TimeDelta::minutes(10);
+
+/// Seen events are kept this long after they were first seen: longer than
+/// the window above plus [`RESUME_OVERLAP`] (24h10m), with the rest as margin
+/// for clock skew between this Mac and the provider. Any event older than
+/// that is outside the window anyway.
+pub const SEEN_RETENTION: TimeDelta = TimeDelta::hours(25);
+
+/// Run charges count against the cap for one rolling hour; older ones decide
+/// nothing.
+pub const CHARGE_RETENTION: TimeDelta = TimeDelta::hours(1);
+
+/// How often a running watch deletes state older than the above.
+pub const CLEANUP_EVERY: TimeDelta = TimeDelta::hours(1);
 
 /// Selects items created strictly after `started_at` that pass `keep` and
 /// have not been seen yet, oldest first, and marks them seen.
@@ -75,6 +101,7 @@ pub struct RunBudget {
 }
 
 impl RunBudget {
+    #[cfg(test)]
     pub fn new(max_per_hour: usize) -> Self {
         Self {
             max_per_hour,
@@ -93,6 +120,28 @@ impl RunBudget {
         }
     }
 
+    /// A budget holding the runs already charged (loaded from the store),
+    /// without those that are more than an hour old at `now`.
+    pub fn from_charges(
+        max_per_hour: usize,
+        mut charges: Vec<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        charges.sort();
+        let mut budget = Self {
+            max_per_hour,
+            timestamps: charges.into(),
+        };
+        budget.prune(now);
+        budget
+    }
+
+    /// The runs charged within the hour before `now`.
+    pub fn charges(&mut self, now: DateTime<Utc>) -> usize {
+        self.prune(now);
+        self.timestamps.len()
+    }
+
     /// Consumes one slot if the rolling-hour cap has room, returning `true`.
     pub fn try_acquire(&mut self, now: DateTime<Utc>) -> bool {
         self.prune(now);
@@ -102,6 +151,79 @@ impl RunBudget {
         } else {
             false
         }
+    }
+}
+
+/// The events a watch has already selected, with the time each was first
+/// seen so old ones can be forgotten. Pure: the caller persists.
+#[derive(Debug)]
+pub struct SeenEvents<K> {
+    keys: HashSet<K>,
+    first_seen: HashMap<K, DateTime<Utc>>,
+}
+
+impl<K: Hash + Eq + Clone> Default for SeenEvents<K> {
+    fn default() -> Self {
+        Self {
+            keys: HashSet::new(),
+            first_seen: HashMap::new(),
+        }
+    }
+}
+
+impl<K: Hash + Eq + Clone> SeenEvents<K> {
+    /// Rebuilds the set from stored `(key, first seen)` rows.
+    pub fn from_rows(rows: impl IntoIterator<Item = (K, DateTime<Utc>)>) -> Self {
+        let mut seen = Self::default();
+        for (key, at) in rows {
+            seen.keys.insert(key.clone());
+            seen.first_seen.entry(key).or_insert(at);
+        }
+        seen
+    }
+
+    /// The set the selection functions read and add to ([`select_new`]).
+    pub fn keys_mut(&mut self) -> &mut HashSet<K> {
+        &mut self.keys
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Notes `now` as the first-seen time of keys just selected.
+    pub fn record(&mut self, keys: &[K], now: DateTime<Utc>) {
+        for key in keys {
+            self.keys.insert(key.clone());
+            self.first_seen.entry(key.clone()).or_insert(now);
+        }
+    }
+
+    /// Forgets keys first seen before `before`; returns how many.
+    pub fn forget_before(&mut self, before: DateTime<Utc>) -> usize {
+        let old: Vec<K> = self
+            .first_seen
+            .iter()
+            .filter(|(_, at)| **at < before)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &old {
+            self.first_seen.remove(key);
+            self.keys.remove(key);
+        }
+        old.len()
+    }
+}
+
+/// Where a watch starts looking at startup: [`RESUME_OVERLAP`] before its
+/// stored cutoff, but not from further back than [`CATCH_UP_LIMIT`]; a watch
+/// without one (first start, or a store that could not be read) starts from
+/// `now`.
+pub fn resume_from(stored_cutoff: Option<DateTime<Utc>>, now: DateTime<Utc>) -> DateTime<Utc> {
+    match stored_cutoff {
+        Some(cutoff) => (cutoff - RESUME_OVERLAP).clamp(now - CATCH_UP_LIMIT, now),
+        None => now,
     }
 }
 
@@ -239,6 +361,7 @@ pub trait EventHandler<E: Sync>: Sync {
 /// Starts one run per event (charging `budget` at the moment each run
 /// starts), posts each result unless it is silent, and posts one notice for
 /// the events the cap skipped.
+#[cfg(test)]
 pub async fn act_on_events<E: Send + Sync>(
     events: Vec<E>,
     budget: &mut RunBudget,
@@ -248,14 +371,50 @@ pub async fn act_on_events<E: Send + Sync>(
     channel_id: u64,
     label: &str,
 ) {
-    let (to_run, mut skipped) = partition_by_budget(events, budget, Utc::now());
+    act_on_events_at(
+        events,
+        budget,
+        None,
+        &|_| String::new(),
+        &Utc::now,
+        max_runs_per_hour,
+        handler,
+        poster,
+        channel_id,
+        label,
+    )
+    .await;
+}
+
+/// [`act_on_events`] with the clock given and, when there is a `store`, each
+/// event written to it as seen (by `stored_key`): together with its charge at
+/// the moment its run starts, and for the skipped ones once their notice is
+/// posted. A crash part-way leaves the events not yet started unseen.
+#[allow(clippy::too_many_arguments)]
+pub async fn act_on_events_at<E: Send + Sync>(
+    events: Vec<E>,
+    budget: &mut RunBudget,
+    store: Option<&WatchStore>,
+    stored_key: &(dyn Fn(&E) -> String + Sync),
+    now: &(dyn Fn() -> DateTime<Utc> + Sync),
+    max_runs_per_hour: usize,
+    handler: &dyn EventHandler<E>,
+    poster: &dyn Poster,
+    channel_id: u64,
+    label: &str,
+) {
+    let (to_run, mut skipped) = partition_by_budget(events, budget, now());
     for event in to_run {
         // Re-check and charge the rolling-hour budget at the moment each run
         // actually starts, so earlier runs' durations do not let more than
         // max_runs_per_hour starts fall into a single rolling hour.
-        if !budget.try_acquire(Utc::now()) {
+        let started = now();
+        if !budget.try_acquire(started) {
             skipped.push(event);
             continue;
+        }
+        if let Some(store) = store {
+            store.record_start(stored_key(&event), started).await;
         }
         eprintln!("{label}: acting on {}", handler.describe(&event));
         match handler.triage(&event).await {
@@ -272,6 +431,10 @@ pub async fn act_on_events<E: Send + Sync>(
         );
         let notice = handler.skipped_notice(&skipped);
         poster.post(channel_id, label, &notice).await;
+        if let Some(store) = store {
+            let ids = skipped.iter().map(stored_key).collect();
+            store.record_seen_ids(ids, now()).await;
+        }
     }
 }
 
@@ -293,6 +456,234 @@ pub async fn report_poll_failure(
             discord::neutralize_footers(&err.to_string())
         );
         poster.post(channel_id, label, &notice).await;
+    }
+}
+
+/// How an event key is written to and read back from the store.
+pub trait StoredKey: Sized {
+    fn to_stored(&self) -> String;
+    fn from_stored(text: &str) -> Option<Self>;
+}
+
+impl StoredKey for u64 {
+    fn to_stored(&self) -> String {
+        self.to_string()
+    }
+    fn from_stored(text: &str) -> Option<Self> {
+        text.parse().ok()
+    }
+}
+
+fn millis(at: DateTime<Utc>) -> i64 {
+    at.timestamp_millis()
+}
+
+fn from_millis(ms: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(ms)
+}
+
+/// One watch's rows in the store. Every call runs on a blocking worker, and a
+/// failure is logged, never returned: the in-memory state stays the working
+/// copy and the source keeps going.
+#[derive(Clone)]
+pub struct WatchStore {
+    store: Arc<Store>,
+    source: &'static str,
+    /// Built from validated config values only.
+    watch: String,
+    label: String,
+}
+
+impl WatchStore {
+    pub fn new(store: Arc<Store>, source: &'static str, watch: String, label: String) -> Self {
+        Self {
+            store,
+            source,
+            watch,
+            label,
+        }
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        what: &str,
+        work: impl FnOnce(&Store, &'static str, &str) -> anyhow::Result<T> + Send + 'static,
+    ) -> Option<T> {
+        let store = self.store.clone();
+        let (source, watch) = (self.source, self.watch.clone());
+        let result = tokio::task::spawn_blocking(move || work(&store, source, &watch))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        match result {
+            Ok(value) => Some(value),
+            Err(err) => {
+                eprintln!(
+                    "{}: could not {what} in the state store: {err:#}",
+                    self.label
+                );
+                None
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn record_seen<K: StoredKey>(&self, keys: &[K], at: DateTime<Utc>) {
+        self.record_seen_ids(keys.iter().map(StoredKey::to_stored).collect(), at)
+            .await;
+    }
+
+    pub async fn record_seen_ids(&self, ids: Vec<String>, at: DateTime<Utc>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.blocking("record seen events", move |s, source, watch| {
+            s.record_seen(source, watch, &ids, millis(at))
+        })
+        .await;
+    }
+
+    #[cfg(test)]
+    pub async fn record_charge(&self, at: DateTime<Utc>) {
+        self.blocking("record a run", move |s, source, watch| {
+            s.record_charge(source, watch, millis(at))
+        })
+        .await;
+    }
+
+    /// One run starting at `at`: its event is seen and its charge counts.
+    pub async fn record_start(&self, id: String, at: DateTime<Utc>) {
+        self.blocking("record a run", move |s, source, watch| {
+            s.record_start(source, watch, &id, millis(at))
+        })
+        .await;
+    }
+
+    pub async fn set_cutoff(&self, at: DateTime<Utc>) {
+        self.blocking("save the cutoff", move |s, source, watch| {
+            s.set_cutoff(source, watch, millis(at))
+        })
+        .await;
+    }
+
+    /// Deletes rows no decision needs any more (for every watch).
+    pub async fn clean_up(&self, now: DateTime<Utc>) {
+        self.blocking("clean up", move |s, _, _| {
+            s.delete_event_state_before(
+                millis(now - SEEN_RETENTION),
+                millis(now - CHARGE_RETENTION),
+            )
+        })
+        .await;
+    }
+
+    /// Seen events, charges of the last hour and the cutoff; `None` when the
+    /// store cannot be read.
+    #[allow(clippy::type_complexity)]
+    async fn load<K: StoredKey + Send + 'static>(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Option<(
+        Vec<(K, DateTime<Utc>)>,
+        Vec<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
+    )> {
+        let label = self.label.clone();
+        self.blocking("load state", move |s, source, watch| {
+            let seen = s
+                .seen_since(source, watch, millis(now - SEEN_RETENTION))?
+                .into_iter()
+                .filter_map(|(id, at)| {
+                    let key = K::from_stored(&id).zip(from_millis(at));
+                    if key.is_none() {
+                        eprintln!("{label}: ignoring an unreadable stored event");
+                    }
+                    key
+                })
+                .collect();
+            let charges = s
+                .charges_since(source, watch, millis(now - CHARGE_RETENTION))?
+                .into_iter()
+                .filter_map(from_millis)
+                .collect();
+            let cutoff = s.cutoff(source, watch)?.and_then(from_millis);
+            Ok((seen, charges, cutoff))
+        })
+        .await
+    }
+}
+
+/// Everything one watch keeps between polls: the seen events, the run budget,
+/// the time it resumed from, and (in the daemon) the store behind them.
+pub struct WatchState<K> {
+    pub seen: SeenEvents<K>,
+    pub budget: RunBudget,
+    resumed_from: DateTime<Utc>,
+    last_cleanup: DateTime<Utc>,
+    store: Option<WatchStore>,
+}
+
+impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
+    /// Loads the watch's stored state (after deleting old rows) or, without
+    /// a store or when it cannot be read, starts empty from `now`.
+    pub async fn start(store: Option<WatchStore>, max_per_hour: usize, now: DateTime<Utc>) -> Self {
+        let loaded = match &store {
+            Some(store) => {
+                store.clean_up(now).await;
+                store.load::<K>(now).await
+            }
+            None => None,
+        };
+        let (seen, charges, cutoff) = loaded.unwrap_or_default();
+        if cutoff.is_none()
+            && let Some(store) = &store
+        {
+            // A new watch: its first start is where a restart resumes if no
+            // poll completes before it.
+            store.set_cutoff(now).await;
+        }
+        Self {
+            seen: SeenEvents::from_rows(seen),
+            budget: RunBudget::from_charges(max_per_hour, charges, now),
+            resumed_from: resume_from(cutoff, now),
+            last_cleanup: now,
+            store,
+        }
+    }
+
+    /// Events created after this time count as new at `now`: the time the
+    /// watch resumed from, moving forward so nothing older than
+    /// [`CATCH_UP_LIMIT`] is taken (its seen entry may be gone by then).
+    pub fn since(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        self.resumed_from.max(now - CATCH_UP_LIMIT)
+    }
+
+    pub fn store(&self) -> Option<&WatchStore> {
+        self.store.as_ref()
+    }
+
+    /// After a successful poll that began at `polled_at`: notes the newly
+    /// selected keys in memory (the store learns each one when its run starts
+    /// or it is skipped, [`act_on_events_at`]) and cleans up at most once per
+    /// [`CLEANUP_EVERY`].
+    pub async fn after_poll(&mut self, new_keys: &[K], polled_at: DateTime<Utc>) {
+        self.seen.record(new_keys, polled_at);
+        if polled_at - self.last_cleanup >= CLEANUP_EVERY {
+            self.last_cleanup = polled_at;
+            self.seen.forget_before(polled_at - SEEN_RETENTION);
+            self.budget.charges(polled_at);
+            if let Some(store) = &self.store {
+                store.clean_up(polled_at).await;
+            }
+        }
+    }
+
+    /// Once every event selected by the poll that began at `polled_at` has
+    /// been started or skipped: stores that time as the cutoff.
+    pub async fn finish_poll(&self, polled_at: DateTime<Utc>) {
+        if let Some(store) = &self.store {
+            store.set_cutoff(polled_at).await;
+        }
     }
 }
 
@@ -417,5 +808,185 @@ pub(crate) mod tests {
                 .starts_with("⚠️ Polling `x` has been failing for over 30 minutes:\n")
         );
         assert_eq!(discord::continuation_in(&posts[0].1), None);
+    }
+
+    // --- State across restarts -------------------------------------------
+
+    fn temp_store(dir: &tempfile::TempDir) -> Arc<Store> {
+        Arc::new(Store::open(&dir.path().join("state.db")).unwrap())
+    }
+
+    fn watch_store(store: Arc<Store>) -> WatchStore {
+        WatchStore::new(store, "github", "owner/name".into(), "test".into())
+    }
+
+    /// A "restart": a second `Store` on the same file and new in-memory state.
+    async fn restart(dir: &tempfile::TempDir, cap: usize, now: DateTime<Utc>) -> WatchState<u64> {
+        WatchState::start(Some(watch_store(temp_store(dir))), cap, now).await
+    }
+
+    #[test]
+    fn resume_from_caps_at_24_hours_and_starts_a_new_watch_now() {
+        let now = utc("2026-12-02T12:00:00Z");
+        assert_eq!(resume_from(None, now), now);
+        let recent = utc("2026-12-02T11:00:00Z");
+        assert_eq!(resume_from(Some(recent), now), recent - RESUME_OVERLAP);
+        let old = utc("2026-11-20T00:00:00Z");
+        assert_eq!(resume_from(Some(old), now), now - CATCH_UP_LIMIT);
+        // A cutoff in the future (clock moved back) does not skip ahead.
+        assert_eq!(resume_from(Some(now + TimeDelta::hours(1)), now), now);
+    }
+
+    #[tokio::test]
+    async fn events_seen_before_a_restart_stay_seen_and_the_cutoff_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let mut state = restart(&dir, 5, t0).await;
+        // A watch seen for the first time starts from now.
+        assert_eq!(state.since(t0), t0);
+        let picked = select_new(
+            &[(1u64, t0 + TimeDelta::minutes(1))],
+            state.since(t0),
+            state.seen.keys_mut(),
+            |i| i.1,
+            |i| i.0,
+            |_| true,
+        );
+        assert_eq!(picked.len(), 1);
+        let polled = t0 + TimeDelta::minutes(5);
+        state.after_poll(&[1], polled).await;
+        state.store().unwrap().record_seen(&[1u64], polled).await;
+        state.finish_poll(polled).await;
+
+        let later = t0 + TimeDelta::hours(2);
+        let mut state = restart(&dir, 5, later).await;
+        assert_eq!(
+            state.since(later),
+            polled - RESUME_OVERLAP,
+            "resumes from the stored cutoff, with the overlap"
+        );
+        assert!(
+            select_new(
+                &[(1u64, t0 + TimeDelta::minutes(1))],
+                t0,
+                state.seen.keys_mut(),
+                |i| i.1,
+                |i| i.0,
+                |_| true,
+            )
+            .is_empty(),
+            "an event handled before the restart is not handled again"
+        );
+
+        // After a long outage the catch-up reaches back 24 hours, no more.
+        let much_later = t0 + TimeDelta::days(3);
+        let state = restart(&dir, 5, much_later).await;
+        assert_eq!(state.since(much_later), much_later - CATCH_UP_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn budget_charges_survive_a_restart_and_free_up_after_the_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let store = watch_store(temp_store(&dir));
+        store.record_charge(t0).await;
+        store.record_charge(t0 + TimeDelta::minutes(10)).await;
+        drop(store);
+
+        let at = t0 + TimeDelta::minutes(20);
+        let mut state = restart(&dir, 2, at).await;
+        assert!(!state.budget.try_acquire(at), "both runs still count");
+
+        let at = t0 + TimeDelta::minutes(61);
+        let mut state = restart(&dir, 2, at).await;
+        assert!(
+            state.budget.try_acquire(at),
+            "the first run is over an hour old"
+        );
+        assert!(!state.budget.try_acquire(at));
+    }
+
+    #[tokio::test]
+    async fn old_rows_are_cleaned_up_in_the_store_and_in_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let raw = temp_store(&dir);
+        let mut state = WatchState::<u64>::start(Some(watch_store(raw.clone())), 5, t0).await;
+        let store = watch_store(raw.clone());
+        state.after_poll(&[1], t0).await;
+        store.record_seen(&[1u64], t0).await;
+        store.record_charge(t0).await;
+        // Cleanup runs at most once an hour: not yet.
+        let t30 = t0 + TimeDelta::minutes(30);
+        state.after_poll(&[2], t30).await;
+        store.record_seen(&[2u64], t30).await;
+        assert_eq!(state.seen.len(), 2);
+
+        // 25 hours on, event 1 and the charge are older than any decision needs.
+        let later = t0 + SEEN_RETENTION + TimeDelta::minutes(10);
+        state.after_poll(&[3], later).await;
+        store.record_seen(&[3u64], later).await;
+        assert_eq!(state.seen.len(), 2, "event 1 forgotten in memory");
+        let mut ids: Vec<String> = raw
+            .seen_since("github", "owner/name", 0)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["2".to_string(), "3".to_string()]);
+        assert!(
+            raw.charges_since("github", "owner/name", 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Startup cleans up too.
+        let start = later + SEEN_RETENTION + TimeDelta::minutes(1);
+        let state = restart(&dir, 5, start).await;
+        assert_eq!(state.seen.len(), 0);
+        assert!(
+            raw.seen_since("github", "owner/name", 0)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_store_does_not_stop_the_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = temp_store(&dir);
+        raw.raw_batch("DROP TABLE event_seen; DROP TABLE event_charges; DROP TABLE event_cutoffs;");
+        let now = utc("2026-12-01T10:00:00Z");
+        // Loading fails: start empty, from now.
+        let mut state = WatchState::<u64>::start(Some(watch_store(raw)), 1, now).await;
+        assert_eq!(state.since(now), now);
+        state.after_poll(&[1], now).await;
+        assert_eq!(state.seen.len(), 1, "the event is still seen in memory");
+
+        let poster = RecordingPoster::default();
+        let handler = CountingHandler {
+            ran: Mutex::new(Vec::new()),
+        };
+        let store = state.store().cloned();
+        act_on_events_at(
+            vec![1u64, 3],
+            &mut state.budget,
+            store.as_ref(),
+            &|e| e.to_string(),
+            &|| now,
+            1,
+            &handler,
+            &poster,
+            7,
+            "test",
+        )
+        .await;
+        assert_eq!(
+            handler.ran.into_inner().unwrap(),
+            vec![1],
+            "the run still starts once"
+        );
+        assert_eq!(poster.posts.into_inner().unwrap().len(), 2);
     }
 }
