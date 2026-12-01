@@ -613,6 +613,16 @@ impl Store {
             .optional()?)
     }
 
+    /// Stores `cutoff` even when it is earlier than the stored one.
+    pub fn reset_cutoff(&self, source: &str, watch: &str, cutoff: i64) -> anyhow::Result<()> {
+        self.lock()?.execute(
+            "INSERT INTO event_cutoffs (source, watch, cutoff) VALUES (?1, ?2, ?3)
+             ON CONFLICT(source, watch) DO UPDATE SET cutoff = excluded.cutoff",
+            params![source, watch, cutoff],
+        )?;
+        Ok(())
+    }
+
     pub fn set_cutoff(&self, source: &str, watch: &str, cutoff: i64) -> anyhow::Result<()> {
         self.lock()?.execute(
             "INSERT INTO event_cutoffs (source, watch, cutoff) VALUES (?1, ?2, ?3)
@@ -629,12 +639,17 @@ impl Store {
         &self,
         seen_before: i64,
         charges_before: i64,
+        long_prefix: &str,
+        long_before: i64,
     ) -> anyhow::Result<usize> {
         let mut connection = self.lock()?;
         let tx = connection.transaction()?;
+        // Ids starting with `long_prefix` are kept until `long_before`.
         let seen = tx.execute(
-            "DELETE FROM event_seen WHERE first_seen < ?1",
-            params![seen_before],
+            "DELETE FROM event_seen WHERE
+             CASE WHEN substr(event_id, 1, length(?2)) = ?2
+                  THEN first_seen < ?3 ELSE first_seen < ?1 END",
+            params![seen_before, long_prefix, long_before],
         )?;
         let charges = tx.execute(
             "DELETE FROM event_charges WHERE charged_at <= ?1",
@@ -1268,11 +1283,22 @@ mod tests {
             .unwrap();
         store.record_charge("github", "w", 100).unwrap();
         store.record_charge("github", "w", 200).unwrap();
-        assert_eq!(store.delete_event_state_before(200, 100).unwrap(), 2);
+        store
+            .record_seen("github", "w", &["ci:2:1".into()], 50)
+            .unwrap();
+        store
+            .record_seen("github", "w", &["ci:1:1".into()], 70)
+            .unwrap();
+        // CI attempts are kept until the longer cutoff (60): ci:2:1 at 50 goes.
         assert_eq!(
-            store.seen_since("github", "w", 0).unwrap(),
-            vec![("new".into(), 200)]
+            store
+                .delete_event_state_before(200, 100, "ci:", 60)
+                .unwrap(),
+            3
         );
+        let mut seen = store.seen_since("github", "w", 0).unwrap();
+        seen.sort();
+        assert_eq!(seen, vec![("ci:1:1".into(), 70), ("new".into(), 200)]);
         assert_eq!(store.charges_since("github", "w", 0).unwrap(), vec![200]);
     }
 

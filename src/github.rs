@@ -45,7 +45,7 @@ const GH_LIST_LIMIT: usize = 100;
 
 /// The fields `gh run list --json` returns for a failed run.
 const RUN_FIELDS: &str =
-    "databaseId,attempt,workflowName,headBranch,displayTitle,url,createdAt,updatedAt,startedAt";
+    "databaseId,attempt,workflowName,headBranch,displayTitle,url,createdAt,updatedAt";
 
 /// A run's id, with the attempt when it is a re-run (`123` or `123 attempt 2`).
 fn run_label(run: &WorkflowRun) -> String {
@@ -237,9 +237,6 @@ pub struct WorkflowRun {
     /// Which attempt of the run this is: 1, or more after a re-run. A failure
     /// is identified by run id and attempt ([`EventKey::CiFailure`]).
     pub attempt: u32,
-    /// When this attempt started (a re-run starts again); `created_at` when
-    /// `gh` leaves it out.
-    pub attempt_started_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,8 +277,6 @@ struct RawWorkflowRun {
     updated_at: Option<String>,
     #[serde(default)]
     attempt: Option<u32>,
-    #[serde(default)]
-    started_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -323,8 +318,7 @@ pub fn parse_default_branch(json: &str) -> anyhow::Result<String> {
 }
 
 /// Parses `gh run list ... --json` with [`RUN_FIELDS`]. A run without
-/// `updatedAt` or `startedAt` uses its `createdAt`, one without `attempt` is
-/// attempt 1.
+/// `updatedAt` uses its `createdAt`, one without `attempt` is attempt 1.
 pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
     let raw: Vec<RawWorkflowRun> =
         serde_json::from_str(json).context("parsing `gh run list` JSON")?;
@@ -339,12 +333,6 @@ pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
                     .with_timezone(&Utc),
                 None => created_at,
             };
-            let attempt_started_at = match &r.started_at {
-                Some(text) => DateTime::parse_from_rfc3339(text)
-                    .with_context(|| format!("invalid startedAt `{text}` in workflow run"))?
-                    .with_timezone(&Utc),
-                None => created_at,
-            };
             Ok(WorkflowRun {
                 database_id: r.database_id,
                 workflow_name: r.workflow_name,
@@ -354,7 +342,6 @@ pub fn parse_failed_runs(json: &str) -> anyhow::Result<Vec<WorkflowRun>> {
                 created_at,
                 updated_at,
                 attempt: r.attempt.unwrap_or(1).max(1),
-                attempt_started_at,
             })
         })
         .collect()
@@ -436,31 +423,22 @@ pub enum GithubEvent {
 
 /// Selects failed attempts updated (failed) strictly after `started_at` on
 /// one of `watched_branches` that have not been seen yet, oldest first, and
-/// marks them seen.
-///
-/// An attempt that started more than [`poll::CATCH_UP_LIMIT`] before `now` is
-/// never new: its seen entry (kept [`poll::SEEN_RETENTION`] after it was
-/// first seen, which is after it started) may be gone, and a later update of
-/// it must not report it again. So whether an attempt is reported does not
-/// depend on when old seen entries are cleaned up.
+/// marks them seen. However long ago an attempt started, it counts by when
+/// it failed (was last updated); its seen entry is kept
+/// [`poll::CI_SEEN_RETENTION`], so a later update does not report it again.
 pub fn select_new_runs(
     runs: &[WorkflowRun],
     started_at: DateTime<Utc>,
-    now: DateTime<Utc>,
     watched_branches: &[String],
     seen: &mut HashSet<EventKey>,
 ) -> Vec<WorkflowRun> {
-    let oldest_attempt = now - poll::CATCH_UP_LIMIT;
     poll::select_new(
         runs,
         started_at,
         seen,
         |run| run.updated_at,
         |run| EventKey::CiFailure(run.database_id, run.attempt),
-        |run| {
-            run.attempt_started_at > oldest_attempt
-                && watched_branches.iter().any(|b| b == &run.head_branch)
-        },
+        |run| watched_branches.iter().any(|b| b == &run.head_branch),
     )
 }
 
@@ -792,7 +770,6 @@ pub async fn poll_watch_events(
     gh: &dyn GhClient,
     watch: &GithubWatch,
     started_at: DateTime<Utc>,
-    now: DateTime<Utc>,
     seen: &mut HashSet<EventKey>,
     cached_default_branch: &mut Option<String>,
 ) -> anyhow::Result<Vec<GithubEvent>> {
@@ -844,7 +821,7 @@ pub async fn poll_watch_events(
 
     let mut events = Vec::new();
     if let Some((branches, runs)) = fetched_runs {
-        for run in select_new_runs(&runs, started_at, now, &branches, seen) {
+        for run in select_new_runs(&runs, started_at, &branches, seen) {
             events.push(GithubEvent::CiFailure(run));
         }
     }
@@ -963,7 +940,6 @@ pub async fn poll_and_act<'a>(
         gh,
         watch,
         since,
-        polled_at,
         state.seen.keys_mut(),
         cached_default_branch,
     )
@@ -1136,16 +1112,9 @@ pub async fn poll_once(config: &Config) -> anyhow::Result<()> {
     for watch in &config.github.watch {
         let mut seen = HashSet::new();
         let mut cached_default_branch = None;
-        let events = poll_watch_events(
-            &gh,
-            watch,
-            since,
-            Utc::now(),
-            &mut seen,
-            &mut cached_default_branch,
-        )
-        .await
-        .with_context(|| format!("polling {}", watch.repo))?;
+        let events = poll_watch_events(&gh, watch, since, &mut seen, &mut cached_default_branch)
+            .await
+            .with_context(|| format!("polling {}", watch.repo))?;
 
         println!(
             "Watch {} -> {} (events since {}):",
@@ -1295,18 +1264,17 @@ mod tests {
 
         // Daemon started at 00:00:00Z; only main is watched.
         let started = utc("2026-12-01T00:00:00Z");
-        let now = utc("2026-12-01T01:00:00Z");
-        let picked_runs = select_new_runs(&runs, started, now, &["main".into()], &mut seen);
+        let picked_runs = select_new_runs(&runs, started, &["main".into()], &mut seen);
         assert_eq!(picked_runs.len(), 1);
         assert_eq!(picked_runs[0].database_id, 46510523707);
 
         // Second poll with the same runs returns nothing (seen once).
-        assert!(select_new_runs(&runs, started, now, &["main".into()], &mut seen).is_empty());
+        assert!(select_new_runs(&runs, started, &["main".into()], &mut seen).is_empty());
 
         // Daemon started after run creation returns nothing.
         let mut fresh_seen = HashSet::new();
         let later = utc("2026-12-01T00:10:00Z");
-        assert!(select_new_runs(&runs, later, now, &["main".into()], &mut fresh_seen).is_empty());
+        assert!(select_new_runs(&runs, later, &["main".into()], &mut fresh_seen).is_empty());
 
         // Issues after 00:21:00Z picks only #43, and only once.
         let picked_issues = select_new_issues(&issues, utc("2026-12-01T00:21:00Z"), &mut seen);
@@ -1348,7 +1316,6 @@ mod tests {
             created_at: utc("2026-12-01T00:10:00Z"),
             updated_at: utc("2026-12-01T00:10:00Z"),
             attempt: 1,
-            attempt_started_at: utc("2026-12-01T00:10:00Z"),
         };
         let header = ci_failure_header("owner/name", &hostile_run);
         assert!(
@@ -1402,7 +1369,6 @@ mod tests {
             created_at: utc("2026-12-01T00:10:00Z"),
             updated_at: utc("2026-12-01T00:10:00Z"),
             attempt: 1,
-            attempt_started_at: utc("2026-12-01T00:10:00Z"),
         };
         let issue = Issue {
             number: 7,
@@ -1475,7 +1441,6 @@ mod tests {
             created_at: utc("2026-12-01T00:10:00Z"),
             updated_at: utc("2026-12-01T00:10:00Z"),
             attempt: 1,
-            attempt_started_at: utc("2026-12-01T00:10:00Z"),
         };
         let huge_log = format!("{}TAIL_MARKER", "a".repeat(MAX_LOG_TAIL_CHARS + 500));
         let prompt = ci_failure_prompt("owner/name", &run, &huge_log);
@@ -1596,16 +1561,9 @@ mod tests {
         let mut cached_branch = None;
         let started = utc("2026-12-01T00:00:00Z");
 
-        let events = poll_watch_events(
-            &gh,
-            &watch,
-            started,
-            started + TimeDelta::hours(1),
-            &mut seen,
-            &mut cached_branch,
-        )
-        .await
-        .unwrap();
+        let events = poll_watch_events(&gh, &watch, started, &mut seen, &mut cached_branch)
+            .await
+            .unwrap();
         assert_eq!(cached_branch.as_deref(), Some("main"));
         assert_eq!(events.len(), 1);
 
@@ -1800,7 +1758,6 @@ exit 1
             &cli,
             &watch,
             utc("2026-12-01T00:00:00Z"),
-            utc("2026-12-01T01:00:00Z"),
             &mut seen,
             &mut cached,
         )
@@ -2275,17 +2232,21 @@ exit 1
         assert_eq!(poll_runs_at(&mut state, second, at(67)).await, 0, "once");
         drop(state);
 
-        // Two days later the seen rows of both are cleaned up. An update of
-        // attempt 2 still reports nothing, across a restart too.
-        let later = at(48 * 60);
-        let mut state = start_watch(&dir, 5, later).await;
-        let stale = attempt_json(2, at(60), later - TimeDelta::minutes(1));
-        assert_eq!(
-            poll_runs_at(&mut state, stale, later + TimeDelta::minutes(1)).await,
-            0
-        );
-        assert_eq!(state.seen.len(), 0, "the old rows are gone");
+        // An update of attempt 2 after 26 hours and after 20 days, each after
+        // a restart that cleaned up old rows, reports nothing: CI rows are
+        // kept 35 days.
+        for later in [at(65 + 26 * 60), at(65 + 20 * 24 * 60)] {
+            let mut state = start_watch(&dir, 5, later).await;
+            let stale = attempt_json(2, at(60), later - TimeDelta::minutes(1));
+            assert_eq!(
+                poll_runs_at(&mut state, stale, later + TimeDelta::minutes(1)).await,
+                0
+            );
+            assert!(state.seen.keys_mut().contains(&EventKey::CiFailure(7, 2)));
+        }
         // A third attempt that fails now is new.
+        let later = at(65 + 20 * 24 * 60);
+        let mut state = start_watch(&dir, 5, later).await;
         let third = attempt_json(3, later, later + TimeDelta::minutes(2));
         assert_eq!(
             poll_runs_at(&mut state, third, later + TimeDelta::minutes(3)).await,
@@ -2346,5 +2307,59 @@ exit 1
         let failed = attempt_json(1, at(1), at(4));
         assert_eq!(poll_runs_at(&mut state, failed, at(5)).await, 1);
         assert_eq!(poll_runs_at(&mut state, failed, at(6)).await, 0, "once");
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_started_long_ago_and_failed_now_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = utc("2026-12-02T12:00:00Z");
+        let mut state = start_watch(&dir, 5, now - TimeDelta::minutes(5)).await;
+        // Waited for an approval: started 25 hours ago, failed a minute ago.
+        let failed = attempt_json(1, now - TimeDelta::hours(25), now - TimeDelta::minutes(1));
+        assert_eq!(poll_runs_at(&mut state, failed, now).await, 1);
+    }
+
+    #[tokio::test]
+    async fn issue_rows_are_still_cleaned_up_after_25_hours() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        {
+            let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+            let watch = WatchStore::new(store, "github", "owner/name".into(), "test".into());
+            watch
+                .record_seen_ids(vec!["issue:4".into(), "ci:7:1".into()], t0)
+                .await;
+        }
+        let mut state = start_watch(&dir, 5, t0 + TimeDelta::hours(26)).await;
+        let seen = state.seen.keys_mut();
+        assert!(!seen.contains(&EventKey::IssueOpened(4)));
+        assert!(seen.contains(&EventKey::CiFailure(7, 1)));
+    }
+
+    #[tokio::test]
+    async fn a_cutoff_in_the_future_does_not_stop_the_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = utc("2026-12-01T10:00:00Z");
+        {
+            // Stored while the clock was a week ahead.
+            let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+            let watch = WatchStore::new(store, "github", "owner/name".into(), "test".into());
+            watch.set_cutoff(t0 + TimeDelta::days(7)).await;
+        }
+        // The clock is right again: a restart resumes from now ...
+        drop(start_watch(&dir, 5, t0).await);
+        // ... and after downtime the next restart catches up on an issue
+        // opened while the bot was down.
+        let poster = RecordingPoster::default();
+        let mut state = start_watch(&dir, 5, t0 + TimeDelta::hours(2)).await;
+        let ran = poll_issues_at(
+            &mut state,
+            5,
+            &[(5, t0 + TimeDelta::hours(1))],
+            t0 + TimeDelta::hours(2),
+            &poster,
+        )
+        .await;
+        assert_eq!(ran, vec!["Issue #5: owner/name"]);
     }
 }

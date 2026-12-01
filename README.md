@@ -501,7 +501,7 @@ has looked (its cutoff, the start of its last successful poll).
   yet started are picked up at the next start. The event whose run was in
   progress stays seen and is not retried: a second paid run on a triage that
   may have finished is the worse outcome.
-- **Cleanup.** Seen events are kept 25 hours (longer than the 24-hour window
+- **Cleanup.** Seen events (other than failed CI attempts, above) are kept 25 hours (longer than the 24-hour window
   plus the ten-minute overlap, the rest as margin for clock skew) and run records one hour; older rows are deleted
   at startup and then at most once an hour, from the file and from memory.
 - **A store that fails** (a full disk, a locked file) is logged and does not
@@ -526,12 +526,17 @@ has looked (its cutoff, the start of its last successful poll).
 - **One report per failed attempt.** A CI failure is identified by its run id
   and attempt number, so each failed attempt is reported once, whenever it
   happens: a re-run that fails again is a new failure, a later update of an
-  attempt already reported is not. An attempt that started more than 24 hours
-  ago is never new, so this does not depend on when old seen rows are cleaned
-  up. Rows from builds before this one hold the run id alone; they count as
-  that run's first attempt.
+  attempt already reported is not. An attempt counts by when it failed, however
+  long ago it started (one that waited for an approval is still reported).
+  Seen CI attempts are kept 35 days instead of 25 hours, since GitHub lets a
+  run be re-run for about 30 days. Rows from builds before this one hold the
+  run id alone; they count as that run's first attempt, so after the upgrade an
+  attempt 2 or 3 that the previous build already reported can be reported once
+  more.
 - **The cutoff never moves back.** When the wall clock jumps backwards, the
-  stored cutoff keeps the later of the stored and the new time.
+  stored cutoff keeps the later of the stored and the new time. A stored cutoff
+  in the future (the clock was ahead and has been corrected) is replaced by
+  the start time when a watch starts, so restarts still catch up on downtime.
 
 ## Slack
 
