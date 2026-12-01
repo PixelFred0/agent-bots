@@ -6,7 +6,7 @@
 //! health, header and prompt rendering); the `gh` CLI wrapper, source loop and
 //! `--poll-github-once` hook are at the end.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,8 +19,10 @@ use tokio::process::Command;
 use tokio::task::JoinSet;
 
 use crate::config::{ChannelRoute, Config};
-use crate::discord;
 use crate::executor::{self, Executor, Executors, Job};
+use crate::poll::{
+    self, PollHealth, RunBudget, UntrustedBlock, cap_head, cap_tail, sanitize_header_field,
+};
 use crate::source::{self, Outcome, ProactiveRunner, SILENCE_SENTINEL, Source};
 
 /// Default polling interval in seconds.
@@ -37,12 +39,6 @@ pub const MIN_MAX_RUNS_PER_HOUR: usize = 1;
 
 /// Page size requested from `gh run list` and `gh issue list`.
 const GH_LIST_LIMIT: usize = 100;
-
-/// Maximum skipped event links shown in a single rate-limit notice.
-const MAX_SKIPPED_LINKS: usize = 10;
-
-/// How long consecutive poll failures must persist before one notice is posted.
-const FAILURE_NOTICE_AFTER: TimeDelta = TimeDelta::minutes(30);
 
 /// Timeout for a single `gh` CLI invocation.
 const GH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -67,6 +63,14 @@ const MAX_HEADER_TITLE_CHARS: usize = 120;
 
 const UNTRUSTED_START: &str = "<<<UNTRUSTED_GITHUB_DATA>>>";
 const UNTRUSTED_END: &str = "<<<END_UNTRUSTED_GITHUB_DATA>>>";
+const UNTRUSTED: UntrustedBlock = UntrustedBlock {
+    start: UNTRUSTED_START,
+    end: UNTRUSTED_END,
+};
+
+fn escape_untrusted_delimiters(text: &str) -> String {
+    UNTRUSTED.escape(text)
+}
 
 /// `[github]` section of the config file.
 #[derive(Debug, Clone, Deserialize)]
@@ -322,7 +326,7 @@ pub fn parse_open_issues(json: &str) -> anyhow::Result<Vec<Issue>> {
 // Event selection and poll health (pure)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum EventKey {
     CiFailure(u64),
     IssueOpened(u64),
@@ -343,20 +347,14 @@ pub fn select_new_runs(
     watched_branches: &[String],
     seen: &mut HashSet<EventKey>,
 ) -> Vec<WorkflowRun> {
-    let mut selected: Vec<WorkflowRun> = runs
-        .iter()
-        .filter(|run| {
-            run.created_at > started_at
-                && watched_branches.iter().any(|b| b == &run.head_branch)
-                && !seen.contains(&EventKey::CiFailure(run.database_id))
-        })
-        .cloned()
-        .collect();
-    selected.sort_by_key(|r| (r.created_at, r.database_id));
-    for run in &selected {
-        seen.insert(EventKey::CiFailure(run.database_id));
-    }
-    selected
+    poll::select_new(
+        runs,
+        started_at,
+        seen,
+        |run| run.created_at,
+        |run| EventKey::CiFailure(run.database_id),
+        |run| watched_branches.iter().any(|b| b == &run.head_branch),
+    )
 }
 
 /// Selects open issues created strictly after `started_at` that have not been
@@ -366,95 +364,14 @@ pub fn select_new_issues(
     started_at: DateTime<Utc>,
     seen: &mut HashSet<EventKey>,
 ) -> Vec<Issue> {
-    let mut selected: Vec<Issue> = issues
-        .iter()
-        .filter(|issue| {
-            issue.created_at > started_at && !seen.contains(&EventKey::IssueOpened(issue.number))
-        })
-        .cloned()
-        .collect();
-    selected.sort_by_key(|i| (i.created_at, i.number));
-    for issue in &selected {
-        seen.insert(EventKey::IssueOpened(issue.number));
-    }
-    selected
-}
-
-/// Tracks consecutive poll failures for one watch so the channel gets at most
-/// one notice after polling has been failing for more than 30 minutes, and not
-/// again until a poll succeeds.
-#[derive(Debug, Default)]
-pub struct PollHealth {
-    failing_since: Option<DateTime<Utc>>,
-    notified: bool,
-}
-
-impl PollHealth {
-    pub fn on_success(&mut self) {
-        self.failing_since = None;
-        self.notified = false;
-    }
-
-    /// Records a poll failure at `now`. Returns `true` if a failure notice
-    /// should be posted to the channel now.
-    pub fn on_failure(&mut self, now: DateTime<Utc>) -> bool {
-        let since = *self.failing_since.get_or_insert(now);
-        if !self.notified && now - since > FAILURE_NOTICE_AFTER {
-            self.notified = true;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Caps how many triage runs a watch may start within any rolling hour.
-#[derive(Debug, Clone)]
-pub struct RunBudget {
-    max_per_hour: usize,
-    timestamps: VecDeque<DateTime<Utc>>,
-}
-
-impl RunBudget {
-    pub fn new(max_per_hour: usize) -> Self {
-        Self {
-            max_per_hour,
-            timestamps: VecDeque::new(),
-        }
-    }
-
-    fn prune(&mut self, now: DateTime<Utc>) {
-        let cutoff = now - TimeDelta::hours(1);
-        while let Some(&oldest) = self.timestamps.front() {
-            if oldest <= cutoff {
-                self.timestamps.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
-    /// Consumes one slot if the rolling-hour cap has room, returning `true`.
-    pub fn try_acquire(&mut self, now: DateTime<Utc>) -> bool {
-        self.prune(now);
-        if self.timestamps.len() < self.max_per_hour {
-            self.timestamps.push_back(now);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Selects this poll's candidates without charging the live budget.
-/// Each candidate must acquire a real slot immediately before starting.
-pub fn partition_by_budget(
-    events: Vec<GithubEvent>,
-    budget: &RunBudget,
-    now: DateTime<Utc>,
-) -> (Vec<GithubEvent>, Vec<GithubEvent>) {
-    let mut snapshot = budget.clone();
-    events.into_iter().partition(|_| snapshot.try_acquire(now))
+    poll::select_new(
+        issues,
+        started_at,
+        seen,
+        |issue| issue.created_at,
+        |issue| EventKey::IssueOpened(issue.number),
+        |_| true,
+    )
 }
 
 /// Renders one summary message for events skipped by `max_runs_per_hour`,
@@ -466,12 +383,12 @@ pub fn skipped_events_message(
 ) -> String {
     let count = skipped.len();
     let noun = if count == 1 { "event" } else { "events" };
-    let mut lines = Vec::with_capacity(count.min(MAX_SKIPPED_LINKS) + 2);
-    lines.push(format!(
+    let first_line = format!(
         "⏭️ Skipped {count} GitHub {noun} in {repo} (reached cap of {max_runs_per_hour} runs/hour):"
-    ));
-    for event in skipped.iter().take(MAX_SKIPPED_LINKS) {
-        let item = match event {
+    );
+    let items: Vec<String> = skipped
+        .iter()
+        .map(|event| match event {
             GithubEvent::CiFailure(run) => {
                 let branch = sanitize_header_field(&run.head_branch, MAX_HEADER_BRANCH_CHARS);
                 let workflow = sanitize_header_field(&run.workflow_name, MAX_HEADER_WORKFLOW_CHARS);
@@ -497,62 +414,20 @@ pub fn skipped_events_message(
                     .unwrap_or_default();
                 format!("- Issue #{}{title_part}{url}", issue.number)
             }
-        };
-        lines.push(item);
-    }
-    if count > MAX_SKIPPED_LINKS {
-        lines.push(format!("…and {} more.", count - MAX_SKIPPED_LINKS));
-    }
-    lines.join("\n")
+        })
+        .collect();
+    poll::skipped_events_message(first_line, &items)
 }
 
 // ---------------------------------------------------------------------------
 // Header and prompt rendering (pure)
 // ---------------------------------------------------------------------------
 
-/// Cuts untrusted text for a Discord header: removes newlines, control chars
-/// and backticks, collapses spaces, trims to `max_chars`, and neutralizes any
-/// footer markers.
-pub fn sanitize_header_field(text: &str, max_chars: usize) -> String {
-    let mut cleaned = String::with_capacity(text.len());
-    let mut last_space = true;
-    for ch in text.chars() {
-        if ch == '`' {
-            continue;
-        }
-        if ch.is_control() || ch.is_whitespace() {
-            if !last_space {
-                cleaned.push(' ');
-                last_space = true;
-            }
-        } else {
-            cleaned.push(ch);
-            last_space = false;
-        }
-    }
-    let trimmed = cleaned.trim();
-    let shortened = if trimmed.chars().count() > max_chars {
-        let keep = max_chars.saturating_sub(1);
-        let prefix: String = trimmed.chars().take(keep).collect();
-        format!("{}…", prefix.trim_end())
-    } else {
-        trimmed.to_string()
-    };
-    discord::neutralize_footers(&shortened)
-}
-
 fn sanitize_github_url(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("https://github.com/") {
+    if !url.trim().starts_with("https://github.com/") {
         return None;
     }
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '`'))
-    {
-        return None;
-    }
-    Some(discord::neutralize_footers(trimmed))
+    poll::clean_link(url)
 }
 
 pub fn ci_failure_header(repo: &str, run: &WorkflowRun) -> String {
@@ -610,32 +485,6 @@ pub fn issue_opened_failed_header(repo: &str, issue: &Issue) -> String {
         "⚠️ Triage failed for issue #{} in {repo}{title_part}{url}",
         issue.number
     )
-}
-
-/// Keeps at most `max_chars` characters from the start of `text`.
-pub fn cap_head(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let head: String = text.chars().take(max_chars).collect();
-        format!("{head}\n...[truncated]")
-    }
-}
-
-/// Keeps at most `max_chars` characters from the end of `text`.
-pub fn cap_tail(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        text.to_string()
-    } else {
-        let tail: String = text.chars().skip(count - max_chars).collect();
-        format!("...[truncated]\n{tail}")
-    }
-}
-
-fn escape_untrusted_delimiters(text: &str) -> String {
-    text.replace(UNTRUSTED_START, "< < <UNTRUSTED_GITHUB_DATA> > >")
-        .replace(UNTRUSTED_END, "< < <END_UNTRUSTED_GITHUB_DATA> > >")
 }
 
 /// Builds the read-only triage prompt for a failed CI workflow run.
@@ -957,6 +806,32 @@ pub async fn triage_event(
     source::run_proactive_job(&job, route.executor, executor, &header, &failed_header).await
 }
 
+struct GithubHandler<'a> {
+    gh: &'a dyn GhClient,
+    watch: &'a GithubWatch,
+    route: &'a ChannelRoute,
+    executor: &'a dyn Executor,
+}
+
+#[async_trait]
+impl poll::EventHandler<GithubEvent> for GithubHandler<'_> {
+    fn describe(&self, event: &GithubEvent) -> String {
+        let key = match event {
+            GithubEvent::CiFailure(r) => EventKey::CiFailure(r.database_id),
+            GithubEvent::IssueOpened(i) => EventKey::IssueOpened(i.number),
+        };
+        format!("{key:?} in {}", self.route.project.display())
+    }
+
+    async fn triage(&self, event: &GithubEvent) -> Outcome {
+        triage_event(self.gh, &self.watch.repo, event, self.route, self.executor).await
+    }
+
+    fn skipped_notice(&self, skipped: &[GithubEvent]) -> String {
+        skipped_events_message(&self.watch.repo, self.watch.max_runs_per_hour, skipped)
+    }
+}
+
 /// The source that polls every `[[github.watch]]` entry.
 pub struct GithubSource {
     proactive: Arc<ProactiveRunner>,
@@ -1008,74 +883,34 @@ impl GithubSource {
                     let (route, executor) = proactive
                         .route_and_executor(watch.channel_id)
                         .with_context(|| format!("github watch for {}", watch.repo))?;
-                    let (to_run, mut skipped) = partition_by_budget(events, &budget, Utc::now());
-                    for event in to_run {
-                        // Re-check and charge the rolling-hour budget at the
-                        // moment each run actually starts, so earlier runs'
-                        // durations do not let > max_runs_per_hour starts fall
-                        // into a single rolling hour.
-                        if !budget.try_acquire(Utc::now()) {
-                            skipped.push(event);
-                            continue;
-                        }
-                        eprintln!(
-                            "github {}: acting on {:?} in {}",
-                            watch.repo,
-                            match &event {
-                                GithubEvent::CiFailure(r) => EventKey::CiFailure(r.database_id),
-                                GithubEvent::IssueOpened(i) => EventKey::IssueOpened(i.number),
-                            },
-                            route.project.display()
-                        );
-                        match triage_event(
-                            gh.as_ref(),
-                            &watch.repo,
-                            &event,
-                            route,
-                            executor.as_ref(),
-                        )
-                        .await
-                        {
-                            Outcome::Silent => {
-                                eprintln!("github {}: nothing to report", watch.repo);
-                            }
-                            Outcome::Report(message) | Outcome::Failed(message) => {
-                                proactive
-                                    .post(
-                                        watch.channel_id,
-                                        &format!("github {}", watch.repo),
-                                        &message,
-                                    )
-                                    .await;
-                            }
-                        }
-                    }
-                    if !skipped.is_empty() {
-                        eprintln!(
-                            "github {}: skipped {} event(s) after hitting cap of {} runs/hour",
-                            watch.repo,
-                            skipped.len(),
-                            watch.max_runs_per_hour
-                        );
-                        let notice =
-                            skipped_events_message(&watch.repo, watch.max_runs_per_hour, &skipped);
-                        proactive
-                            .post(watch.channel_id, &format!("github {}", watch.repo), &notice)
-                            .await;
-                    }
+                    let label = format!("github {}", watch.repo);
+                    let handler = GithubHandler {
+                        gh: gh.as_ref(),
+                        watch: &watch,
+                        route,
+                        executor: executor.as_ref(),
+                    };
+                    poll::act_on_events(
+                        events,
+                        &mut budget,
+                        watch.max_runs_per_hour,
+                        &handler,
+                        proactive.as_ref(),
+                        watch.channel_id,
+                        &label,
+                    )
+                    .await;
                 }
                 Err(err) => {
-                    eprintln!("github {}: poll failed: {err:#}", watch.repo);
-                    if health.on_failure(Utc::now()) {
-                        let notice = format!(
-                            "⚠️ GitHub polling for `{}` has been failing for over 30 minutes:\n{}",
-                            watch.repo,
-                            discord::neutralize_footers(&err.to_string())
-                        );
-                        proactive
-                            .post(watch.channel_id, &format!("github {}", watch.repo), &notice)
-                            .await;
-                    }
+                    poll::report_poll_failure(
+                        &mut health,
+                        proactive.as_ref(),
+                        watch.channel_id,
+                        &format!("github {}", watch.repo),
+                        &format!("GitHub polling for `{}`", watch.repo),
+                        &err,
+                    )
+                    .await;
                 }
             }
         }
@@ -1154,7 +989,9 @@ mod tests {
 
     use super::*;
     use crate::config::ExecutorKind;
+    use crate::discord;
     use crate::executor::{ProgressSender, RunOutput};
+    use crate::poll::partition_by_budget;
 
     const REPO_VIEW_FIXTURE: &str = r#"{
         "defaultBranchRef": {
