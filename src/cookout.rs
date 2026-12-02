@@ -819,9 +819,16 @@ impl EventStream {
         if (200..300).contains(&status) {
             return Ok(response);
         }
-        let body = http::read_capped(response, 64 * 1024, "GET", "/v1/events")
-            .await
-            .unwrap_or_default();
+        // The refusal body gets the same deadline as the headers. Unread in
+        // time, it counts as empty: a 401 still stops, the rest retry.
+        let body = tokio::time::timeout(
+            self.config.heartbeat_timeout,
+            http::read_capped(response, 64 * 1024, "GET", "/v1/events"),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
         let code = match refusal(status, &body).0 {
             Error::Refused { code, .. } => code,
             _ => String::new(),
@@ -1069,6 +1076,9 @@ mod tests {
             chunks: Vec<String>,
             hold: bool,
         },
+        /// Headers with this status and `content-length: 100`, then silence
+        /// with the socket held open.
+        StalledBody(u16),
     }
 
     type Handler = dyn Fn(&Seen, usize) -> Reply + Send + Sync;
@@ -1160,6 +1170,14 @@ mod tests {
                 );
                 let _ = socket.write_all(head.as_bytes()).await;
                 let _ = socket.write_all(body.as_bytes()).await;
+            }
+            Reply::StalledBody(status) => {
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.flush().await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
             }
             Reply::Sse { chunks, hold } => {
                 let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
@@ -1503,6 +1521,44 @@ mod tests {
         ));
         assert!(stream.next().await.is_none());
         assert_eq!(board.seen().len(), 1);
+    }
+
+    fn short_timeout() -> StreamConfig {
+        StreamConfig {
+            heartbeat_timeout: Duration::from_millis(300),
+            ..fast()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_401_whose_body_never_arrives_still_stops_the_stream() {
+        let board = FakeBoard::start(|_, _| Reply::StalledBody(401)).await;
+        let mut stream = board.client().events_with(short_timeout());
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Stopped(StopReason::Credential(_))
+        ));
+        assert!(stream.next().await.is_none());
+        assert_eq!(board.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_503_whose_body_never_arrives_is_retried() {
+        let board = FakeBoard::start(|_, index| match index {
+            0 => Reply::StalledBody(503),
+            _ => Reply::Sse {
+                chunks: vec![": open\n\n".into(), connected(2)],
+                hold: true,
+            },
+        })
+        .await;
+        let mut stream = board.client().events_with(short_timeout());
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Connected { reconnected: false }
+        ));
+        assert_eq!(stream.connection_id(), Some(2));
+        assert_eq!(board.seen().len(), 2);
     }
 
     #[tokio::test]
