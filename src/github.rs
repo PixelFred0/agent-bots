@@ -126,13 +126,18 @@ pub struct GithubWatch {
     /// Repository in `owner/name` form.
     pub repo: String,
     /// A Discord channel (from `discord.channels`, or one that registers
-    /// itself): gives project and executor. Exactly one of this and
-    /// `slack_channel_id`.
+    /// itself): gives project and executor. Exactly one of this,
+    /// `slack_channel_id` and the cookout pair.
     #[serde(default)]
     pub channel_id: Option<u64>,
     /// A channel from `slack.channels`.
     #[serde(default)]
     pub slack_channel_id: Option<String>,
+    /// A `[[cookout.agent]]` that posts to `cookout_channel` on the board.
+    #[serde(default)]
+    pub cookout_agent: Option<String>,
+    #[serde(default)]
+    pub cookout_channel: Option<String>,
     /// Which event kinds to watch.
     pub events: Vec<GithubEventKind>,
     /// Branches to watch for CI failures. Omitted means the repo's default branch.
@@ -147,10 +152,18 @@ pub struct GithubWatch {
 }
 
 impl GithubWatch {
-    /// Where the watch posts; the config load checked the two fields.
+    /// Where the watch posts; the config load checked the fields.
     pub fn destination(&self) -> Destination {
-        crate::config::destination("", self.channel_id, self.slack_channel_id.as_deref())
-            .expect("checked at config load")
+        crate::config::destination("", self.destination_fields()).expect("checked at config load")
+    }
+
+    pub fn destination_fields(&self) -> crate::config::DestinationFields<'_> {
+        crate::config::DestinationFields {
+            channel_id: self.channel_id,
+            slack_channel_id: self.slack_channel_id.as_deref(),
+            cookout_agent: self.cookout_agent.as_deref(),
+            cookout_channel: self.cookout_channel.as_deref(),
+        }
     }
 }
 
@@ -1539,6 +1552,8 @@ mod tests {
             repo: "owner/name".into(),
             channel_id: Some(1002),
             slack_channel_id: None,
+            cookout_agent: None,
+            cookout_channel: None,
             events: vec![GithubEventKind::CiFailure],
             branches: None,
             poll_secs: 120,
@@ -1749,6 +1764,8 @@ exit 1
             repo: "owner/name".into(),
             channel_id: Some(1002),
             slack_channel_id: None,
+            cookout_agent: None,
+            cookout_channel: None,
             events: vec![GithubEventKind::CiFailure],
             branches: None,
             poll_secs: 120,
@@ -1885,6 +1902,8 @@ exit 1
             repo: "owner/name".into(),
             channel_id: Some(1002),
             slack_channel_id: None,
+            cookout_agent: None,
+            cookout_channel: None,
             events: vec![GithubEventKind::IssueOpened],
             branches: None,
             poll_secs: 120,
@@ -1956,6 +1975,69 @@ exit 1
             .into_iter()
             .map(|job| job.title)
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_watch_posts_to_a_cookout_channel_as_its_agent_and_mentions_nobody() {
+        let t0 = utc("2026-12-01T10:00:00Z");
+        let issues = issues_json(&[(7, t0 + TimeDelta::minutes(2))])
+            .replace("\"Issue 7\"", "\"Broken for @alice **now** <b>\"");
+        let gh = FakeGh {
+            default_branch: REPO_VIEW_FIXTURE,
+            runs_json: "[]",
+            issues_json: Box::leak(issues.into_boxed_str()),
+            failed_log: "",
+        };
+        let executor = RecordingExecutor {
+            reply: "Ask @bob, see the log.".into(),
+            reference: None,
+            jobs: Mutex::new(Vec::new()),
+        };
+        let route = issue_route();
+        let poster = RecordingPoster::default();
+        let destination = Destination::Cookout {
+            agent: "owner/shop".into(),
+            channel: "ops".into(),
+        };
+        let mut state = WatchState::start(None, 6, t0).await;
+        poll_and_act(
+            &gh,
+            &issue_watch(6),
+            &mut state,
+            &mut PollHealth::default(),
+            &mut None,
+            &|| t0 + TimeDelta::minutes(5),
+            || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
+            &poster,
+            &destination,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let posts = poster.cookout_posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), 1);
+        let (agent, channel, parts) = &posts[0];
+        assert_eq!((agent.as_str(), channel.as_str()), ("owner/shop", "ops"));
+        assert_eq!(parts.len(), 1);
+        let text = &parts[0];
+        assert!(
+            text.starts_with(
+                "📝 New issue #7 in owner/name: Broken for @\u{200B}alice \\*\\*now\\*\\* \\<b\\> · \
+                 <https://github.com/owner/name/issues/7>\nAsk @\u{200B}bob, see the log."
+            ),
+            "{text}"
+        );
+        assert!(
+            crate::cookout::text::board_mentions(text).is_empty(),
+            "{text}"
+        );
+        // The untrusted-data block and the run budget are the same as for
+        // any destination.
+        let jobs = executor.jobs.into_inner().unwrap();
+        assert!(jobs[0].prompt.contains("<<<UNTRUSTED_GITHUB_DATA>>>"));
+        assert!(poster.posts.lock().unwrap().is_empty());
+        assert!(poster.slack_posts.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

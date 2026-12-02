@@ -126,12 +126,18 @@ pub struct PosthogWatch {
     /// The numeric project id (in the project's URL and settings).
     pub project_id: u64,
     /// A Discord channel (from `discord.channels`, or one that registers
-    /// itself). Exactly one of this and `slack_channel_id`.
+    /// itself). Exactly one of this, `slack_channel_id` and the cookout
+    /// pair.
     #[serde(default)]
     pub channel_id: Option<u64>,
     /// A channel from `slack.channels`.
     #[serde(default)]
     pub slack_channel_id: Option<String>,
+    /// A `[[cookout.agent]]` that posts to `cookout_channel` on the board.
+    #[serde(default)]
+    pub cookout_agent: Option<String>,
+    #[serde(default)]
+    pub cookout_channel: Option<String>,
     /// Occurrences inside the window that make an issue big (default 25).
     #[serde(default = "default_min_occurrences")]
     pub min_occurrences: u64,
@@ -151,10 +157,18 @@ pub struct PosthogWatch {
 }
 
 impl PosthogWatch {
-    /// Where the watch posts; the config load checked the two fields.
+    /// Where the watch posts; the config load checked the fields.
     pub fn destination(&self) -> Destination {
-        crate::config::destination("", self.channel_id, self.slack_channel_id.as_deref())
-            .expect("checked at config load")
+        crate::config::destination("", self.destination_fields()).expect("checked at config load")
+    }
+
+    pub fn destination_fields(&self) -> crate::config::DestinationFields<'_> {
+        crate::config::DestinationFields {
+            channel_id: self.channel_id,
+            slack_channel_id: self.slack_channel_id.as_deref(),
+            cookout_agent: self.cookout_agent.as_deref(),
+            cookout_channel: self.cookout_channel.as_deref(),
+        }
     }
 
     fn name(&self) -> String {
@@ -1361,6 +1375,8 @@ mod tests {
             project_id: 12345,
             channel_id: Some(1002),
             slack_channel_id: None,
+            cookout_agent: None,
+            cookout_channel: None,
             min_occurrences: DEFAULT_MIN_OCCURRENCES,
             min_users: DEFAULT_MIN_USERS,
             window_hours: DEFAULT_WINDOW_HOURS,

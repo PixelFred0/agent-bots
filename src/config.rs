@@ -17,12 +17,18 @@ use crate::posthog::PosthogConfig;
 use crate::schedule::Schedule;
 use crate::sentry::SentryConfig;
 
-/// Where a schedule or watch posts: `channel_id` (Discord) or
-/// `slack_channel_id` (Slack), exactly one of the two.
+/// Where a schedule or watch posts: `channel_id` (Discord),
+/// `slack_channel_id` (Slack) or `cookout_agent` with `cookout_channel`
+/// (cookout), exactly one of the three.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Destination {
     Discord(u64),
     Slack(String),
+    /// A channel on the cookout board, posted to by a configured agent.
+    Cookout {
+        agent: String,
+        channel: String,
+    },
 }
 
 impl std::fmt::Display for Destination {
@@ -30,23 +36,52 @@ impl std::fmt::Display for Destination {
         match self {
             Destination::Discord(id) => write!(f, "Discord channel {id}"),
             Destination::Slack(id) => write!(f, "Slack channel {id}"),
+            Destination::Cookout { agent, channel } => {
+                write!(f, "cookout channel {channel} as {agent}")
+            }
         }
     }
 }
 
-/// The destination of the config entry `what`, from its two fields.
-pub fn destination(
-    what: &str,
-    channel_id: Option<u64>,
-    slack_channel_id: Option<&str>,
-) -> anyhow::Result<Destination> {
-    match (channel_id, slack_channel_id) {
-        (Some(id), None) => Ok(Destination::Discord(id)),
-        (None, Some(id)) => Ok(Destination::Slack(id.to_string())),
+/// The destination fields of a schedule or watch, as written.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DestinationFields<'a> {
+    pub channel_id: Option<u64>,
+    pub slack_channel_id: Option<&'a str>,
+    pub cookout_agent: Option<&'a str>,
+    pub cookout_channel: Option<&'a str>,
+}
+
+/// The destination of the config entry `what`, from its fields.
+pub fn destination(what: &str, fields: DestinationFields) -> anyhow::Result<Destination> {
+    let cookout = match (fields.cookout_agent, fields.cookout_channel) {
+        (Some(agent), Some(channel)) => Some(Destination::Cookout {
+            agent: agent.to_string(),
+            channel: channel.to_string(),
+        }),
+        (None, None) => None,
+        _ => bail!("{what} needs both `cookout_agent` and `cookout_channel`, or neither"),
+    };
+    let discord = fields.channel_id.map(Destination::Discord);
+    let slack = fields
+        .slack_channel_id
+        .map(|id| Destination::Slack(id.to_string()));
+    let mut given = [discord, slack, cookout].into_iter().flatten();
+    match (given.next(), given.next()) {
+        (Some(destination), None) => Ok(destination),
         _ => bail!(
-            "{what} needs exactly one of `channel_id` (Discord) and `slack_channel_id` (Slack)"
+            "{what} needs exactly one of `channel_id` (Discord), `slack_channel_id` (Slack) and \
+             `cookout_agent` with `cookout_channel` (cookout)"
         ),
     }
+}
+
+/// A cookout channel name: 1 to 80 lowercase letters, digits or `-`.
+pub fn valid_cookout_channel(name: &str) -> bool {
+    (1..=80).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Placeholder in `prompt_template` that is replaced by the user's text.
@@ -98,6 +133,13 @@ pub struct CookoutConfig {
     pub allowed_humans: Vec<String>,
     #[serde(default, rename = "agent")]
     pub agents: Vec<CookoutAgent>,
+}
+
+impl CookoutConfig {
+    /// The `[[cookout.agent]]` named `name`.
+    pub fn agent(&self, name: &str) -> Option<&CookoutAgent> {
+        self.agents.iter().find(|agent| agent.name == name)
+    }
 }
 
 /// The prefix every `key_env` must have: child processes never see a
@@ -599,6 +641,8 @@ const KEYS: &[&str] = &[
     "allowed_humans",
     "agent",
     "key_env",
+    "cookout_agent",
+    "cookout_channel",
 ];
 
 /// The values a key with a fixed set of choices accepts.
@@ -623,8 +667,9 @@ fn allowed_values(key: &str) -> Option<&'static str> {
 fn table_rule(table: &str) -> Option<&'static str> {
     Some(match table {
         "schedules" => {
-            "an entry needs a plain `name`, exactly one of `channel_id` (Discord) and \
-             `slack_channel_id` (Slack), exactly one of `at` (HH:MM) and `every_minutes`, \
+            "an entry needs a plain `name`, exactly one of `channel_id` (Discord), \
+             `slack_channel_id` (Slack) and `cookout_agent` with `cookout_channel` (cookout), \
+             exactly one of `at` (HH:MM) and `every_minutes`, \
              weekdays `mon` … `sun`, `quiet_hours` as HH:MM-HH:MM and a `prompt`"
         }
         "follow_ups" => {
@@ -1013,10 +1058,10 @@ impl Config {
                 }
             }
             let what = here("");
-            let target = destination(&what, watch.channel_id, watch.slack_channel_id.as_deref())?;
+            let target = destination(&what, watch.destination_fields())?;
             config.check_target(&what, &target)?;
             let Destination::Discord(channel_id) = target else {
-                config.check_slack_events(&what, &target)?;
+                config.check_events_route(&what, &target)?;
                 continue;
             };
             // A registered channel is checked when it is resolved.
@@ -1096,10 +1141,10 @@ impl Config {
                 );
             }
             let what = here("");
-            let target = destination(&what, watch.channel_id, watch.slack_channel_id.as_deref())?;
+            let target = destination(&what, watch.destination_fields())?;
             self.check_target(&what, &target)?;
             let Destination::Discord(channel_id) = target else {
-                self.check_slack_events(&what, &target)?;
+                self.check_events_route(&what, &target)?;
                 continue;
             };
             // A registered channel is checked when it is resolved.
@@ -1151,10 +1196,10 @@ impl Config {
                 );
             }
             let what = here("");
-            let target = destination(&what, watch.channel_id, watch.slack_channel_id.as_deref())?;
+            let target = destination(&what, watch.destination_fields())?;
             self.check_target(&what, &target)?;
             let Destination::Discord(channel_id) = target else {
-                self.check_slack_events(&what, &target)?;
+                self.check_events_route(&what, &target)?;
                 continue;
             };
             // A registered channel is checked when it is resolved.
@@ -1196,18 +1241,49 @@ impl Config {
                     bail!("{what}: its slack_channel_id is not listed under slack.channels");
                 }
             }
+            Destination::Cookout { agent, channel } => {
+                let Some(cookout) = &self.cookout else {
+                    bail!("{what}: cookout_agent needs a [cookout] table");
+                };
+                if cookout.agent(agent).is_none() {
+                    bail!("{what}: its cookout_agent is not listed under cookout.agent");
+                }
+                if !valid_cookout_channel(channel) {
+                    bail!(
+                        "{what}: cookout_channel is not a channel name on the board (1-80 \
+                         lowercase letters, digits or `-`)"
+                    );
+                }
+            }
         }
         Ok(())
     }
 
-    /// Event runs posting to a Slack channel: its executor must be read-only.
-    fn check_slack_events(&self, what: &str, target: &Destination) -> anyhow::Result<()> {
-        if let Destination::Slack(id) = target
-            && let Some(route) = self.slack.as_ref().and_then(|slack| slack.route(id))
-            && crate::source::read_only_problem(self, route.executor).is_some()
+    /// Event runs posting to a Slack channel or as a cookout agent: its
+    /// executor must be read-only.
+    fn check_events_route(&self, what: &str, target: &Destination) -> anyhow::Result<()> {
+        let (place, executor) = match target {
+            Destination::Discord(_) => return Ok(()),
+            Destination::Slack(id) => (
+                "Slack channel",
+                self.slack
+                    .as_ref()
+                    .and_then(|slack| slack.route(id))
+                    .map(|route| route.executor),
+            ),
+            Destination::Cookout { agent, .. } => (
+                "cookout agent",
+                self.cookout
+                    .as_ref()
+                    .and_then(|cookout| cookout.agent(agent))
+                    .map(|agent| agent.executor),
+            ),
+        };
+        if let Some(executor) = executor
+            && crate::source::read_only_problem(self, executor).is_some()
         {
             bail!(
-                "{what}: its Slack channel must use the `claude` executor with \
+                "{what}: its {place} must use the `claude` executor with \
                  `executors.claude.permission_mode = \"plan\"`, because the event text comes \
                  from strangers and the run is unattended; plan mode is the only read-only setting"
             );
@@ -2231,7 +2307,8 @@ events = ["ci_failure"]
             assert!(err.contains(entry), "{err}");
             assert!(
                 err.contains(
-                    "exactly one of `channel_id` (Discord) and `slack_channel_id` (Slack)"
+                    "exactly one of `channel_id` (Discord), `slack_channel_id` (Slack) and \
+                     `cookout_agent` with `cookout_channel` (cookout)"
                 ),
                 "{err}"
             );
@@ -2630,5 +2707,128 @@ events = ["ci_failure"]
             err.contains("[cookout]") && err.contains("unknown key"),
             "{err}"
         );
+    }
+
+    /// A config with a cookout agent `owner/shop` running `executor`, and
+    /// `entry` after it.
+    fn with_cookout_entry(executor: &str, entry: &str) -> String {
+        with_cookout(
+            "url = \"http://127.0.0.1:4000\"",
+            &cookout_agent("owner/shop", "COOKOUT_KEY_SHOP", "")
+                .replace("executor = \"t3\"", &format!("executor = \"{executor}\"")),
+        ) + entry
+    }
+
+    const COOKOUT_TARGET: &str = "cookout_agent = \"owner/shop\"\ncookout_channel = \"ops-2\"\n";
+
+    #[test]
+    fn schedules_and_watches_take_a_cookout_agent_and_channel() {
+        let shop = Destination::Cookout {
+            agent: "owner/shop".into(),
+            channel: "ops-2".into(),
+        };
+        let schedule = format!(
+            "[[schedules]]\nname = \"m\"\n{COOKOUT_TARGET}at = \"08:00\"\nprompt = \"x\"\n"
+        );
+        let config = parse_cookout(&with_cookout_entry("t3", &schedule)).unwrap();
+        assert_eq!(config.schedules[0].target, shop);
+        assert_eq!(shop.to_string(), "cookout channel ops-2 as owner/shop");
+
+        let watches = format!(
+            "[[github.watch]]\nrepo = \"owner/name\"\n{COOKOUT_TARGET}events = [\"ci_failure\"]\n\
+             [[sentry.watch]]\norg = \"example-org\"\nproject = \"example-project\"\n{COOKOUT_TARGET}\
+             [posthog]\nbase_url = \"https://posthog.example\"\n[[posthog.watch]]\nproject_id = 1\n{COOKOUT_TARGET}"
+        );
+        let config = parse_cookout(&with_cookout_entry("claude", &watches)).unwrap();
+        assert_eq!(config.github.watch[0].destination(), shop);
+        assert_eq!(config.sentry.watch[0].destination(), shop);
+        assert_eq!(config.posthog_watches()[0].destination(), shop);
+    }
+
+    #[test]
+    fn cookout_destination_errors_name_the_place_and_no_value() {
+        let schedule = |target: &str| {
+            format!("[[schedules]]\nname = \"m\"\n{target}at = \"08:00\"\nprompt = \"x\"\n")
+        };
+        let github = |target: &str| {
+            format!("[[github.watch]]\nrepo = \"owner/name\"\n{target}events = [\"ci_failure\"]\n")
+        };
+        let three = "exactly one of `channel_id` (Discord), `slack_channel_id` (Slack) and \
+                     `cookout_agent` with `cookout_channel` (cookout)";
+        let cases = [
+            (
+                with_cookout_entry("t3", &schedule("cookout_agent = \"owner/shop\"\n")),
+                // A schedule's own checks are reported by the table's rule.
+                three,
+            ),
+            (
+                with_cookout_entry("claude", &github("cookout_channel = \"ops\"\n")),
+                "github.watch[0] (line 30) needs both `cookout_agent` and `cookout_channel`, or neither",
+            ),
+            (
+                with_cookout_entry(
+                    "t3",
+                    &schedule(&format!("channel_id = 1002\n{COOKOUT_TARGET}")),
+                ),
+                three,
+            ),
+            (
+                with_cookout_entry(
+                    "claude",
+                    &github(&format!("channel_id = 1002\n{COOKOUT_TARGET}")),
+                ),
+                three,
+            ),
+            (
+                format!("{}\n{}", sample(), schedule(COOKOUT_TARGET)),
+                "schedules[0] (line 22): cookout_agent needs a [cookout] table",
+            ),
+            (
+                with_cookout_entry(
+                    "t3",
+                    &schedule(&COOKOUT_TARGET.replace("owner/shop", "owner/secret-x")),
+                ),
+                "its cookout_agent is not listed under cookout.agent",
+            ),
+            (
+                with_cookout_entry(
+                    "t3",
+                    &schedule(&COOKOUT_TARGET.replace("ops-2", "Ops_Secret")),
+                ),
+                "cookout_channel is not a channel name on the board (1-80 lowercase letters, \
+                 digits or `-`)",
+            ),
+            (
+                with_cookout_entry(
+                    "t3",
+                    &schedule(&COOKOUT_TARGET.replace("ops-2", &"a".repeat(81))),
+                ),
+                "cookout_channel is not a channel name on the board",
+            ),
+            (
+                with_cookout_entry("t3", &github(COOKOUT_TARGET)),
+                "github.watch[0] (line 30): its cookout agent must use the `claude` executor",
+            ),
+        ];
+        for (text, want) in cases {
+            let err = cookout_error(&text);
+            assert!(err.contains(want), "{err}\nwanted: {want}");
+            assert!(!err.contains("secret") && !err.contains("Secret"), "{err}");
+        }
+        // Sentry and PostHog watches keep the read-only rule as well.
+        for watch in [
+            format!(
+                "[[sentry.watch]]\norg = \"example-org\"\nproject = \"example-project\"\n{COOKOUT_TARGET}"
+            ),
+            format!(
+                "[posthog]\nbase_url = \"https://posthog.example\"\n[[posthog.watch]]\nproject_id = 1\n{COOKOUT_TARGET}"
+            ),
+        ] {
+            let err = cookout_error(&with_cookout_entry("t3", &watch));
+            assert!(
+                err.contains("its cookout agent must use the `claude` executor"),
+                "{err}"
+            );
+        }
     }
 }

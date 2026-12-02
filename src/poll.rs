@@ -865,12 +865,14 @@ pub(crate) mod tests {
             .with_timezone(&Utc)
     }
 
-    /// Records every posted message: Discord posts as their text, Slack
-    /// posts as their parts.
+    /// Records every posted message: Discord posts as their text, Slack and
+    /// cookout posts as their parts.
     #[derive(Default)]
     pub struct RecordingPoster {
         pub posts: Mutex<Vec<(u64, String)>>,
         pub slack_posts: Mutex<Vec<(String, Vec<String>)>>,
+        /// cookout posts as agent, channel and parts.
+        pub cookout_posts: Mutex<Vec<(String, String, Vec<String>)>>,
     }
 
     #[async_trait]
@@ -887,6 +889,11 @@ pub(crate) mod tests {
                     .lock()
                     .unwrap()
                     .push((id.clone(), message.slack.clone())),
+                Destination::Cookout { agent, channel } => self
+                    .cookout_posts
+                    .lock()
+                    .unwrap()
+                    .push((agent.clone(), channel.clone(), message.cookout.clone())),
             }
         }
     }

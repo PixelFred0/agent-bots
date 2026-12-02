@@ -126,13 +126,18 @@ pub struct SentryWatch {
     /// Project slug.
     pub project: String,
     /// A Discord channel (from `discord.channels`, or one that registers
-    /// itself): gives project and executor. Exactly one of this and
-    /// `slack_channel_id`.
+    /// itself): gives project and executor. Exactly one of this,
+    /// `slack_channel_id` and the cookout pair.
     #[serde(default)]
     pub channel_id: Option<u64>,
     /// A channel from `slack.channels`.
     #[serde(default)]
     pub slack_channel_id: Option<String>,
+    /// A `[[cookout.agent]]` that posts to `cookout_channel` on the board.
+    #[serde(default)]
+    pub cookout_agent: Option<String>,
+    #[serde(default)]
+    pub cookout_channel: Option<String>,
     /// Only issues seen in this environment.
     #[serde(default)]
     pub environment: Option<String>,
@@ -148,10 +153,18 @@ pub struct SentryWatch {
 }
 
 impl SentryWatch {
-    /// Where the watch posts; the config load checked the two fields.
+    /// Where the watch posts; the config load checked the fields.
     pub fn destination(&self) -> Destination {
-        crate::config::destination("", self.channel_id, self.slack_channel_id.as_deref())
-            .expect("checked at config load")
+        crate::config::destination("", self.destination_fields()).expect("checked at config load")
+    }
+
+    pub fn destination_fields(&self) -> crate::config::DestinationFields<'_> {
+        crate::config::DestinationFields {
+            channel_id: self.channel_id,
+            slack_channel_id: self.slack_channel_id.as_deref(),
+            cookout_agent: self.cookout_agent.as_deref(),
+            cookout_channel: self.cookout_channel.as_deref(),
+        }
     }
 
     fn name(&self) -> String {
@@ -1441,6 +1454,8 @@ mod tests {
             project: "example-project".into(),
             channel_id: Some(1002),
             slack_channel_id: None,
+            cookout_agent: None,
+            cookout_channel: None,
             environment: None,
             min_level: SentryLevel::Error,
             poll_secs: 120,

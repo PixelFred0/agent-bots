@@ -3862,6 +3862,7 @@ mod tests {
         let message = crate::source::Message {
             discord: String::new(),
             slack: vec!["part 1".into(), "part 2".into()],
+            cookout: Vec::new(),
             run: Some((
                 Conversation {
                     executor: ExecutorKind::T3,

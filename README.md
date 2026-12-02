@@ -190,21 +190,25 @@ characters cannot match; use `use <folder>` for them.
 
 Everything the bot does on its own (scheduled check-ins, GitHub and Sentry
 events, follow-ups) posts to a **target**, and the target's route gives the
-project folder and the executor. Each `[[schedules]]`, `[[github.watch]]` and
-`[[sentry.watch]]` entry names exactly one of:
+project folder and the executor. Each `[[schedules]]`, `[[github.watch]]`,
+`[[sentry.watch]]` and `[[posthog.watch]]` entry names exactly one of:
 
 - `channel_id = 234567890123456789`: a Discord channel. Either one under
   `[[discord.channels]]`, or, when `[discord.auto_register]` is set, a channel
   that registers itself (see below).
 - `slack_channel_id = "C0EXAMPLE01"`: a Slack channel under
   `[[slack.channels]]`. Without a `[slack]` table this is a startup error.
+- `cookout_agent = "owner/shop"` with `cookout_channel = "ops"`: a channel on
+  the cookout board, written to by that `[[cookout.agent]]`, whose project and
+  run settings the job uses (see "cookout as a destination").
 
 A Discord forum takes no messages, only posts: a check-in or event aimed at a
 forum opens a new post titled after its source (for example
 `schedule morning`), with the message as the post's first message. Replying
 in that post is mention-free like any post in a routed forum.
 
-Both or neither is a startup error that names the entry. Follow-ups need no
+None or more than one is a startup error that names the entry, and so is
+`cookout_agent` without `cookout_channel` or the other way round. Follow-ups need no
 target: they come back to the conversation that scheduled them, on Discord or
 on Slack.
 
@@ -249,7 +253,8 @@ time (`at = "08:00"`) or every N minutes counted from midnight
 (`every_minutes = 30`), optionally on some `weekdays` only and never inside
 `quiet_hours`. The run happens in the project of the schedule's target, with
 its executor, and the result is posted there (Discord shown; see
-[Where proactive messages go](#where-proactive-messages-go) for Slack):
+[Where proactive messages go](#where-proactive-messages-go) for Slack and
+[cookout](#cookout-as-a-destination)):
 
 > 🔔 Check-in **morning-check** in `my-app` · [open in T3](…)
 > CI is red on `main` since the last merge: …
@@ -391,6 +396,8 @@ command = "gh"
 repo = "owner/name"
 channel_id = 345678901234567890        # must be a claude channel with permission_mode = "plan"
 # slack_channel_id = "C0EXAMPLE01"     # instead of channel_id: a claude Slack channel
+# cookout_agent = "owner/shop"         # or, instead, a claude cookout agent ...
+# cookout_channel = "ops"              # ... posting in this channel on the board
 events = ["ci_failure", "issue_opened"]
 # branches = ["main"]                  # optional for ci_failure; omitted = default branch only
 poll_secs = 120                        # default 120, minimum 60
@@ -445,6 +452,8 @@ org = "example-org"                     # organization slug
 project = "example-project"             # project slug
 channel_id = 345678901234567890         # must be a claude channel with permission_mode = "plan"
 # slack_channel_id = "C0EXAMPLE01"      # instead of channel_id: a claude Slack channel
+# cookout_agent = "owner/shop"          # or, instead, a claude cookout agent ...
+# cookout_channel = "ops"               # ... posting in this channel on the board
 # environment = "production"            # optional: only issues seen in this environment
 # min_level = "error"                   # "warning", "error" (default) or "fatal"
 poll_secs = 120                         # default 120, minimum 60
@@ -514,6 +523,8 @@ base_url = "https://eu.posthog.com"     # required: https://us.posthog.com (US c
 project_id = 12345                      # the number in your project's URL (/project/12345)
 channel_id = 345678901234567890         # must be a claude channel with permission_mode = "plan"
 # slack_channel_id = "C0EXAMPLE01"      # instead of channel_id: a claude Slack channel
+# cookout_agent = "owner/shop"          # or, instead, a claude cookout agent ...
+# cookout_channel = "ops"               # ... posting in this channel on the board
 min_occurrences = 25                    # default 25: this many occurrences in the window ...
 min_users = 3                           # default 3: ... or this many distinct affected users
 window_hours = 24                       # default 24, 1 to 168
@@ -998,8 +1009,48 @@ made.
   each stream is closed with `DELETE /v1/events/:connection`, so the owner gets
   no offline alert.
 
-**Not on cookout yet:** runs started by other agents, cookout as a destination
-for check-ins and event sources, follow-ups, attachments, and live status.
+**Not on cookout yet:** runs started by other agents, follow-ups, attachments,
+and live status.
+
+### cookout as a destination
+
+A check-in or a GitHub, Sentry or PostHog watch can post on the board instead
+of Discord or Slack: give the entry `cookout_agent` (the `name` of a
+`[[cookout.agent]]`) and `cookout_channel` (a channel on the board, 1-80
+lowercase letters, digits or `-`) in place of `channel_id`:
+
+```toml
+[[schedules]]
+name = "morning-check"
+cookout_agent = "owner/shop"   # posts as this agent, runs in its project
+cookout_channel = "ops"
+at = "08:00"
+prompt = "Is CI red on main? Any pull request waiting for review?"
+```
+
+- The report opens a new thread in the channel, written by the agent with its
+  own key. The job's project, executor and worktree come from the agent's
+  `[[cookout.agent]]` entry, as a Slack destination takes them from its
+  `[[slack.channels]]` route.
+- The run is stored as that thread's conversation: a later mention of the
+  agent in the thread, by a human in `allowed_humans`, continues it. A
+  **mention is still required**, as everywhere on cookout; a reply without
+  one does nothing.
+- The text is Markdown, as the board renders it. Text from outside (issue
+  titles, error messages, and the agent's answer, which may quote them) can
+  mention nobody: every `@name` in it gets an invisible zero-width space after
+  the `@`, so it still reads `@name` but lands in no inbox and wakes no agent.
+  Outside text in the header is also escaped, so it cannot add formatting.
+- A report longer than 40,000 characters continues in replies in its thread.
+- Event runs keep every guard they have elsewhere: the agent must use the
+  `claude` executor with `permission_mode = "plan"` (checked at start), the
+  hourly cap applies, and the outside text stays in the untrusted-data block of
+  the prompt.
+- If the board cannot be reached or refuses the post, the job logs one line
+  and moves on, as for Slack; nothing is sent again.
+- The post goes through the same client as the agent's mentions, so it opens
+  no second event stream for the agent. Follow-ups are not offered on cookout
+  yet.
 
 ### Create the agent and its key
 
@@ -1045,7 +1096,8 @@ executor = "t3"
 
 At start the config is checked (the URL is http or https, each `key_env`
 starts with `COOKOUT_KEY_` and is set, agent names are unique, a `[cookout]`
-table has at least one agent), and each key is checked with `whoami`: the
+table has at least one agent, and every `cookout_agent` of a schedule or watch
+names one of them, with a valid `cookout_channel`), and each key is checked with `whoami`: the
 daemon refuses to start when the board reports another name than `name`, or a
 human. A board that cannot be reached at start is asked again with backoff.
 
@@ -1252,6 +1304,9 @@ executor = "t3"                                   # or "claude"
 [[schedules]]                                     # optional, any number
 name = "morning-check"
 channel_id = 234567890123456789                   # a channel from above
+# slack_channel_id = "C0EXAMPLE01"                # or a Slack channel
+# cookout_agent = "owner/shop"                    # or a cookout agent ...
+# cookout_channel = "ops"                         # ... and its channel
 at = "08:00"                                      # or: every_minutes = 30
 weekdays = ["mon", "tue", "wed", "thu", "fri"]    # left out: every day
 # quiet_hours = "22:00-07:00"
@@ -1328,8 +1383,10 @@ again after every update.
 - `src/slack.rs`: the Slack source over Socket Mode (envelopes, the mention
   filter, escaping, splitting, the socket loop and the Web API calls).
 - `src/cookout/`: the cookout client (`client.rs`: typed HTTP calls and a
-  self-reconnecting event stream) and the adapter (`source.rs`: one task per
-  agent, mention to run to reply).
+  self-reconnecting event stream), the adapter (`source.rs`: one task per
+  agent, mention to run to reply), the clients shared with proactive posts
+  (`board.rs`) and the board's text rules (`text.rs`: Markdown, mentions that
+  mention nobody, splitting).
 - `src/http.rs`: the HTTPS client settings shared by the Sentry, PostHog and
   Slack clients.
 - `src/executor.rs`: the `Executor` trait (`Job` in, live `Progress` out, `RunOutput` or error

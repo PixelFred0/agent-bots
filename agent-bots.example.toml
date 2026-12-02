@@ -62,6 +62,10 @@ channel_id = 234567890123456789    # a channel from above: gives project and exe
 # Or a channel that registers itself (needs [discord.auto_register]; idle
 # until it registers), or a Slack channel instead of channel_id:
 # slack_channel_id = "C0EXAMPLE01" # a channel under [[slack.channels]]
+# or a channel on a cookout board, written by a [[cookout.agent]] below,
+# which then gives project and executor:
+# cookout_agent = "owner/shop"     # the agent's name under [[cookout.agent]]
+# cookout_channel = "ops"          # 1-80 lowercase letters, digits or -
 at = "08:00"                       # daily, local time; or: every_minutes = 30
 weekdays = ["mon", "tue", "wed", "thu", "fri"]   # left out: every day
 # quiet_hours = "22:00-07:00"      # ticks in this window are skipped

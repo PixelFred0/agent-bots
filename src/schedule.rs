@@ -142,6 +142,8 @@ struct RawSchedule {
     name: String,
     channel_id: Option<u64>,
     slack_channel_id: Option<String>,
+    cookout_agent: Option<String>,
+    cookout_channel: Option<String>,
     /// Daily at this local time, `HH:MM`.
     at: Option<String>,
     /// Every N minutes, counted from local midnight.
@@ -198,8 +200,12 @@ impl TryFrom<RawSchedule> for Schedule {
         }
         let target = crate::config::destination(
             &format!("schedule `{name}`"),
-            raw.channel_id,
-            raw.slack_channel_id.as_deref(),
+            crate::config::DestinationFields {
+                channel_id: raw.channel_id,
+                slack_channel_id: raw.slack_channel_id.as_deref(),
+                cookout_agent: raw.cookout_agent.as_deref(),
+                cookout_channel: raw.cookout_channel.as_deref(),
+            },
         )?;
         let schedule = Schedule {
             name,
