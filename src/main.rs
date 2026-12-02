@@ -4,6 +4,7 @@
 
 mod config;
 mod conversation;
+mod cookout;
 mod discord;
 mod executor;
 mod followup;
