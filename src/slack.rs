@@ -27,15 +27,15 @@ use reqwest::Url;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Config, ConversationMode, ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, Batched, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, clock,
-    decide_message, is_reset_for, one_line, project_name,
+    self, Batches, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, Turn, TurnItem,
+    TurnNotes, clock, decide_message, is_reset_for, one_line, project_name,
 };
 use crate::executor::{self, Executors, Progress};
 use crate::followup;
@@ -1119,9 +1119,38 @@ pub struct SlackBot {
     pub store: Arc<Store>,
     pub locks: Arc<ConversationLocks>,
     pub api: Arc<dyn SlackApi>,
+    /// The batches waiting in mention-free channels.
+    pub batches: Batches<TurnItem<Mention>, String>,
 }
 
 const PLATFORM: Platform = Platform::Slack;
+
+/// Slack's notes for [`conversation::take_turn`]. Every text is escaped
+/// except the queued note of a mention that queues on its own.
+struct SlackNotes<'a>(&'a SlackBot);
+
+#[async_trait]
+impl TurnNotes for SlackNotes<'_> {
+    const PLATFORM: Platform = PLATFORM;
+    type Message = Mention;
+    type Note = String;
+
+    async fn say(&self, at: &Mention, text: &str) -> Option<String> {
+        self.0.say(at, &escape(text)).await
+    }
+
+    async fn say_queued(&self, at: &Mention) -> Option<String> {
+        self.0.say(at, QUEUED_NOTE).await
+    }
+
+    async fn update(&self, at: &Mention, ts: &String, text: &str) {
+        self.0.update(at, ts, &escape(text)).await
+    }
+
+    async fn remove(&self, at: &Mention, ts: &String) {
+        self.0.remove_note(at, ts).await
+    }
+}
 
 impl SlackBot {
     /// Posts bot-written text (already safe) in the mention's place.
@@ -1146,85 +1175,30 @@ impl SlackBot {
         }
     }
 
-    /// Waits for the conversation's turn. In a mention-free channel the
-    /// messages that arrive during a run are batched into one task (see
-    /// [`ConversationLocks::lock_or_batch`]); elsewhere each mention queues
-    /// on its own. Returns the guard, the message to answer (the batch's
-    /// last), the task and whether it counts as a mention for the decision;
-    /// `None` when there is nothing more to do for this message.
+    /// Waits for the conversation's turn (see [`conversation::take_turn`]):
+    /// a mention-free channel batches, elsewhere each mention queues on its
+    /// own. `None` when there is nothing more to do for this message.
     async fn take_turn(
         &self,
         route: &SlackChannel,
         id: &str,
         mention: Mention,
-    ) -> Option<(OwnedMutexGuard<()>, Mention, String, bool)> {
-        if route.require_mention {
-            let lock = self.locks.for_conversation(PLATFORM, id);
-            let Some((guard, queued)) =
-                conversation::lock_or_queue(&lock, || self.say(&mention, QUEUED_NOTE)).await
-            else {
-                self.say(&mention, &escape(conversation::QUEUE_FULL_NOTE))
-                    .await;
-                return None;
-            };
-            if let Some(ts) = queued {
-                self.remove_note(&mention, &ts).await;
-            }
-            let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
-            return Some((guard, mention, task, mentions_bot));
-        }
-        let place = mention.clone();
-        let batched = self
-            .locks
-            .lock_or_batch(
-                PLATFORM,
-                id,
-                mention,
-                |count| {
-                    let place = &place;
-                    async move {
-                        self.say(place, &escape(&conversation::batch_note(count)))
-                            .await
-                    }
-                },
-                |ts: String, count| {
-                    let place = &place;
-                    async move {
-                        self.update(place, &ts, &escape(&conversation::batch_note(count)))
-                            .await
-                    }
-                },
-            )
-            .await;
-        let (guard, mut items, note) = match batched {
-            Batched::Run { guard, items, note } => (guard, items, note),
-            Batched::Joined => return None,
-            Batched::Full => {
-                self.say(&place, &escape(conversation::QUEUE_FULL_NOTE))
-                    .await;
-                return None;
-            }
+    ) -> Option<Turn<Mention>> {
+        let item = TurnItem {
+            task: mention.task.clone(),
+            mentions_bot: mention.mentions_bot,
+            msg: mention,
         };
-        if let Some(ts) = note {
-            self.remove_note(&place, &ts).await;
-        }
-        if items.len() == 1 {
-            let mention = items.pop()?;
-            let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
-            return Some((guard, mention, task, mentions_bot));
-        }
-        let combined =
-            conversation::combine(items.iter().map(|m| (m.task.as_str(), m.mentions_bot)));
-        let last = items.pop()?;
-        if combined.dropped > 0 {
-            self.say(
-                &last,
-                &escape(&conversation::dropped_by_new_note(combined.dropped)),
-            )
-            .await;
-        }
-        let (task, mentions_bot) = combined.as_message();
-        Some((guard, last, task, mentions_bot))
+        conversation::take_turn(
+            &self.locks,
+            &self.batches,
+            &SlackNotes(self),
+            id,
+            item,
+            !route.require_mention,
+            Some(conversation::QUEUE_FULL_NOTE),
+        )
+        .await
     }
 
     /// Removes a queued note once its run starts (see
@@ -1316,8 +1290,13 @@ impl MentionHandler for SlackBot {
             return;
         };
         let id = mention.conversation_id();
-        let Some((_guard, mention, task, mentions_bot)) =
-            self.take_turn(&route, &id, mention).await
+        let Some(Turn {
+            guard: _guard,
+            msg: mention,
+            task,
+            mentions_bot,
+            ..
+        }) = self.take_turn(&route, &id, mention).await
         else {
             return;
         };
@@ -1623,6 +1602,7 @@ impl Source for SlackSource {
             executors: self.executors,
             store: self.store,
             locks: self.locks,
+            batches: Batches::default(),
             api: self.paced,
         };
         SocketMode {
@@ -2762,6 +2742,7 @@ mod tests {
             executors: Arc::new(executors),
             store: store.clone(),
             locks: Arc::new(ConversationLocks::default()),
+            batches: Batches::default(),
             api: api.clone(),
         });
         let (listener, _connector, task) = start(api.clone(), bot).await;
@@ -2883,6 +2864,7 @@ mod tests {
             executors: Arc::new(executors),
             store: Arc::new(Store::open_in_memory().unwrap()),
             locks: Arc::new(ConversationLocks::default()),
+            batches: Batches::default(),
             api,
         };
         let config = slack_config(Some(TEAM), ConversationMode::Fresh);
@@ -2922,6 +2904,7 @@ mod tests {
             executors: Arc::new(executors),
             store: store.clone(),
             locks: Arc::new(ConversationLocks::default()),
+            batches: Batches::default(),
             api: api.clone(),
         };
         let config = slack_config(Some(TEAM), ConversationMode::Continue);
@@ -3139,6 +3122,7 @@ mod tests {
             executors: Arc::new(HashMap::from([(ExecutorKind::T3, executor)])),
             store: Arc::new(Store::open_in_memory().unwrap()),
             locks: Arc::new(ConversationLocks::default()),
+            batches: Batches::default(),
             api,
         }
     }
@@ -3671,6 +3655,7 @@ mod tests {
             executors: Arc::new(executors),
             store: store.clone(),
             locks: Arc::new(ConversationLocks::default()),
+            batches: Batches::default(),
             api: api.clone(),
         };
         // The owner's own channel conversation, with a pending follow-up.
@@ -3780,6 +3765,7 @@ mod tests {
             executors: executors.clone(),
             store: store.clone(),
             locks: locks.clone(),
+            batches: Batches::default(),
             api: api.clone(),
         };
         bot.handle(slack_mention("start", Some(thread))).await;
@@ -4018,6 +4004,7 @@ mod tests {
             executors: executors.clone(),
             store: store.clone(),
             locks: locks.clone(),
+            batches: Batches::default(),
             api: api.clone(),
         };
 
@@ -4123,6 +4110,7 @@ mod tests {
             executors: Arc::new(executors),
             store: store.clone(),
             locks: Arc::new(ConversationLocks::default()),
+            batches: Batches::default(),
             api: api.clone(),
         };
         bot.handle(slack_mention("start", None)).await;
@@ -4191,6 +4179,7 @@ mod tests {
             )])),
             store: store.clone(),
             locks: Arc::new(ConversationLocks::default()),
+            batches: Batches::default(),
             api: api.clone(),
         };
 

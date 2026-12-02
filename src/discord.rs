@@ -24,7 +24,8 @@ use crate::config::{
     ChannelKind, ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind,
 };
 use crate::conversation::{
-    self, Batched, Decision, Incoming, Notes, Platform, clock, is_reset_for, one_line,
+    self, Batches, Decision, Incoming, Notes, Platform, Turn, TurnItem, TurnNotes, clock,
+    is_reset_for, one_line,
 };
 pub use crate::conversation::{ConversationLocks, project_name};
 use crate::executor::{Executors, Job, Progress};
@@ -483,6 +484,7 @@ impl Source for DiscordSource {
             bot_id: OnceLock::new(),
             store: self.store,
             conversations: self.locks,
+            batches: Batches::default(),
             parents: Mutex::new(HashMap::new()),
         };
         let mut client = Client::builder(&self.token, intents)
@@ -498,6 +500,8 @@ struct Handler {
     store: Arc<Store>,
     bot_id: OnceLock<UserId>,
     conversations: Arc<ConversationLocks>,
+    /// The batches waiting under mention-free routes.
+    batches: Batches<TurnItem<Message>, Message>,
     parents: Mutex<HashMap<u64, Option<u64>>>,
     /// Channels that registered themselves, loaded from the store at startup
     /// or, when it could not be opened then, once it opens.
@@ -1227,23 +1231,11 @@ impl EventHandler for Handler {
     }
 }
 
-/// A message's turn in its conversation: see [`Handler::take_turn`].
-struct Turn {
-    guard: tokio::sync::OwnedMutexGuard<()>,
-    /// The message to answer: the batch's last.
-    msg: Message,
-    task: String,
-    /// Whether the task counts as a mention for the decision.
-    mentions_bot: bool,
-    /// One message, not a batch: a reply to an answer may continue its run.
-    single: bool,
-}
-
 impl Handler {
-    /// Waits for the conversation's turn. Under a mention-free route the
-    /// messages that arrive during a run are batched into one task
-    /// ([`ConversationLocks::lock_or_batch`]); elsewhere each mention queues
-    /// on its own. `None` when nothing more is to be done for this message.
+    /// Waits for the conversation's turn (see [`conversation::take_turn`]):
+    /// under a mention-free route messages batch, elsewhere each mention
+    /// queues on its own. `None` when nothing more is to be done for this
+    /// message.
     async fn take_turn(
         &self,
         ctx: &Ctx,
@@ -1251,91 +1243,46 @@ impl Handler {
         task: String,
         mentions_bot: bool,
         route: Option<&ChannelRoute>,
-    ) -> Option<Turn> {
+    ) -> Option<Turn<Message>> {
+        // Unbatched, the lock serializes registering a channel too, not
+        // only its runs.
         let channel = msg.channel_id.get();
-        if !batches(route) {
-            // Serializes registering a channel too, not only its runs.
-            let lock = self.conversations.for_key(channel);
-            let Some((guard, queued)) = conversation::lock_or_queue(&lock, || {
-                send_one(ctx, &msg, conversation::QUEUED_NOTE)
-            })
-            .await
-            else {
-                if let Some(text) = queue_full_reply(route) {
-                    send_one(ctx, &msg, text).await;
-                }
-                return None;
-            };
-            if let Some(note) = queued {
-                remove_note(ctx, &note).await;
-            }
-            return Some(Turn {
-                guard,
+        conversation::take_turn(
+            &self.conversations,
+            &self.batches,
+            &DiscordNotes(ctx),
+            &channel.to_string(),
+            TurnItem {
                 msg,
                 task,
                 mentions_bot,
-                single: true,
-            });
-        }
-        let place = msg.clone();
-        let batched = self
-            .conversations
-            .lock_or_batch(
-                Platform::Discord,
-                &channel.to_string(),
-                (msg, task, mentions_bot),
-                |count| {
-                    let place = &place;
-                    async move { send_one(ctx, place, &conversation::batch_note(count)).await }
-                },
-                |note: Message, count| async move {
-                    edit(ctx, Some(&note), &conversation::batch_note(count)).await
-                },
-            )
-            .await;
-        let (guard, mut items, note) = match batched {
-            Batched::Run { guard, items, note } => (guard, items, note),
-            Batched::Joined => return None,
-            Batched::Full => {
-                send_one(ctx, &place, conversation::QUEUE_FULL_NOTE).await;
-                return None;
-            }
-        };
-        if let Some(note) = note {
-            remove_note(ctx, &note).await;
-        }
-        if items.len() == 1 {
-            let (msg, task, mentions_bot) = items.pop()?;
-            return Some(Turn {
-                guard,
-                msg,
-                task,
-                mentions_bot,
-                single: true,
-            });
-        }
-        let combined = conversation::combine(
-            items
-                .iter()
-                .map(|(_, task, mentions)| (task.as_str(), *mentions)),
-        );
-        let (msg, _, _) = items.pop()?;
-        if combined.dropped > 0 {
-            send_one(
-                ctx,
-                &msg,
-                &conversation::dropped_by_new_note(combined.dropped),
-            )
-            .await;
-        }
-        let (task, mentions_bot) = combined.as_message();
-        Some(Turn {
-            guard,
-            msg,
-            task,
-            mentions_bot,
-            single: false,
-        })
+            },
+            batches(route),
+            queue_full_reply(route),
+        )
+        .await
+    }
+}
+
+/// Discord's notes for [`conversation::take_turn`].
+struct DiscordNotes<'a>(&'a Ctx);
+
+#[async_trait]
+impl TurnNotes for DiscordNotes<'_> {
+    const PLATFORM: Platform = Platform::Discord;
+    type Message = Message;
+    type Note = Message;
+
+    async fn say(&self, at: &Message, text: &str) -> Option<Message> {
+        send_one(self.0, at, text).await
+    }
+
+    async fn update(&self, _at: &Message, note: &Message, text: &str) {
+        edit(self.0, Some(note), text).await
+    }
+
+    async fn remove(&self, _at: &Message, note: &Message) {
+        remove_note(self.0, note).await
     }
 }
 

@@ -2,7 +2,6 @@
 //! run, continue one, reset the conversation, or refuse. Discord and Slack
 //! adapters both call this; they own only how messages arrive and are shown.
 
-use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -305,10 +304,22 @@ pub struct ConversationLocks {
     locks: Mutex<LockMap>,
     /// Oldest first.
     forgotten: Mutex<VecDeque<(Platform, String)>>,
-    /// The batch waiting in each conversation of a mention-free channel (see
-    /// [`ConversationLocks::lock_or_batch`]); each holds a `Batch<T, N>` of
-    /// the platform's own types. An entry exists only while a batch waits.
-    batches: Mutex<HashMap<(Platform, String), Arc<dyn Any + Send + Sync>>>,
+}
+
+/// The batch waiting in each conversation of one platform's mention-free
+/// channels (see [`Batches::lock_or_batch`]), keyed by conversation id. Each
+/// adapter owns one with its own item and note types. An entry exists only
+/// while a batch waits.
+pub struct Batches<T, N> {
+    open: Mutex<HashMap<String, Arc<Batch<T, N>>>>,
+}
+
+impl<T, N> Default for Batches<T, N> {
+    fn default() -> Self {
+        Self {
+            open: Mutex::new(HashMap::new()),
+        }
+    }
 }
 
 /// Messages that arrived in one conversation while a run was going, in
@@ -342,7 +353,7 @@ impl<T, N: Clone> Batch<T, N> {
     }
 }
 
-/// What [`ConversationLocks::lock_or_batch`] made of a message.
+/// What [`Batches::lock_or_batch`] made of a message.
 pub enum Batched<T, N> {
     /// Run these messages (in order) as one task. `note` is the batch's
     /// queued note, to remove now.
@@ -450,6 +461,7 @@ impl ConversationLocks {
     }
 
     /// The lock of a Discord conversation (channel or thread id).
+    #[cfg(test)]
     pub fn for_key(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
         self.for_conversation(Platform::Discord, &key.to_string())
     }
@@ -481,15 +493,27 @@ impl ConversationLocks {
             .contains(&(platform, id.to_string()))
     }
 
-    /// Takes the conversation's lock for `item`, batching in a mention-free
+    /// A run was saved for the conversation, or a later reset deleted its
+    /// stored run: the store is right again.
+    pub fn saved(&self, platform: Platform, id: &str) {
+        self.forgotten
+            .lock()
+            .unwrap()
+            .retain(|(p, i)| !(*p == platform && i == id));
+    }
+}
+
+impl<T, N: Clone> Batches<T, N> {
+    /// Takes the conversation's lock (from `locks`) for `item`, batching in a mention-free
     /// channel: when a run holds the lock, the message joins the batch that
     /// waits for it, or starts one. The first message of a batch posts the
     /// note (`post(count)`), waits for the lock and then takes every message
     /// that joined until it got the lock, so a batch is never split; a
     /// message that joins edits the note to the new count (`edit`). At most
     /// [`MAX_WAITING`] messages wait in one batch.
-    pub async fn lock_or_batch<T, N, P, PF, E, EF>(
+    pub async fn lock_or_batch<P, PF, E, EF>(
         &self,
+        locks: &ConversationLocks,
         platform: Platform,
         id: &str,
         item: T,
@@ -497,14 +521,12 @@ impl ConversationLocks {
         edit: E,
     ) -> Batched<T, N>
     where
-        T: Send + 'static,
-        N: Clone + Send + 'static,
         P: FnOnce(usize) -> PF,
         PF: Future<Output = Option<N>>,
         E: Fn(N, usize) -> EF,
         EF: Future<Output = ()>,
     {
-        let lock = self.for_conversation(platform, id);
+        let lock = locks.for_conversation(platform, id);
         if let Ok(guard) = lock.clone().try_lock_owned() {
             return Batched::Run {
                 guard,
@@ -512,14 +534,11 @@ impl ConversationLocks {
                 note: None,
             };
         }
-        let key = (platform, id.to_string());
+        let key = id.to_string();
         let (batch, first) = {
-            let mut batches = self.batches.lock().unwrap();
+            let mut batches = self.open.lock().unwrap();
             match batches.get(&key).cloned() {
-                Some(open) => {
-                    let batch = open
-                        .downcast::<Batch<T, N>>()
-                        .expect("one batch type per platform");
+                Some(batch) => {
                     {
                         let mut items = batch.items.lock().unwrap();
                         if items.len() >= MAX_WAITING {
@@ -551,28 +570,17 @@ impl ConversationLocks {
         }
         let guard = lock.lock_owned().await;
         let items = {
-            let mut batches = self.batches.lock().unwrap();
-            if batches.get(&key).is_some_and(|open| {
-                std::ptr::eq(
-                    Arc::as_ptr(open) as *const (),
-                    Arc::as_ptr(&batch) as *const (),
-                )
-            }) {
+            let mut batches = self.open.lock().unwrap();
+            if batches
+                .get(&key)
+                .is_some_and(|open| Arc::ptr_eq(open, &batch))
+            {
                 batches.remove(&key);
             }
             std::mem::take(&mut *batch.items.lock().unwrap())
         };
         let note = batch.note.lock().await.0.take();
         Batched::Run { guard, items, note }
-    }
-
-    /// A run was saved for the conversation, or a later reset deleted its
-    /// stored run: the store is right again.
-    pub fn saved(&self, platform: Platform, id: &str) {
-        self.forgotten
-            .lock()
-            .unwrap()
-            .retain(|(p, i)| !(*p == platform && i == id));
     }
 }
 
@@ -645,6 +653,144 @@ where
     let guard = lock.clone().lock_owned().await;
     drop(waiting);
     Some((guard, note))
+}
+
+/// The platform parts of [`take_turn`]: how one chat says, edits and
+/// removes a note.
+#[async_trait::async_trait]
+pub trait TurnNotes: Sync {
+    const PLATFORM: Platform;
+    /// The incoming message a turn answers, and that notes reply to.
+    type Message: Clone + Send + Sync;
+    /// A posted note, for later edits and its removal.
+    type Note: Clone + Send + Sync;
+
+    /// Posts bot-written `text` at `at`; the note, when one was posted.
+    async fn say(&self, at: &Self::Message, text: &str) -> Option<Self::Note>;
+
+    /// Posts [`QUEUED_NOTE`] for a message queued on its own.
+    async fn say_queued(&self, at: &Self::Message) -> Option<Self::Note> {
+        self.say(at, QUEUED_NOTE).await
+    }
+
+    /// Replaces a note's text.
+    async fn update(&self, at: &Self::Message, note: &Self::Note, text: &str);
+
+    /// Removes a queued note once its run starts.
+    async fn remove(&self, at: &Self::Message, note: &Self::Note);
+}
+
+/// One incoming message: the message, its task and whether it mentions the
+/// bot. What a batch holds.
+#[derive(Debug, Clone)]
+pub struct TurnItem<M> {
+    pub msg: M,
+    pub task: String,
+    pub mentions_bot: bool,
+}
+
+/// A message's turn in its conversation: see [`take_turn`].
+pub struct Turn<M> {
+    pub guard: tokio::sync::OwnedMutexGuard<()>,
+    /// The message to answer: the batch's last.
+    pub msg: M,
+    pub task: String,
+    /// Whether the task counts as a mention for the decision.
+    pub mentions_bot: bool,
+    /// One message, not a batch.
+    pub single: bool,
+}
+
+/// Waits for the conversation's turn. When `batching` (a mention-free
+/// route), the messages that arrive during a run are batched into one task
+/// ([`Batches::lock_or_batch`]); otherwise each queues on its own with
+/// [`QUEUED_NOTE`], removed when its turn comes. A message that finds the
+/// queue full is told `full`, when given. `None` when nothing more is to be
+/// done for this message.
+pub async fn take_turn<P: TurnNotes>(
+    locks: &ConversationLocks,
+    batches: &Batches<TurnItem<P::Message>, P::Note>,
+    notes: &P,
+    id: &str,
+    item: TurnItem<P::Message>,
+    batching: bool,
+    full: Option<&str>,
+) -> Option<Turn<P::Message>> {
+    if !batching {
+        let lock = locks.for_conversation(P::PLATFORM, id);
+        let Some((guard, queued)) = lock_or_queue(&lock, || notes.say_queued(&item.msg)).await
+        else {
+            if let Some(text) = full {
+                notes.say(&item.msg, text).await;
+            }
+            return None;
+        };
+        if let Some(note) = queued {
+            notes.remove(&item.msg, &note).await;
+        }
+        return Some(Turn {
+            guard,
+            msg: item.msg,
+            task: item.task,
+            mentions_bot: item.mentions_bot,
+            single: true,
+        });
+    }
+    let place = item.msg.clone();
+    let batched = batches
+        .lock_or_batch(
+            locks,
+            P::PLATFORM,
+            id,
+            item,
+            |count| {
+                let place = &place;
+                async move { notes.say(place, &batch_note(count)).await }
+            },
+            |note: P::Note, count| {
+                let place = &place;
+                async move { notes.update(place, &note, &batch_note(count)).await }
+            },
+        )
+        .await;
+    let (guard, mut items, note) = match batched {
+        Batched::Run { guard, items, note } => (guard, items, note),
+        Batched::Joined => return None,
+        Batched::Full => {
+            if let Some(text) = full {
+                notes.say(&place, text).await;
+            }
+            return None;
+        }
+    };
+    if let Some(note) = note {
+        notes.remove(&place, &note).await;
+    }
+    if items.len() == 1 {
+        let item = items.pop()?;
+        return Some(Turn {
+            guard,
+            msg: item.msg,
+            task: item.task,
+            mentions_bot: item.mentions_bot,
+            single: true,
+        });
+    }
+    let combined = combine(items.iter().map(|i| (i.task.as_str(), i.mentions_bot)));
+    let last = items.pop()?;
+    if combined.dropped > 0 {
+        notes
+            .say(&last.msg, &dropped_by_new_note(combined.dropped))
+            .await;
+    }
+    let (task, mentions_bot) = combined.as_message();
+    Some(Turn {
+        guard,
+        msg: last.msg,
+        task,
+        mentions_bot,
+        single: false,
+    })
 }
 
 /// What the queued note becomes when it cannot be deleted.
@@ -915,16 +1061,18 @@ mod tests {
 
     fn batch_message(
         locks: &Arc<ConversationLocks>,
+        batches: &Arc<Batches<&'static str, &'static str>>,
         chat: &Arc<Chat>,
         id: &'static str,
         text: &'static str,
     ) -> tokio::task::JoinHandle<Option<(tokio::sync::OwnedMutexGuard<()>, Vec<&'static str>)>>
     {
-        let (locks, chat) = (locks.clone(), chat.clone());
+        let (locks, batches, chat) = (locks.clone(), batches.clone(), chat.clone());
         tokio::spawn(async move {
             let chat2 = chat.clone();
-            match locks
+            match batches
                 .lock_or_batch(
+                    &locks,
                     Platform::Slack,
                     id,
                     text,
@@ -962,21 +1110,24 @@ mod tests {
     #[tokio::test]
     async fn three_messages_during_a_run_become_one_note_and_one_follow_on_job() {
         let locks = Arc::new(ConversationLocks::default());
+        let batches = Arc::new(Batches::default());
         let chat = Arc::new(Chat::default());
-        let first = batch_message(&locks, &chat, "C1", "first").await.unwrap();
+        let first = batch_message(&locks, &batches, &chat, "C1", "first")
+            .await
+            .unwrap();
         let (running, items) = first.unwrap();
         assert_eq!(items, ["first"]);
 
-        let leader = batch_message(&locks, &chat, "C1", "one");
+        let leader = batch_message(&locks, &batches, &chat, "C1", "one");
         settle("the note", || chat.posted.lock().unwrap().len() == 1).await;
         assert!(
-            batch_message(&locks, &chat, "C1", "two")
+            batch_message(&locks, &batches, &chat, "C1", "two")
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
-            batch_message(&locks, &chat, "C1", "three")
+            batch_message(&locks, &batches, &chat, "C1", "three")
                 .await
                 .unwrap()
                 .is_none()
@@ -1011,29 +1162,31 @@ mod tests {
         assert_eq!(job.prompt, "one\n\ntwo\n\nthree");
         assert_eq!(job.continue_from.as_deref(), Some("thread-1"));
         // The batch is gone: the next message runs at once.
-        assert!(locks.batches.lock().unwrap().is_empty());
+        assert!(batches.open.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_batch_holds_at_most_max_waiting_and_a_failed_run_still_releases_it() {
         let locks = Arc::new(ConversationLocks::default());
+        let batches = Arc::new(Batches::default());
         let chat = Arc::new(Chat::default());
-        let (running, _) = batch_message(&locks, &chat, "C2", "first")
+        let (running, _) = batch_message(&locks, &batches, &chat, "C2", "first")
             .await
             .unwrap()
             .unwrap();
-        let leader = batch_message(&locks, &chat, "C2", "m0");
+        let leader = batch_message(&locks, &batches, &chat, "C2", "m0");
         settle("the note", || chat.posted.lock().unwrap().len() == 1).await;
         for _ in 1..MAX_WAITING {
             assert!(
-                batch_message(&locks, &chat, "C2", "m")
+                batch_message(&locks, &batches, &chat, "C2", "m")
                     .await
                     .unwrap()
                     .is_none()
             );
         }
-        let full = locks
+        let full = batches
             .lock_or_batch(
+                &locks,
                 Platform::Slack,
                 "C2",
                 "one too many",
@@ -1055,8 +1208,10 @@ mod tests {
     #[tokio::test]
     async fn racing_joiners_leave_the_note_showing_the_number_waiting() {
         let locks = Arc::new(ConversationLocks::default());
-        let (running, _) = match locks
+        let batches = Arc::new(Batches::default());
+        let (running, _) = match batches
             .lock_or_batch(
+                &locks,
                 Platform::Slack,
                 "C3",
                 0usize,
@@ -1071,10 +1226,12 @@ mod tests {
         let gate = Arc::new(tokio::sync::Notify::new());
         let edits = Arc::new(Mutex::new(Vec::new()));
         let spawn = |n: usize| {
-            let (locks, gate, edits) = (locks.clone(), gate.clone(), edits.clone());
+            let (locks, batches, gate, edits) =
+                (locks.clone(), batches.clone(), gate.clone(), edits.clone());
             tokio::spawn(async move {
-                let result = locks
+                let result = batches
                     .lock_or_batch(
+                        &locks,
                         Platform::Slack,
                         "C3",
                         n,
@@ -1096,18 +1253,17 @@ mod tests {
         };
         let leader = spawn(1);
         settle("the batch opens", || {
-            !locks.batches.lock().unwrap().is_empty()
+            !batches.open.lock().unwrap().is_empty()
         })
         .await;
         let joiners: Vec<_> = (2..=MAX_WAITING).map(spawn).collect();
         settle("all joined", || {
-            locks
-                .batches
+            batches
+                .open
                 .lock()
                 .unwrap()
                 .values()
                 .next()
-                .and_then(|b| b.clone().downcast::<Batch<usize, &str>>().ok())
                 .is_some_and(|b| b.items.lock().unwrap().len() == MAX_WAITING)
         })
         .await;
@@ -1121,6 +1277,253 @@ mod tests {
         drop(running);
         let (_guard, items) = leader.await.unwrap().unwrap();
         assert_eq!(items, (1..=MAX_WAITING).collect::<Vec<_>>());
+    }
+
+    /// A chat that records each note: `say <at>: <text>`, `update <note>:
+    /// <text>`, `remove <note>`. Notes are numbered in posting order.
+    #[derive(Default)]
+    struct FakeNotes {
+        log: Mutex<Vec<String>>,
+        posted: Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl TurnNotes for FakeNotes {
+        const PLATFORM: Platform = Platform::Slack;
+        type Message = &'static str;
+        type Note = usize;
+
+        async fn say(&self, at: &&'static str, text: &str) -> Option<usize> {
+            self.log.lock().unwrap().push(format!("say {at}: {text}"));
+            let mut posted = self.posted.lock().unwrap();
+            *posted += 1;
+            Some(*posted)
+        }
+
+        async fn update(&self, _at: &&'static str, note: &usize, text: &str) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("update {note}: {text}"));
+        }
+
+        async fn remove(&self, _at: &&'static str, note: &usize) {
+            self.log.lock().unwrap().push(format!("remove {note}"));
+        }
+    }
+
+    struct TurnWorld {
+        locks: Arc<ConversationLocks>,
+        batches: Arc<Batches<TurnItem<&'static str>, usize>>,
+        notes: Arc<FakeNotes>,
+    }
+
+    impl TurnWorld {
+        fn new() -> Self {
+            Self {
+                locks: Arc::default(),
+                batches: Arc::new(Batches::default()),
+                notes: Arc::default(),
+            }
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.notes.log.lock().unwrap().clone()
+        }
+
+        /// The turn of message `msg` (its task is the same text) in
+        /// conversation `C`.
+        fn turn(
+            &self,
+            msg: &'static str,
+            mentions_bot: bool,
+            batching: bool,
+            full: Option<&'static str>,
+        ) -> tokio::task::JoinHandle<Option<Turn<&'static str>>> {
+            let (locks, batches, notes) =
+                (self.locks.clone(), self.batches.clone(), self.notes.clone());
+            tokio::spawn(async move {
+                let item = TurnItem {
+                    msg,
+                    task: msg.to_string(),
+                    mentions_bot,
+                };
+                take_turn(&locks, &batches, &*notes, "C", item, batching, full).await
+            })
+        }
+
+        fn busy(&self) -> tokio::sync::OwnedMutexGuard<()> {
+            self.locks
+                .for_conversation(Platform::Slack, "C")
+                .try_lock_owned()
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unbatched_turn_on_a_free_conversation_runs_without_a_note() {
+        let world = TurnWorld::new();
+        let turn = world
+            .turn("fix it", true, false, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (turn.msg, turn.task.as_str(), turn.mentions_bot, turn.single),
+            ("fix it", "fix it", true, true)
+        );
+        assert!(world.log().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_queued_turn_says_queued_and_removes_the_note_when_it_starts() {
+        let world = TurnWorld::new();
+        let running = world.busy();
+        let waiting = world.turn("next", true, false, Some(QUEUE_FULL_NOTE));
+        settle("the queued note", || world.log().len() == 1).await;
+        assert_eq!(world.log(), [format!("say next: {QUEUED_NOTE}")]);
+        drop(running);
+        let turn = waiting.await.unwrap().unwrap();
+        assert_eq!((turn.msg, turn.single), ("next", true));
+        assert_eq!(world.log()[1], "remove 1");
+        assert_eq!(world.log().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_says_the_given_text_or_nothing() {
+        let world = TurnWorld::new();
+        let running = world.busy();
+        let waiting: Vec<_> = (0..MAX_WAITING)
+            .map(|_| world.turn("w", true, false, None))
+            .collect();
+        settle("all queued", || world.log().len() == MAX_WAITING).await;
+        assert!(
+            world
+                .turn("silent", true, false, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(world.log().len(), MAX_WAITING);
+        assert!(
+            world
+                .turn("told", true, false, Some("full"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(world.log().last().unwrap(), "say told: full");
+        drop(running);
+        for turn in waiting {
+            assert!(turn.await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_one_runs_its_message_and_removes_the_note() {
+        let world = TurnWorld::new();
+        let running = world.busy();
+        let leader = world.turn("only", false, true, Some(QUEUE_FULL_NOTE));
+        settle("the note", || world.log().len() == 1).await;
+        drop(running);
+        let turn = leader.await.unwrap().unwrap();
+        assert_eq!(
+            (turn.msg, turn.task.as_str(), turn.mentions_bot, turn.single),
+            ("only", "only", false, true)
+        );
+        assert_eq!(
+            world.log(),
+            [
+                format!("say only: {}", batch_note(1)),
+                "remove 1".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_several_answers_the_last_with_the_tasks_combined() {
+        let world = TurnWorld::new();
+        let running = world.busy();
+        let leader = world.turn("one", false, true, Some(QUEUE_FULL_NOTE));
+        settle("the note", || world.log().len() == 1).await;
+        // A joiner has nothing more to do.
+        assert!(
+            world
+                .turn("two", false, true, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            world
+                .turn("three", true, true, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        let turn = leader.await.unwrap().unwrap();
+        assert_eq!(turn.msg, "three");
+        assert_eq!(turn.task, "one\n\ntwo\n\nthree");
+        assert!(!turn.mentions_bot);
+        assert!(!turn.single);
+        assert_eq!(
+            world.log(),
+            [
+                format!("say one: {}", batch_note(1)),
+                format!("update 1: {}", batch_note(2)),
+                format!("update 1: {}", batch_note(3)),
+                "remove 1".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_with_new_says_how_many_were_dropped() {
+        let world = TurnWorld::new();
+        let running = world.busy();
+        let leader = world.turn("a", false, true, None);
+        settle("the note", || world.log().len() == 1).await;
+        assert!(world.turn("b", false, true, None).await.unwrap().is_none());
+        assert!(
+            world
+                .turn("new c", true, true, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        let turn = leader.await.unwrap().unwrap();
+        assert_eq!((turn.msg, turn.task.as_str()), ("new c", "new c"));
+        assert!(turn.mentions_bot);
+        assert_eq!(
+            world.log().last().unwrap(),
+            &format!("say new c: {}", dropped_by_new_note(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_full_batch_says_the_given_text() {
+        let world = TurnWorld::new();
+        let running = world.busy();
+        let leader = world.turn("m", false, true, None);
+        settle("the note", || world.log().len() == 1).await;
+        for _ in 1..MAX_WAITING {
+            assert!(world.turn("m", false, true, None).await.unwrap().is_none());
+        }
+        assert!(
+            world
+                .turn("late", false, true, Some("full"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(world.log().last().unwrap(), "say late: full");
+        drop(running);
+        assert_eq!(
+            leader.await.unwrap().unwrap().task.matches('m').count(),
+            MAX_WAITING
+        );
     }
 
     #[test]
