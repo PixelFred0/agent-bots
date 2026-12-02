@@ -6,12 +6,14 @@
 //! the task on the stream or, after a (re)connect, in the inbox; a message ID
 //! already being handled or answered in this process is not started twice.
 //! A mention is acknowledged only after its answer (or failure message) is
-//! posted, so a restart during a run finds it in the inbox again.
+//! posted, and never while an earlier mention of its thread is unfinished
+//! (an acknowledge marks everything before it read), so a restart during a
+//! run finds it in the inbox again.
 //!
 //! The conversation is the thread. cookout cannot edit a message, so there is
 //! no queued note and no live status message.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,8 +40,9 @@ const PLATFORM: Platform = Platform::Cookout;
 /// How often one reply is sent again after `thread_moved` before giving up.
 const MAX_THREAD_MOVES: usize = 5;
 
-/// How many handled message IDs each agent remembers.
-const MAX_HANDLED: usize = 10_000;
+/// How many acknowledged message IDs each agent remembers, in case a
+/// stale inbox read still lists one.
+const MAX_ACKED: usize = 10_000;
 
 /// Each agent's key, in `[[cookout.agent]]` order, from the variables their
 /// `key_env` names. The config check already made sure they are set.
@@ -111,7 +114,7 @@ impl CookoutSource {
                 store: self.store.clone(),
                 locks: self.locks.clone(),
                 batches: Batches::default(),
-                handled: Mutex::new(Handled::default()),
+                ledger: Mutex::new(Ledger::default()),
             }));
         }
         Ok(bots)
@@ -124,14 +127,14 @@ async fn check_identity(client: &Client, name: &str) -> anyhow::Result<()> {
     let mut wait = Duration::from_secs(1);
     loop {
         match client.whoami().await {
-            Ok(identity) if identity.kind != IdentityKind::Agent => bail!(
-                "cookout agent {name}: its key belongs to a {} identity, not to an agent",
-                identity.kind.as_str()
-            ),
-            Ok(identity) if identity.name != name => bail!(
-                "cookout agent {name}: its key belongs to the agent {}, not to {name}",
-                identity.name
-            ),
+            // The board's own values stay out of these messages: an echoed
+            // key would end up in the log.
+            Ok(identity) if identity.kind != IdentityKind::Agent => {
+                bail!("cookout agent {name}: its key does not belong to an agent identity")
+            }
+            Ok(identity) if identity.name != name => {
+                bail!("cookout agent {name}: its key belongs to another agent, not to {name}")
+            }
             Ok(_) => return Ok(()),
             Err(ClientError::Refused { status, code, .. })
                 if (400..500).contains(&status) && status != 429 =>
@@ -171,26 +174,77 @@ impl Source for CookoutSource {
     }
 }
 
-/// The message IDs started in this process, newest last.
+/// Which mentions this process has taken on, and which may be acknowledged.
+///
+/// On cookout an acknowledge marks everything up to that message in its
+/// thread read. So a mention is acknowledged only once no earlier mention of
+/// its thread is still unfinished; until then it waits in `done`. A mention
+/// whose answer could not be posted stays unfinished, and holds back the
+/// acknowledges after it, so a restart finds it in the inbox again.
 #[derive(Default)]
-struct Handled {
-    ids: HashSet<MessageId>,
-    order: VecDeque<MessageId>,
+struct Ledger {
+    /// Taken on and not yet acknowledged: the board can still list these.
+    open: HashSet<MessageId>,
+    /// Per thread, the mentions not yet answered.
+    unfinished: HashMap<MessageId, BTreeSet<MessageId>>,
+    /// Per thread, answered mentions waiting for an acknowledge.
+    done: HashMap<MessageId, BTreeSet<MessageId>>,
+    /// Recently acknowledged, newest last.
+    acked: HashSet<MessageId>,
+    acked_order: VecDeque<MessageId>,
 }
 
-impl Handled {
-    /// `true` the first time `id` is seen.
-    fn claim(&mut self, id: MessageId) -> bool {
-        if !self.ids.insert(id) {
+impl Ledger {
+    /// `true` the first time `id` is seen while the board can list it.
+    fn claim(&mut self, thread: MessageId, id: MessageId) -> bool {
+        if self.acked.contains(&id) || !self.open.insert(id) {
             return false;
         }
-        self.order.push_back(id);
-        if self.order.len() > MAX_HANDLED
-            && let Some(old) = self.order.pop_front()
-        {
-            self.ids.remove(&old);
-        }
+        self.unfinished.entry(thread).or_default().insert(id);
         true
+    }
+
+    /// `id` is answered; returns the mentions of its thread that may now be
+    /// acknowledged, oldest first.
+    fn finish(&mut self, thread: MessageId, id: MessageId) -> Vec<MessageId> {
+        if let Some(ids) = self.unfinished.get_mut(&thread) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.unfinished.remove(&thread);
+            }
+        }
+        self.done.entry(thread).or_default().insert(id);
+        let first_unfinished = self
+            .unfinished
+            .get(&thread)
+            .and_then(|ids| ids.first().copied());
+        let Some(done) = self.done.get_mut(&thread) else {
+            return Vec::new();
+        };
+        let ready = match first_unfinished {
+            Some(first) => {
+                let later = done.split_off(&first);
+                std::mem::replace(done, later)
+            }
+            None => std::mem::take(done),
+        };
+        if done.is_empty() {
+            self.done.remove(&thread);
+        }
+        ready.into_iter().collect()
+    }
+
+    /// The board took the acknowledge: it no longer lists `id`.
+    fn acked(&mut self, id: MessageId) {
+        self.open.remove(&id);
+        if self.acked.insert(id) {
+            self.acked_order.push_back(id);
+            if self.acked_order.len() > MAX_ACKED
+                && let Some(old) = self.acked_order.pop_front()
+            {
+                self.acked.remove(&old);
+            }
+        }
     }
 }
 
@@ -215,7 +269,7 @@ struct AgentBot {
     locks: Arc<ConversationLocks>,
     /// Never filled: cookout runs are unbatched.
     batches: Batches<TurnItem<At>, ()>,
-    handled: Mutex<Handled>,
+    ledger: Mutex<Ledger>,
 }
 
 /// cookout's side of [`conversation::take_turn`]: a note is a plain reply,
@@ -346,7 +400,8 @@ impl AgentBot {
             return;
         }
         let id = item.message.id;
-        if !self.handled.lock().unwrap().claim(id) {
+        let thread = item.message.thread_id();
+        if !self.ledger.lock().unwrap().claim(thread, id) {
             return;
         }
         let bot = self.clone();
@@ -356,21 +411,30 @@ impl AgentBot {
                     "cookout {}: mention {id} from {who} starts nothing",
                     bot.name()
                 );
-                bot.ack(id).await;
+                bot.finish(thread, id).await;
                 return;
             }
             bot.answer(item).await;
         });
     }
 
-    async fn ack(&self, id: MessageId) {
-        if let Err(err) = self.client.ack(id).await {
-            eprintln!("cookout {}: could not acknowledge {id}: {err}", self.name());
+    /// Marks the mention answered and acknowledges what no unfinished
+    /// mention of the thread holds back.
+    async fn finish(&self, thread: MessageId, id: MessageId) {
+        let ready = self.ledger.lock().unwrap().finish(thread, id);
+        for id in ready {
+            match self.client.ack(id).await {
+                Ok(_) => self.ledger.lock().unwrap().acked(id),
+                // Still unread on the board, and still claimed here.
+                Err(err) => {
+                    eprintln!("cookout {}: could not acknowledge {id}: {err}", self.name())
+                }
+            }
         }
     }
 
     /// Posts `parts` as replies in the mention's thread, then acknowledges the
-    /// mention. Returns whether every part was posted; the mention stays
+    /// mention once no earlier one of the thread is unfinished. Returns whether every part was posted; the mention stays
     /// unread otherwise.
     async fn reply(&self, at: &At, parts: &[String]) -> bool {
         let mut seen = (at.message != at.thread).then_some(at.message);
@@ -386,7 +450,7 @@ impl AgentBot {
                 return false;
             }
         }
-        self.ack(at.message).await;
+        self.finish(at.thread, at.message).await;
         true
     }
 
@@ -712,6 +776,8 @@ mod tests {
     struct FakeExecutor {
         jobs: Mutex<Vec<Job>>,
         reply: Option<String>,
+        /// When set, each run waits for a permit.
+        gate: Option<Arc<tokio::sync::Notify>>,
     }
 
     #[async_trait]
@@ -722,6 +788,9 @@ mod tests {
                 jobs.push(job.clone());
                 jobs.len()
             };
+            if let Some(gate) = &self.gate {
+                gate.notified().await;
+            }
             Ok(RunOutput {
                 reply: self.reply.clone().unwrap_or_else(|| format!("answer {n}")),
                 reference: Some(format!("ref-{n}")),
@@ -878,7 +947,7 @@ mod tests {
             store: store.clone(),
             locks: Arc::new(ConversationLocks::default()),
             batches: Batches::default(),
-            handled: Mutex::new(Handled::default()),
+            ledger: Mutex::new(Ledger::default()),
         });
         Fixture {
             board,
@@ -1052,6 +1121,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_acknowledge_passes_an_unfinished_mention_of_the_thread() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let f = fixture(
+            State::default(),
+            FakeExecutor {
+                gate: Some(gate.clone()),
+                ..FakeExecutor::default()
+            },
+        )
+        .await;
+        f.bot.handle_item(parse(item(
+            &["mention"],
+            message(11, HUMAN, "@owner/shop slow", Some(10)),
+        )));
+        eventually("the run of 11", || f.jobs().len() == 1).await;
+        // Rejected while 11 runs: acknowledging 12 would mark 11 read.
+        f.bot.handle_item(parse(item(
+            &["mention"],
+            message(12, "other/bot", "@owner/shop hi", Some(10)),
+        )));
+        // A mention in another thread is not held back.
+        f.mention(item(
+            &["mention"],
+            message(30, "mallory", "@owner/shop hi", None),
+        ))
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!f.acked(11) && !f.acked(12));
+
+        gate.notify_one();
+        eventually("both acknowledges", || f.acked(11) && f.acked(12)).await;
+        let post_at = f.requests("POST", "/v1/messages")[0].0;
+        let acks = f.requests("POST", "/v1/ack");
+        let thread_acks: Vec<_> = acks
+            .iter()
+            .filter(|(_, body)| body["messageId"] != 30)
+            .collect();
+        assert!(thread_acks.iter().all(|(at, _)| *at > post_at));
+        assert_eq!(thread_acks[0].1["messageId"], 11, "oldest first");
+    }
+
+    #[test]
+    fn a_claim_lasts_while_the_board_can_list_the_mention() {
+        let mut ledger = Ledger::default();
+        assert!(ledger.claim(1, 1));
+        for id in 2..=MAX_ACKED as u64 + 2 {
+            assert!(ledger.claim(id, id));
+            ledger.finish(id, id);
+            ledger.acked(id);
+        }
+        assert!(!ledger.claim(1, 1), "still unfinished");
+        // Answered but not acknowledged (the acknowledge failed): still listed.
+        assert_eq!(ledger.finish(1, 1), vec![1]);
+        assert!(!ledger.claim(1, 1));
+        // Acknowledged IDs are remembered for a while, then dropped.
+        ledger.acked(1);
+        assert!(!ledger.claim(1, 1));
+        assert!(ledger.claim(2, 2), "long acknowledged");
+    }
+
+    #[tokio::test]
     async fn thread_moved_is_posted_again_with_the_newest_seen() {
         let f = fixture(
             State {
@@ -1185,15 +1315,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn when_one_agent_of_the_source_stops_the_others_keep_answering() {
+        // Agent a's stream is replaced at once. Agent b's first stream
+        // closes, and the inbox read after its reconnect holds a mention:
+        // by then a has stopped.
+        let inbox_reads = Arc::new(Mutex::new(0));
+        let reads = inbox_reads.clone();
+        let board = FakeBoard::start(move |seen, _| {
+            let key_b = seen.headers.iter().any(|(_, v)| v == "Bearer ak_b");
+            let name = if key_b { "owner/b" } else { "owner/a" };
+            let path = seen.path.split('?').next().unwrap_or("");
+            match (seen.method.as_str(), path) {
+                ("GET", "/v1/whoami") => {
+                    Reply::Json(200, json!({ "identity": { "name": name, "kind": "agent" } }))
+                }
+                ("GET", "/v1/events") if key_b => Reply::Sse {
+                    chunks: vec![": open\n\n".into(), connected(2)],
+                    hold: false,
+                },
+                ("GET", "/v1/events") => Reply::Sse {
+                    chunks: vec![
+                        ": open\n\n".into(),
+                        connected(1),
+                        "event: refusal\ndata: {\"error\":{\"code\":\"watch_replaced\",\"message\":\"newer\"}}\n\n".into(),
+                    ],
+                    hold: true,
+                },
+                ("GET", "/v1/inbox") => {
+                    let mut reads = reads.lock().unwrap();
+                    *reads += 1;
+                    let items = if key_b && *reads > 2 {
+                        vec![item(&["mention"], message(10, HUMAN, "@owner/b hi", None))]
+                    } else {
+                        vec![]
+                    };
+                    Reply::Json(200, json!({ "items": items, "alerts": [] }))
+                }
+                ("POST", "/v1/messages") => {
+                    let body: Value = serde_json::from_str(&seen.body).unwrap();
+                    Reply::Json(
+                        201,
+                        json!({ "message": message(101, name, body["text"].as_str().unwrap(), Some(10)), "unknownMentions": [] }),
+                    )
+                }
+                ("POST", "/v1/ack") => Reply::Json(200, json!({ "readPosition": null })),
+                _ => Reply::Json(200, json!({})),
+            }
+        })
+        .await;
+        let text = r#"
+            prompt_template = "{task}"
+            [discord]
+            [cookout]
+            url = "URL"
+            allowed_humans = ["alice"]
+            [[cookout.agent]]
+            name = "owner/a"
+            key_env = "COOKOUT_KEY_A"
+            project = "/example"
+            executor = "t3"
+            [[cookout.agent]]
+            name = "owner/b"
+            key_env = "COOKOUT_KEY_B"
+            project = "/example"
+            executor = "t3"
+        "#;
+        let config: Arc<Config> =
+            Arc::new(toml::from_str(&text.replace("URL", &board.url)).unwrap());
+        let executor: Arc<dyn Executor> = Arc::new(FakeExecutor::default());
+        let (_stop, shutdown) = watch::channel(false);
+        let mut source = CookoutSource::new(
+            config,
+            Arc::new(HashMap::from([(ExecutorKind::T3, executor)])),
+            Arc::new(Store::open_in_memory().unwrap()),
+            Arc::new(ConversationLocks::default()),
+            vec!["ak_a".into(), "ak_b".into()],
+            shutdown,
+        );
+        source.stream = fast();
+        let running = tokio::spawn(Box::new(source).run());
+        let answered = || {
+            board
+                .seen()
+                .iter()
+                .any(|s| s.path == "/v1/ack" && s.headers.iter().any(|(_, v)| v == "Bearer ak_b"))
+        };
+        eventually("agent b's answer after agent a stopped", answered).await;
+        assert!(!running.is_finished());
+        let a_streams = board
+            .seen()
+            .iter()
+            .filter(|s| {
+                s.path.starts_with("/v1/events")
+                    && s.headers.iter().any(|(_, v)| v == "Bearer ak_a")
+            })
+            .count();
+        assert_eq!(a_streams, 1, "agent a stopped and did not reconnect");
+        running.abort();
+    }
+
+    #[tokio::test]
     async fn the_source_refuses_a_key_of_another_identity_or_a_human() {
         for (whoami, why) in [
             (
                 json!({ "name": "owner/other", "kind": "agent" }),
-                "belongs to the agent owner/other, not to owner/shop",
+                "belongs to another agent, not to owner/shop",
             ),
             (
                 json!({ "name": "owner", "kind": "human" }),
-                "belongs to a human identity",
+                "does not belong to an agent identity",
+            ),
+            (
+                json!({ "name": KEY, "kind": "agent" }),
+                "belongs to another agent, not to owner/shop",
+            ),
+            (
+                json!({ "name": "owner/shop", "kind": KEY }),
+                "does not belong to an agent identity",
             ),
         ] {
             let (board, _) = start_board(State {

@@ -597,7 +597,16 @@ impl SseParser {
         self.line.len() + self.data.as_ref().map_or(0, String::len)
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        self.push_capped(bytes, usize::MAX).0
+    }
+
+    /// Like [`SseParser::push`], but stops as soon as the event being read
+    /// holds more than `max` bytes, before it is dispatched. Returns the
+    /// events completed before that, and whether the cap was passed; the
+    /// parser must then be [`SseParser::reset`].
+    pub fn push_capped(&mut self, bytes: &[u8], max: usize) -> (Vec<SseEvent>, bool) {
         let mut events = Vec::new();
         for &byte in bytes {
             if self.skip_lf {
@@ -616,8 +625,11 @@ impl SseParser {
                 }
                 _ => self.line.push(byte),
             }
+            if self.buffered() > max {
+                return (events, true);
+            }
         }
-        events
+        (events, false)
     }
 
     fn line_done(&mut self, line: &[u8]) -> Option<SseEvent> {
@@ -639,10 +651,9 @@ impl SseParser {
                 data.push_str(value);
                 data.push('\n');
             }
-            "id" if !value.contains('\0') => {
-                self.id = Some(value.to_string());
-                self.last_event_id = Some(value.to_string());
-            }
+            // Kept as the last ID only when the frame completes: a frame
+            // dropped over the cap must not be skipped on reconnect.
+            "id" if !value.contains('\0') => self.id = Some(value.to_string()),
             _ => {}
         }
         None
@@ -651,6 +662,9 @@ impl SseParser {
     fn dispatch(&mut self) -> Option<SseEvent> {
         let event = self.event.take();
         let id = self.id.take();
+        if id.is_some() {
+            self.last_event_id.clone_from(&id);
+        }
         let mut data = self.data.take()?;
         data.pop(); // the `\n` after the last line
         Some(SseEvent {
@@ -827,10 +841,12 @@ impl EventStream {
             let read = tokio::time::timeout(self.config.heartbeat_timeout, response.chunk()).await;
             match read {
                 Ok(Ok(Some(bytes))) => {
-                    for event in self.parser.push(&bytes) {
+                    let (events, over) =
+                        self.parser.push_capped(&bytes, self.config.max_event_bytes);
+                    for event in events {
                         self.handle(event);
                     }
-                    if self.parser.buffered() > self.config.max_event_bytes {
+                    if over {
                         self.drop_connection();
                     }
                 }
@@ -1496,6 +1512,56 @@ mod tests {
             StreamEvent::Connected { reconnected: true }
         ));
         assert_eq!(stream.connection_id(), Some(2));
+        assert_eq!(board.seen().len(), 2);
+    }
+
+    #[test]
+    fn a_complete_frame_over_the_cap_is_not_dispatched() {
+        let mut p = SseParser::new();
+        let frame = format!("event: inbox-item\nid: 7\ndata: {}\n\n", "x".repeat(1600));
+        let (events, over) = p.push_capped(frame.as_bytes(), 1000);
+        assert!(over);
+        assert_eq!(events, vec![]);
+        assert_eq!(
+            p.last_event_id(),
+            None,
+            "the dropped frame's id is not kept"
+        );
+        // A small frame before it in the same chunk still comes through.
+        p.reset();
+        let chunk = format!("data: ok\n\n{frame}");
+        let (events, over) = p.push_capped(chunk.as_bytes(), 1000);
+        assert!(over);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_complete_frame_over_the_cap_in_one_chunk_drops_the_connection() {
+        let frame = format!("event: inbox-item\nid: 7\ndata: {}\n\n", "x".repeat(1600));
+        let board = FakeBoard::start(move |_, index| match index {
+            0 => Reply::Sse {
+                chunks: vec![format!(": open\n\n{}{frame}", connected(1))],
+                hold: true,
+            },
+            _ => Reply::Sse {
+                chunks: vec![": open\n\n".into(), connected(2)],
+                hold: true,
+            },
+        })
+        .await;
+        let mut stream = board.client().events_with(StreamConfig {
+            max_event_bytes: 1000,
+            ..fast()
+        });
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Connected { reconnected: false }
+        ));
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Connected { reconnected: true }
+        ));
         assert_eq!(board.seen().len(), 2);
     }
 
