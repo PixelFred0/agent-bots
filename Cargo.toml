@@ -22,3 +22,5 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 
 [dev-dependencies]
 tempfile = "3"
+# The cookout client tests run a small fake board on loopback.
+tokio = { version = "1", features = ["net"] }
