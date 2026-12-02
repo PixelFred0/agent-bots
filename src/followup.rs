@@ -28,6 +28,9 @@ use crate::slack;
 use crate::source::{Place, ProactiveRunner, SILENCE_SENTINEL, Source, TargetRoute, is_silent};
 use crate::store::{Conversation, FollowUp, Store, valid_reference};
 
+/// What a follow-up on cookout says: they are not supported there yet.
+const COOKOUT_NOT_SUPPORTED: &str = "Follow-ups are not supported for cookout yet.";
+
 /// The store's platform key for Discord conversations.
 const PLATFORM: &str = "discord";
 
@@ -58,6 +61,8 @@ pub fn place_of(platform: Platform, follow_up: &FollowUp) -> Option<Place> {
                 thread_ts: thread_ts.map(str::to_string),
             })
         }
+        // Follow-ups are not supported for cookout yet.
+        Platform::Cookout => None,
     }
 }
 
@@ -816,6 +821,7 @@ impl Firing {
                 return Ok(Fired::Failed(match platform {
                     Platform::Discord => failed_message(&project, &progress, &error),
                     Platform::Slack => failed_message_slack(&project, &error),
+                    Platform::Cookout => COOKOUT_NOT_SUPPORTED.to_string(),
                 }));
             }
         };
@@ -873,6 +879,7 @@ impl Firing {
                 &handled.body,
                 handled.part.as_deref(),
             ),
+            Platform::Cookout => vec![COOKOUT_NOT_SUPPORTED.to_string()],
         }))
     }
 }

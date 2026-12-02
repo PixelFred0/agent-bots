@@ -18,6 +18,7 @@ use crate::store::{Conversation, Store, valid_reference};
 pub enum Platform {
     Discord,
     Slack,
+    Cookout,
 }
 
 impl Platform {
@@ -26,6 +27,7 @@ impl Platform {
         match self {
             Platform::Discord => "discord",
             Platform::Slack => "slack",
+            Platform::Cookout => "cookout",
         }
     }
 
@@ -33,10 +35,12 @@ impl Platform {
         match self {
             Platform::Discord => "Discord",
             Platform::Slack => "Slack",
+            Platform::Cookout => "cookout",
         }
     }
 
-    /// Follow-ups (`FOLLOW_UP_IN`) are delivered on Discord only.
+    /// Follow-ups (`FOLLOW_UP_IN`) are delivered on Discord only (Slack adds
+    /// its own paragraph; cookout has none yet).
     pub fn supports_follow_ups(self) -> bool {
         self == Platform::Discord
     }

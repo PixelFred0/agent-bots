@@ -21,11 +21,13 @@ mod store;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use tokio::task::JoinSet;
 
 use crate::config::Config;
+use crate::cookout::source::CookoutSource;
 use crate::discord::DiscordSource;
 use crate::github::GithubSource;
 use crate::posthog::PosthogSource;
@@ -45,7 +47,8 @@ const USAGE: &str =
 DISCORD_TOKEN must be set (not needed for the --poll-*-once flags).
 SENTRY_AUTH_TOKEN must be set when [[sentry.watch]] entries are configured.
 POSTHOG_API_KEY must be set when [[posthog.watch]] entries are configured.
-SLACK_APP_TOKEN and SLACK_BOT_TOKEN must be set when [slack] is configured.";
+SLACK_APP_TOKEN and SLACK_BOT_TOKEN must be set when [slack] is configured.
+Each [[cookout.agent]]'s key_env (COOKOUT_KEY_…) must be set when [cookout] is configured.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -145,6 +148,11 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    let cookout_keys = config
+        .cookout
+        .as_ref()
+        .map(|cookout| cookout::source::keys_from_env(cookout, |var| std::env::var(var).ok()))
+        .transpose()?;
     let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
     let executors = Arc::new(executor::from_config(&config));
     // A store that cannot be opened is logged once and does not stop the
@@ -223,6 +231,28 @@ async fn main() -> anyhow::Result<()> {
             locks.clone(),
         )));
     }
+    // Turns true at shutdown, so cookout closes its streams cleanly; the
+    // sender sees when every receiver is gone.
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    if let Some(keys) = cookout_keys {
+        if config
+            .cookout
+            .as_ref()
+            .is_some_and(|cookout| cookout.allowed_humans.is_empty())
+        {
+            eprintln!("warning: cookout.allowed_humans is empty, so cookout mentions are ignored");
+        }
+        sources.push(Box::new(CookoutSource::new(
+            config.clone(),
+            executors.clone(),
+            store.clone(),
+            locks.clone(),
+            keys,
+            shutdown_rx,
+        )));
+    } else {
+        drop(shutdown_rx);
+    }
     sources.push(Box::new(DiscordSource::new(
         token, config, executors, store, locks,
     )));
@@ -244,6 +274,8 @@ async fn main() -> anyhow::Result<()> {
         Some(stopped) = running.join_next() => stopped.context("a source crashed")?,
         _ = tokio::signal::ctrl_c() => {
             eprintln!("agent-bots: shutting down");
+            let _ = shutdown.send(true);
+            let _ = tokio::time::timeout(Duration::from_secs(5), shutdown.closed()).await;
             Ok(())
         }
     }
