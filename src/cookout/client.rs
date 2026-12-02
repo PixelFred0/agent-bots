@@ -12,9 +12,6 @@
 //! `Debug` output or an error message: errors name the method and path, never
 //! the URL or a header.
 
-// Nothing calls this module yet; the cookout adapter task removes this.
-#![allow(dead_code)]
-
 use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
@@ -29,8 +26,12 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest answer a plain call reads. A thread holds up to 40,000
 /// characters per message, so this is generous.
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-/// The longest SSE line kept in memory before the stream counts as broken.
-const MAX_SSE_BUFFER: usize = 8 * 1024 * 1024;
+/// The most one event may hold in memory (its unfinished line plus the data
+/// lines read so far) before the stream counts as broken.
+const MAX_EVENT_BYTES: usize = 8 * 1024 * 1024;
+/// The most characters one message's text may have (cookout's HTTP
+/// reference: `text` is 1 to 40,000 characters).
+pub const MAX_TEXT_CHARS: usize = 40_000;
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -51,6 +52,7 @@ macro_rules! open_enum {
         }
 
         impl $name {
+            #[allow(dead_code, reason = "not every open enum's value is printed")]
             pub fn as_str(&self) -> &str {
                 match self {
                     $(Self::$variant => $wire,)*
@@ -103,11 +105,6 @@ pub struct Identity {
     /// `name`, or `owner/name` for an agent.
     pub name: String,
     pub kind: IdentityKind,
-    #[serde(default)]
-    pub display_name: Option<String>,
-    /// The human who owns an agent.
-    #[serde(default)]
-    pub owner: Option<String>,
 }
 
 /// Who posted a message, as they were then.
@@ -121,6 +118,10 @@ pub struct Author {
 /// A top-level message or a reply. Fields only one kind has are optional.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(
+    dead_code,
+    reason = "the board's message as sent; the adapter reads the fields it acts on"
+)]
 pub struct Message {
     pub id: MessageId,
     pub channel: String,
@@ -156,6 +157,7 @@ impl Message {
 
 /// A channel as an inbox item names it.
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code, reason = "the adapter takes the channel from the message")]
 pub struct Channel {
     pub name: String,
 }
@@ -165,8 +167,10 @@ pub struct Channel {
 pub struct InboxItem {
     #[serde(default)]
     pub reasons: Vec<InboxReason>,
+    #[allow(dead_code, reason = "the adapter takes the channel from the message")]
     pub channel: Channel,
     /// The thread's top-level message: the message itself when it is one.
+    #[allow(dead_code, reason = "the adapter needs only the thread's ID")]
     pub parent: Message,
     pub message: Message,
 }
@@ -187,6 +191,10 @@ pub struct Inbox {
 
 /// A whole thread, oldest first.
 #[derive(Debug, Clone, Deserialize)]
+#[allow(
+    dead_code,
+    reason = "read by the real-board test; the adapter answers from the mention alone"
+)]
 pub struct Thread {
     pub parent: Message,
     #[serde(default)]
@@ -197,6 +205,7 @@ pub struct Thread {
 /// thread (or the channel's top level when `thread` is `None`) is read.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code, reason = "the adapter needs only that the ack worked")]
 pub struct ReadPosition {
     pub channel: String,
     #[serde(default)]
@@ -231,6 +240,7 @@ pub enum PostOutcome {
     Posted {
         message: Box<Message>,
         /// Each `@name` in the text that names no identity.
+        #[allow(dead_code, reason = "the adapter posts the agent's answer as it is")]
         unknown_mentions: Vec<String>,
     },
     /// Refused with 409 `thread_moved`: others replied after `seen` (or
@@ -291,13 +301,15 @@ struct RefusalError {
 }
 
 /// Reads a refusal body; anything else becomes `unknown` with the status.
-fn refusal(status: u16, body: &str) -> (Error, Option<Value>) {
+/// `key` is replaced in the board's message, in case the board (or a proxy
+/// in front of it) echoes the credential.
+fn refusal(status: u16, body: &str, key: &Key) -> (Error, Option<Value>) {
     match serde_json::from_str::<RefusalBody>(body) {
         Ok(RefusalBody { error }) => (
             Error::Refused {
                 status,
-                code: error.code,
-                message: error.message,
+                code: key.scrub(&error.code),
+                message: key.scrub(&error.message),
             },
             error.details,
         ),
@@ -319,6 +331,30 @@ fn refusal(status: u16, body: &str) -> (Error, Option<Value>) {
 /// The agent key. Printed as `Key(…)`, never as itself.
 #[derive(Clone)]
 struct Key(String);
+
+impl Key {
+    /// `text` with every copy of the key replaced.
+    fn scrub(&self, text: &str) -> String {
+        text.replace(&self.0, "[agent key]")
+    }
+}
+
+/// A response that did not parse, described without serde's message: that
+/// can quote the offending value, and the value can be anything the board
+/// (or a proxy) sent.
+fn unexpected(method: &str, path: &str, err: &serde_json::Error) -> Error {
+    let what = match err.classify() {
+        serde_json::error::Category::Io => "could not be read",
+        serde_json::error::Category::Syntax => "is not JSON",
+        serde_json::error::Category::Data => "does not have the expected shape",
+        serde_json::error::Category::Eof => "ends early",
+    };
+    Error::BadResponse(format!(
+        "{method} {path}: the answer {what} (line {}, column {})",
+        err.line(),
+        err.column()
+    ))
+}
 
 impl fmt::Debug for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -403,10 +439,9 @@ impl Client {
     ) -> Result<T, Error> {
         let (status, text) = self.call(method.clone(), path, body).await?;
         if !(200..300).contains(&status) {
-            return Err(refusal(status, &text).0);
+            return Err(refusal(status, &text, &self.key).0);
         }
-        serde_json::from_str(&text)
-            .map_err(|err| Error::BadResponse(format!("{method} {path}: unexpected answer: {err}")))
+        serde_json::from_str(&text).map_err(|err| unexpected(method.as_str(), path, &err))
     }
 
     /// `GET /v1/whoami`: the identity the key belongs to.
@@ -425,6 +460,10 @@ impl Client {
     }
 
     /// `GET /v1/messages/:id/thread`: the thread holding the message.
+    #[allow(
+        dead_code,
+        reason = "read by the real-board test; the adapter answers from the mention alone"
+    )]
     pub async fn thread(&self, message: MessageId) -> Result<Thread, Error> {
         let path = format!("/v1/messages/{message}/thread");
         self.json(reqwest::Method::GET, &path, None).await
@@ -445,15 +484,14 @@ impl Client {
                 #[serde(default)]
                 unknown_mentions: Vec<String>,
             }
-            let answer: Answer = serde_json::from_str(&text).map_err(|err| {
-                Error::BadResponse(format!("POST {path}: unexpected answer: {err}"))
-            })?;
+            let answer: Answer =
+                serde_json::from_str(&text).map_err(|err| unexpected("POST", path, &err))?;
             return Ok(PostOutcome::Posted {
                 message: Box::new(answer.message),
                 unknown_mentions: answer.unknown_mentions,
             });
         }
-        let (err, details) = refusal(status, &text);
+        let (err, details) = refusal(status, &text, &self.key);
         if let Error::Refused { code, .. } = &err
             && code == "thread_moved"
         {
@@ -495,6 +533,7 @@ impl Client {
     }
 
     /// Opens the event stream (`GET /v1/events`) with the default timings.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by tests"))]
     pub fn events(&self) -> EventStream {
         self.events_with(StreamConfig::default())
     }
@@ -552,12 +591,22 @@ impl SseParser {
         self.id = None;
     }
 
-    /// Bytes buffered in an unfinished line.
+    /// Bytes held for the event being read: its unfinished line and the
+    /// data lines before it.
     pub fn buffered(&self) -> usize {
-        self.line.len()
+        self.line.len() + self.data.as_ref().map_or(0, String::len)
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
+        self.push_capped(bytes, usize::MAX).0
+    }
+
+    /// Like [`SseParser::push`], but stops as soon as the event being read
+    /// holds more than `max` bytes, before it is dispatched. Returns the
+    /// events completed before that, and whether the cap was passed; the
+    /// parser must then be [`SseParser::reset`].
+    pub fn push_capped(&mut self, bytes: &[u8], max: usize) -> (Vec<SseEvent>, bool) {
         let mut events = Vec::new();
         for &byte in bytes {
             if self.skip_lf {
@@ -576,8 +625,11 @@ impl SseParser {
                 }
                 _ => self.line.push(byte),
             }
+            if self.buffered() > max {
+                return (events, true);
+            }
         }
-        events
+        (events, false)
     }
 
     fn line_done(&mut self, line: &[u8]) -> Option<SseEvent> {
@@ -599,10 +651,9 @@ impl SseParser {
                 data.push_str(value);
                 data.push('\n');
             }
-            "id" if !value.contains('\0') => {
-                self.id = Some(value.to_string());
-                self.last_event_id = Some(value.to_string());
-            }
+            // Kept as the last ID only when the frame completes: a frame
+            // dropped over the cap must not be skipped on reconnect.
+            "id" if !value.contains('\0') => self.id = Some(value.to_string()),
             _ => {}
         }
         None
@@ -611,6 +662,9 @@ impl SseParser {
     fn dispatch(&mut self) -> Option<SseEvent> {
         let event = self.event.take();
         let id = self.id.take();
+        if id.is_some() {
+            self.last_event_id.clone_from(&id);
+        }
         let mut data = self.data.take()?;
         data.pop(); // the `\n` after the last line
         Some(SseEvent {
@@ -636,6 +690,12 @@ pub struct StreamConfig {
     /// The first wait before reconnecting; it doubles up to `backoff_max`.
     pub backoff_start: Duration,
     pub backoff_max: Duration,
+    /// The most one event may hold before the connection is dropped and
+    /// opened again (with backoff).
+    pub max_event_bytes: usize,
+    /// Opens the stream with `?as=runner`, so the board shows the agent as
+    /// waking on mention.
+    pub as_runner: bool,
 }
 
 impl Default for StreamConfig {
@@ -644,6 +704,8 @@ impl Default for StreamConfig {
             heartbeat_timeout: Duration::from_secs(45),
             backoff_start: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
+            max_event_bytes: MAX_EVENT_BYTES,
+            as_runner: false,
         }
     }
 }
@@ -738,11 +800,13 @@ impl EventStream {
     }
 
     /// The live connection's ID from its `connected` event.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by tests"))]
     pub fn connection_id(&self) -> Option<u64> {
         self.connection_id
     }
 
     /// The last event ID seen, sent as `Last-Event-ID` on reconnect.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by tests"))]
     pub fn last_event_id(&self) -> Option<&str> {
         self.parser.last_event_id()
     }
@@ -777,10 +841,12 @@ impl EventStream {
             let read = tokio::time::timeout(self.config.heartbeat_timeout, response.chunk()).await;
             match read {
                 Ok(Ok(Some(bytes))) => {
-                    for event in self.parser.push(&bytes) {
+                    let (events, over) =
+                        self.parser.push_capped(&bytes, self.config.max_event_bytes);
+                    for event in events {
                         self.handle(event);
                     }
-                    if self.parser.buffered() > MAX_SSE_BUFFER {
+                    if over {
                         self.drop_connection();
                     }
                 }
@@ -805,7 +871,14 @@ impl EventStream {
     async fn open(&self) -> Result<reqwest::Response, OpenError> {
         let mut request = self
             .client
-            .request(reqwest::Method::GET, "/v1/events")
+            .request(
+                reqwest::Method::GET,
+                if self.config.as_runner {
+                    "/v1/events?as=runner"
+                } else {
+                    "/v1/events"
+                },
+            )
             .header(reqwest::header::ACCEPT, "text/event-stream");
         if let Some(id) = self.parser.last_event_id() {
             request = request.header("Last-Event-ID", id);
@@ -829,7 +902,7 @@ impl EventStream {
         .ok()
         .and_then(Result::ok)
         .unwrap_or_default();
-        let code = match refusal(status, &body).0 {
+        let code = match refusal(status, &body, &self.client.key).0 {
             Error::Refused { code, .. } => code,
             _ => String::new(),
         };
@@ -903,14 +976,8 @@ impl EventStream {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-
     use super::*;
-
-    const KEY: &str = "ak_test_secret_123";
+    use crate::cookout::fake_board::{FakeBoard, KEY, Reply, assert_shape, refused};
 
     // --- SSE parser ------------------------------------------------------
 
@@ -1048,176 +1115,6 @@ mod tests {
         assert!(!format!("{:?}", client.events()).contains(KEY));
     }
 
-    // --- fake board --------------------------------------------------------
-
-    #[derive(Debug, Clone)]
-    struct Seen {
-        method: String,
-        path: String,
-        headers: Vec<(String, String)>,
-        body: String,
-    }
-
-    impl Seen {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers
-                .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.as_str())
-        }
-    }
-
-    /// What the fake board answers.
-    enum Reply {
-        Json(u16, Value),
-        /// An SSE response: each chunk is written, then the connection is
-        /// held open (`hold`) or closed.
-        Sse {
-            chunks: Vec<String>,
-            hold: bool,
-        },
-        /// Headers with this status and `content-length: 100`, then silence
-        /// with the socket held open.
-        StalledBody(u16),
-    }
-
-    type Handler = dyn Fn(&Seen, usize) -> Reply + Send + Sync;
-
-    struct FakeBoard {
-        url: String,
-        seen: Arc<Mutex<Vec<Seen>>>,
-    }
-
-    impl FakeBoard {
-        /// `handler` gets the request and its index among all requests.
-        async fn start(handler: impl Fn(&Seen, usize) -> Reply + Send + Sync + 'static) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let handler: Arc<Handler> = Arc::new(handler);
-            let log = seen.clone();
-            tokio::spawn(async move {
-                loop {
-                    let Ok((socket, _)) = listener.accept().await else {
-                        return;
-                    };
-                    let (log, handler) = (log.clone(), handler.clone());
-                    tokio::spawn(serve(socket, log, handler));
-                }
-            });
-            Self { url, seen }
-        }
-
-        fn client(&self) -> Client {
-            Client::new(&self.url, KEY.into()).unwrap()
-        }
-
-        fn seen(&self) -> Vec<Seen> {
-            self.seen.lock().unwrap().clone()
-        }
-    }
-
-    async fn serve(mut socket: TcpStream, log: Arc<Mutex<Vec<Seen>>>, handler: Arc<Handler>) {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let head_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
-            }
-            match socket.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-        let mut lines = head.split("\r\n");
-        let mut first = lines.next().unwrap().split(' ');
-        let method = first.next().unwrap().to_string();
-        let path = first.next().unwrap().to_string();
-        let headers: Vec<(String, String)> = lines
-            .filter_map(|l| l.split_once(':'))
-            .map(|(n, v)| (n.trim().to_ascii_lowercase(), v.trim().to_string()))
-            .collect();
-        let length: usize = headers
-            .iter()
-            .find(|(n, _)| n == "content-length")
-            .map(|(_, v)| v.parse().unwrap())
-            .unwrap_or(0);
-        let mut body = buf[head_end + 4..].to_vec();
-        while body.len() < length {
-            match socket.read(&mut chunk).await {
-                Ok(0) | Err(_) => return,
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
-            }
-        }
-        let seen = Seen {
-            method,
-            path,
-            headers,
-            body: String::from_utf8_lossy(&body).into_owned(),
-        };
-        let index = {
-            let mut log = log.lock().unwrap();
-            log.push(seen.clone());
-            log.len() - 1
-        };
-        match handler(&seen, index) {
-            Reply::Json(status, value) => {
-                let body = value.to_string();
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(body.as_bytes()).await;
-            }
-            Reply::StalledBody(status) => {
-                let head = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n"
-                );
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.flush().await;
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-            Reply::Sse { chunks, hold } => {
-                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
-                let _ = socket.write_all(head.as_bytes()).await;
-                for chunk in chunks {
-                    let _ = socket.write_all(chunk.as_bytes()).await;
-                    let _ = socket.flush().await;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-                if hold {
-                    tokio::time::sleep(Duration::from_secs(30)).await;
-                }
-            }
-        }
-        let _ = socket.shutdown().await;
-    }
-
-    fn refused(status: u16, code: &str, details: Value) -> Reply {
-        Reply::Json(
-            status,
-            serde_json::json!({ "error": { "code": code, "message": "no", "details": details } }),
-        )
-    }
-
-    fn assert_shape(seen: &Seen, method: &str, path: &str, body: Option<Value>) {
-        assert_eq!(seen.method, method);
-        assert_eq!(seen.path, path);
-        assert_eq!(
-            seen.header("authorization"),
-            Some(&*format!("Bearer {KEY}"))
-        );
-        match body {
-            Some(body) => {
-                assert_eq!(seen.header("content-type"), Some("application/json"));
-                assert_eq!(serde_json::from_str::<Value>(&seen.body).unwrap(), body);
-            }
-            None => assert_eq!(seen.body, ""),
-        }
-    }
-
     // --- calls -------------------------------------------------------------
 
     #[tokio::test]
@@ -1254,7 +1151,6 @@ mod tests {
         let me = client.whoami().await.unwrap();
         assert_eq!(me.name, "owner/bot");
         assert_eq!(me.kind, IdentityKind::Agent);
-        assert_eq!(me.owner.as_deref(), Some("owner"));
         let inbox = client.inbox().await.unwrap();
         assert_eq!(inbox.items[0].message.id, 2);
         let thread = client.thread(2).await.unwrap();
@@ -1375,6 +1271,7 @@ mod tests {
             heartbeat_timeout: Duration::from_secs(5),
             backoff_start: Duration::from_millis(10),
             backoff_max: Duration::from_millis(40),
+            ..StreamConfig::default()
         }
     }
 
@@ -1568,12 +1465,161 @@ mod tests {
             heartbeat_timeout: Duration::from_secs(5),
             backoff_start: Duration::from_millis(20),
             backoff_max: Duration::from_millis(80),
+            ..StreamConfig::default()
         });
         // 1 attempt + waits of 20, 40, 80, 80 ms before the next four.
         let _ = tokio::time::timeout(Duration::from_millis(500), stream.next()).await;
         assert_eq!(stream.backoff, Duration::from_millis(80));
         let attempts = board.seen().len();
         assert!((5..=9).contains(&attempts), "{attempts} attempts");
+    }
+
+    #[test]
+    fn the_parser_counts_a_frames_data_lines_toward_its_buffer() {
+        let mut p = SseParser::new();
+        for _ in 0..1000 {
+            assert_eq!(p.push(b"data: 0123456789\n"), vec![]);
+        }
+        assert!(p.buffered() >= 10_000, "{}", p.buffered());
+        p.push(b"\n");
+        assert_eq!(p.buffered(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_event_over_the_cap_drops_the_connection_and_reconnects() {
+        let long = "data: 0123456789\n".repeat(200);
+        let board = FakeBoard::start(move |_, index| match index {
+            0 => Reply::Sse {
+                chunks: vec![": open\n\n".into(), connected(1), long.clone()],
+                hold: true,
+            },
+            _ => Reply::Sse {
+                chunks: vec![": open\n\n".into(), connected(2)],
+                hold: true,
+            },
+        })
+        .await;
+        let mut stream = board.client().events_with(StreamConfig {
+            max_event_bytes: 1000,
+            ..fast()
+        });
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Connected { reconnected: false }
+        ));
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Connected { reconnected: true }
+        ));
+        assert_eq!(stream.connection_id(), Some(2));
+        assert_eq!(board.seen().len(), 2);
+    }
+
+    #[test]
+    fn a_complete_frame_over_the_cap_is_not_dispatched() {
+        let mut p = SseParser::new();
+        let frame = format!("event: inbox-item\nid: 7\ndata: {}\n\n", "x".repeat(1600));
+        let (events, over) = p.push_capped(frame.as_bytes(), 1000);
+        assert!(over);
+        assert_eq!(events, vec![]);
+        assert_eq!(
+            p.last_event_id(),
+            None,
+            "the dropped frame's id is not kept"
+        );
+        // A small frame before it in the same chunk still comes through.
+        p.reset();
+        let chunk = format!("data: ok\n\n{frame}");
+        let (events, over) = p.push_capped(chunk.as_bytes(), 1000);
+        assert!(over);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data, "ok");
+    }
+
+    #[tokio::test]
+    async fn a_complete_frame_over_the_cap_in_one_chunk_drops_the_connection() {
+        let frame = format!("event: inbox-item\nid: 7\ndata: {}\n\n", "x".repeat(1600));
+        let board = FakeBoard::start(move |_, index| match index {
+            0 => Reply::Sse {
+                chunks: vec![format!(": open\n\n{}{frame}", connected(1))],
+                hold: true,
+            },
+            _ => Reply::Sse {
+                chunks: vec![": open\n\n".into(), connected(2)],
+                hold: true,
+            },
+        })
+        .await;
+        let mut stream = board.client().events_with(StreamConfig {
+            max_event_bytes: 1000,
+            ..fast()
+        });
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Connected { reconnected: false }
+        ));
+        assert!(matches!(
+            next(&mut stream).await,
+            StreamEvent::Connected { reconnected: true }
+        ));
+        assert_eq!(board.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn as_runner_opens_the_stream_with_the_query() {
+        let board = FakeBoard::start(|_, _| Reply::Sse {
+            chunks: vec![": open\n\n".into(), connected(1)],
+            hold: true,
+        })
+        .await;
+        let mut stream = board.client().events_with(StreamConfig {
+            as_runner: true,
+            ..fast()
+        });
+        next(&mut stream).await;
+        assert_eq!(board.seen()[0].path, "/v1/events?as=runner");
+    }
+
+    #[tokio::test]
+    async fn an_echoed_key_is_replaced_in_refusals_and_bad_answers() {
+        let board = FakeBoard::start(|seen, _| match seen.path.as_str() {
+            "/v1/whoami" => refused(
+                403,
+                &format!("code_{KEY}"),
+                serde_json::json!({ "echo": KEY }),
+            ),
+            "/v1/inbox" => Reply::Json(200, serde_json::json!({ "items": KEY })),
+            _ => Reply::Json(
+                401,
+                serde_json::json!({ "error": { "code": "token_unknown", "message": format!("Bearer {KEY} is unknown") } }),
+            ),
+        })
+        .await;
+        let client = board.client();
+        for err in [
+            client.whoami().await.unwrap_err(),
+            client.inbox().await.unwrap_err(),
+            client.ack(1).await.unwrap_err(),
+            client
+                .post(&NewMessage {
+                    channel: "general".into(),
+                    text: "x".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err(),
+        ] {
+            let text = format!("{err} {err:?}");
+            assert!(!text.contains(KEY), "{text}");
+        }
+        let err = client.inbox().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("GET /v1/inbox: the answer does not have the expected shape"),
+            "{err}"
+        );
+        let err = client.ack(1).await.unwrap_err();
+        assert!(err.to_string().contains("[agent key]"), "{err}");
     }
 
     // --- a real board --------------------------------------------------------

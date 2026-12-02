@@ -80,6 +80,76 @@ pub struct Config {
     /// Slack over Socket Mode; absent means no Slack connection.
     #[serde(default)]
     pub slack: Option<SlackConfig>,
+    /// A cookout board; absent means no cookout connection.
+    #[serde(default)]
+    pub cookout: Option<CookoutConfig>,
+}
+
+/// `[cookout]`: one board, and one agent on it per project. Each agent's key
+/// comes from the environment variable its `key_env` names.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookoutConfig {
+    /// The board's address, such as `http://board.example:4000`.
+    pub url: String,
+    /// Names of the human identities whose mentions start runs. Empty means
+    /// nobody.
+    #[serde(default)]
+    pub allowed_humans: Vec<String>,
+    #[serde(default, rename = "agent")]
+    pub agents: Vec<CookoutAgent>,
+}
+
+/// The prefix every `key_env` must have: child processes never see a
+/// variable that starts with `COOKOUT_`.
+pub const COOKOUT_KEY_PREFIX: &str = "COOKOUT_KEY_";
+
+/// `[[cookout.agent]]`: an agent on the board and the project its mentions
+/// run in, with a Slack channel's run settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookoutAgent {
+    /// The agent's name on the board, such as `owner/shop`.
+    pub name: String,
+    /// The environment variable holding the agent's key.
+    pub key_env: String,
+    #[serde(default)]
+    pub conversation: ConversationMode,
+    pub project: PathBuf,
+    pub executor: ExecutorKind,
+    #[serde(default)]
+    pub worktree: Option<String>,
+}
+
+impl crate::conversation::Route for CookoutAgent {
+    fn project(&self) -> &Path {
+        &self.project
+    }
+    fn executor(&self) -> ExecutorKind {
+        self.executor
+    }
+    fn worktree(&self) -> Option<&str> {
+        self.worktree.as_deref()
+    }
+    fn conversation(&self) -> ConversationMode {
+        self.conversation
+    }
+}
+
+/// A cookout name part: 1 to 64 lowercase letters, digits or `-`.
+fn valid_cookout_part(part: &str) -> bool {
+    (1..=64).contains(&part.len())
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// An identity name: `name`, or `owner/name` for an agent.
+fn valid_cookout_name(name: &str, agent: bool) -> bool {
+    match name.split_once('/') {
+        Some((owner, rest)) => agent && valid_cookout_part(owner) && valid_cookout_part(rest),
+        None => valid_cookout_part(name),
+    }
 }
 
 /// `[slack]`. The tokens come from `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN`.
@@ -474,6 +544,8 @@ const TABLES: &[&str] = &[
     "posthog.watch",
     "slack",
     "slack.channels",
+    "cookout",
+    "cookout.agent",
 ];
 
 /// Every key of the config file, as error messages may name them.
@@ -523,6 +595,10 @@ const KEYS: &[&str] = &[
     "min_users",
     "window_hours",
     "require_mention",
+    "url",
+    "allowed_humans",
+    "agent",
+    "key_env",
 ];
 
 /// The values a key with a fixed set of choices accepts.
@@ -683,6 +759,80 @@ fn validate_slack(slack: &mut SlackConfig, at: &Locator) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_cookout(
+    cookout: &mut CookoutConfig,
+    at: &Locator,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> anyhow::Result<()> {
+    let url = reqwest::Url::parse(&cookout.url).ok();
+    if !url.is_some_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()) {
+        bail!(
+            "{} must be an http or https URL",
+            at.at("cookout", None, "url")
+        );
+    }
+    if !cookout
+        .allowed_humans
+        .iter()
+        .all(|name| valid_cookout_name(name, false))
+    {
+        bail!(
+            "{}: an entry is not a human's name on the board (1-64 lowercase letters, digits or `-`)",
+            at.at("cookout", None, "allowed_humans")
+        );
+    }
+    if cookout.agents.is_empty() {
+        bail!(
+            "{} needs at least one [[cookout.agent]]",
+            at.at("cookout", None, "")
+        );
+    }
+    let mut seen = HashSet::new();
+    for (i, agent) in cookout.agents.iter_mut().enumerate() {
+        let here = |key: &str| at.at("cookout.agent", Some(i), key);
+        if !valid_cookout_name(&agent.name, true) {
+            bail!(
+                "{} is not an agent's name on the board (`name` or `owner/name`, 1-64 lowercase letters, digits or `-` each)",
+                here("name")
+            );
+        }
+        if !seen.insert(agent.name.clone()) {
+            bail!("{}: this agent is configured twice", here("name"));
+        }
+        let suffix = agent.key_env.strip_prefix(COOKOUT_KEY_PREFIX).unwrap_or("");
+        if suffix.is_empty()
+            || !suffix
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            bail!(
+                "{} must be a variable name starting with {COOKOUT_KEY_PREFIX} (uppercase letters, digits and `_`)",
+                here("key_env")
+            );
+        }
+        if env(&agent.key_env).is_none_or(|key| key.is_empty()) {
+            bail!(
+                "{}: the environment variable it names is not set",
+                here("key_env")
+            );
+        }
+        if agent.worktree.is_some() && agent.executor != ExecutorKind::T3 {
+            bail!(
+                "{}: `worktree` is only supported by the t3 executor",
+                here("worktree")
+            );
+        }
+        if let Some(worktree) = &agent.worktree {
+            check_branch(worktree, &here("worktree"))?;
+        }
+        agent.project = expand_home(&agent.project)?;
+        if !agent.project.is_dir() {
+            bail!("{}: not a folder", here("project"));
+        }
+    }
+    Ok(())
+}
+
 /// [`validate_branch`] without its message, which quotes the value.
 fn check_branch(branch: &str, place: &str) -> anyhow::Result<()> {
     if validate_branch(branch).is_err() {
@@ -720,6 +870,15 @@ impl Config {
     /// Parses and validates. Project paths are expanded and must be existing
     /// folders. Errors name the table, key and line, never a value.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Self::parse_with_env(text, &|var| std::env::var(var).ok())
+    }
+
+    /// [`Config::parse`] with the environment as `env`, which the check of
+    /// each cookout agent's `key_env` reads.
+    pub fn parse_with_env(
+        text: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
         let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
         let at = Locator::new(text);
         config.state_path = expand_home(&config.state_path)?;
@@ -772,6 +931,9 @@ impl Config {
 
         if let Some(slack) = &mut config.slack {
             validate_slack(slack, &at)?;
+        }
+        if let Some(cookout) = &mut config.cookout {
+            validate_cookout(cookout, &at, env)?;
         }
 
         let mut names = HashSet::new();
@@ -2301,5 +2463,172 @@ events = ["ci_failure"]
             let shown = format!("{err:#} {err:?}");
             assert!(!shown.contains("SECRET"), "{why}: {shown}");
         }
+    }
+
+    // --- cookout -------------------------------------------------------------
+
+    fn cookout_env(var: &str) -> Option<String> {
+        (var == "COOKOUT_KEY_SHOP").then(|| "ak_secret".to_string())
+    }
+
+    fn cookout_agent(name: &str, key_env: &str, extra: &str) -> String {
+        format!(
+            "[[cookout.agent]]\nname = \"{name}\"\nkey_env = \"{key_env}\"\nproject = \"{}\"\nexecutor = \"t3\"\n{extra}\n",
+            repo_dir()
+        )
+    }
+
+    fn with_cookout(table: &str, agents: &str) -> String {
+        format!("{}\n[cookout]\n{table}\n{agents}", sample())
+    }
+
+    fn parse_cookout(text: &str) -> anyhow::Result<Config> {
+        Config::parse_with_env(text, &cookout_env)
+    }
+
+    fn cookout_error(text: &str) -> String {
+        format!("{:#}", parse_cookout(text).unwrap_err())
+    }
+
+    #[test]
+    fn no_cookout_table_means_no_cookout() {
+        assert!(parse_cookout(&sample()).unwrap().cookout.is_none());
+    }
+
+    #[test]
+    fn a_cookout_table_with_agents_parses() {
+        let text = with_cookout(
+            "url = \"http://127.0.0.1:4000\"\nallowed_humans = [\"alice\", \"bob-2\"]",
+            &cookout_agent(
+                "owner/shop",
+                "COOKOUT_KEY_SHOP",
+                "conversation = \"fresh\"\nworktree = \"main\"",
+            ),
+        );
+        let cookout = parse_cookout(&text).unwrap().cookout.unwrap();
+        assert_eq!(cookout.url, "http://127.0.0.1:4000");
+        assert_eq!(cookout.allowed_humans, vec!["alice", "bob-2"]);
+        let agent = &cookout.agents[0];
+        assert_eq!(agent.name, "owner/shop");
+        assert_eq!(agent.key_env, "COOKOUT_KEY_SHOP");
+        assert_eq!(agent.conversation, ConversationMode::Fresh);
+        assert_eq!(agent.executor, ExecutorKind::T3);
+        assert_eq!(agent.worktree.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn cookout_config_errors_name_the_place_and_no_value() {
+        let agent = cookout_agent("owner/shop", "COOKOUT_KEY_SHOP", "");
+        let url = |url: &str| format!("url = \"{url}\"");
+        let cases = [
+            (
+                with_cookout(&url("ftp://board.example"), &agent),
+                "cookout.url (line ",
+                "must be an http or https URL",
+            ),
+            (
+                with_cookout(&url("not a url"), &agent),
+                "cookout.url",
+                "must be an http or https URL",
+            ),
+            (
+                with_cookout(&url("http://board.example"), ""),
+                "cookout (line ",
+                "needs at least one [[cookout.agent]]",
+            ),
+            (
+                with_cookout(
+                    &format!("{}\nallowed_humans = [\"Alice\"]", url("http://b.example")),
+                    &agent,
+                ),
+                "cookout.allowed_humans",
+                "is not a human's name",
+            ),
+            (
+                with_cookout(
+                    &format!(
+                        "{}\nallowed_humans = [\"owner/bot\"]",
+                        url("http://b.example")
+                    ),
+                    &agent,
+                ),
+                "cookout.allowed_humans",
+                "is not a human's name",
+            ),
+            (
+                with_cookout(
+                    &url("http://b.example"),
+                    &cookout_agent("Owner/Shop", "COOKOUT_KEY_SHOP", ""),
+                ),
+                "cookout.agent[0].name",
+                "is not an agent's name",
+            ),
+            (
+                with_cookout(&url("http://b.example"), &format!("{agent}{agent}")),
+                "cookout.agent[1].name",
+                "this agent is configured twice",
+            ),
+            (
+                with_cookout(
+                    &url("http://b.example"),
+                    &cookout_agent("owner/shop", "SHOP_KEY", ""),
+                ),
+                "cookout.agent[0].key_env",
+                "must be a variable name starting with COOKOUT_KEY_",
+            ),
+            (
+                with_cookout(
+                    &url("http://b.example"),
+                    &cookout_agent("owner/shop", "COOKOUT_KEY_", ""),
+                ),
+                "cookout.agent[0].key_env",
+                "must be a variable name starting with COOKOUT_KEY_",
+            ),
+            (
+                with_cookout(
+                    &url("http://b.example"),
+                    &cookout_agent("owner/shop", "COOKOUT_KEY_OTHER", ""),
+                ),
+                "cookout.agent[0].key_env (line ",
+                "the environment variable it names is not set",
+            ),
+            (
+                with_cookout(
+                    &url("http://b.example"),
+                    &cookout_agent("owner/shop", "COOKOUT_KEY_SHOP", "executor = \"claude\"")
+                        .replace("executor = \"t3\"\n", "worktree = \"main\"\n"),
+                ),
+                "cookout.agent[0].worktree",
+                "only supported by the t3 executor",
+            ),
+            (
+                with_cookout(
+                    &url("http://b.example"),
+                    &agent.replace(repo_dir(), "/no/such/folder"),
+                ),
+                "cookout.agent[0].project",
+                "not a folder",
+            ),
+        ];
+        for (text, place, why) in cases {
+            let err = cookout_error(&text);
+            assert!(
+                err.contains(place) && err.contains(why),
+                "{err}\n--\n{text}"
+            );
+            assert!(
+                !err.contains("ak_secret") && !err.contains("b.example"),
+                "{err}"
+            );
+        }
+        // An unknown key in the table is refused like everywhere else.
+        let err = cookout_error(&with_cookout(
+            &format!("{}\nkey = \"x\"", url("http://b.example")),
+            &agent,
+        ));
+        assert!(
+            err.contains("[cookout]") && err.contains("unknown key"),
+            "{err}"
+        );
     }
 }
