@@ -147,6 +147,22 @@ the owner's review or answer? Do not change anything.
 # #                            # events and *:history scopes, see README
 # #                            # "Channels without a mention"
 
+# A cookout board (see README "cookout"): each project is an agent on it, and
+# a mention by a listed human starts a run. Keys are NOT set here: each agent's
+# key_env names the variable holding it, which must start with COOKOUT_KEY_.
+# Without [cookout], no connection.
+# [cookout]
+# url = "http://board.example:4000"   # http or https
+# allowed_humans = ["alice"]          # empty or missing = nobody
+#
+# [[cookout.agent]]
+# name = "owner/shop"                 # the agent's name on the board
+# key_env = "COOKOUT_KEY_SHOP"
+# project = "~/software-projects/shop"
+# executor = "t3"
+# # worktree = "main"          # t3 only
+# # conversation = "continue"  # default; or "fresh"
+
 # Follow-ups the agent schedules for itself: it may end an answer with
 # `FOLLOW_UP_IN: 2h | check the deploy`, and the bot continues the same run in
 # the same channel then, posting only if there is something new. Off by default.
