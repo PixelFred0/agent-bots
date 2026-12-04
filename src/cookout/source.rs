@@ -22,9 +22,10 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use super::board::{self, Board, conversation_key};
 use super::client::{
-    Client, Error as ClientError, IdentityKind, InboxItem, MAX_TEXT_CHARS, MessageId, NewMessage,
-    PostOutcome, StopReason, StreamConfig, StreamEvent,
+    Client, Error as ClientError, IdentityKind, InboxItem, MAX_TEXT_CHARS, MessageId, StopReason,
+    StreamConfig, StreamEvent,
 };
 use crate::config::{Config, ConversationMode, CookoutAgent, CookoutConfig};
 use crate::conversation::{
@@ -36,9 +37,6 @@ use crate::source::Source;
 use crate::store::{Conversation, Store, valid_reference};
 
 const PLATFORM: Platform = Platform::Cookout;
-
-/// How often one reply is sent again after `thread_moved` before giving up.
-const MAX_THREAD_MOVES: usize = 5;
 
 /// How many acknowledged message IDs each agent remembers, in case a
 /// stale inbox read still lists one.
@@ -66,7 +64,8 @@ pub struct CookoutSource {
     executors: Arc<Executors>,
     store: Arc<Store>,
     locks: Arc<ConversationLocks>,
-    keys: Vec<String>,
+    /// Each agent's client, shared with the proactive runner.
+    board: Arc<Board>,
     stream: StreamConfig,
     /// Turns `true` at shutdown: every stream is then closed cleanly.
     shutdown: watch::Receiver<bool>,
@@ -78,7 +77,7 @@ impl CookoutSource {
         executors: Arc<Executors>,
         store: Arc<Store>,
         locks: Arc<ConversationLocks>,
-        keys: Vec<String>,
+        board: Arc<Board>,
         shutdown: watch::Receiver<bool>,
     ) -> Self {
         Self {
@@ -86,7 +85,7 @@ impl CookoutSource {
             executors,
             store,
             locks,
-            keys,
+            board,
             stream: StreamConfig {
                 as_runner: true,
                 ..StreamConfig::default()
@@ -101,9 +100,12 @@ impl CookoutSource {
         let cookout = self.config.cookout.as_ref().context("no [cookout] table")?;
         let allowed = Arc::new(cookout.allowed_humans.clone());
         let mut bots = Vec::new();
-        for (agent, key) in cookout.agents.iter().zip(&self.keys) {
-            let client = Client::new(&cookout.url, key.clone())
-                .map_err(|err| anyhow::anyhow!("cookout agent {}: {err}", agent.name))?;
+        for agent in &cookout.agents {
+            let client = self
+                .board
+                .client(&agent.name)
+                .with_context(|| format!("cookout agent {}: no client", agent.name))?
+                .clone();
             check_identity(&client, &agent.name).await?;
             bots.push(Arc::new(AgentBot {
                 config: self.config.clone(),
@@ -439,7 +441,9 @@ impl AgentBot {
     async fn reply(&self, at: &At, parts: &[String]) -> bool {
         let mut seen = (at.message != at.thread).then_some(at.message);
         for (i, part) in parts.iter().enumerate() {
-            if let Err(err) = self.post(at, &mut seen, part).await {
+            if let Err(err) =
+                board::reply(&self.client, &at.channel, at.thread, &mut seen, part).await
+            {
                 eprintln!(
                     "cookout {}: part {} of {} of the reply to {} was not posted: {err}",
                     self.name(),
@@ -452,45 +456,6 @@ impl AgentBot {
         }
         self.finish(at.thread, at.message).await;
         true
-    }
-
-    /// One reply. When others replied in the meantime (`thread_moved`), it
-    /// is sent again having seen them; their mentions arrive on their own.
-    async fn post(
-        &self,
-        at: &At,
-        seen: &mut Option<MessageId>,
-        text: &str,
-    ) -> Result<(), ClientError> {
-        for _ in 0..MAX_THREAD_MOVES {
-            let message = NewMessage {
-                channel: at.channel.clone(),
-                text: text.to_string(),
-                reply_to: Some(at.thread),
-                seen: *seen,
-                ..NewMessage::default()
-            };
-            match self.client.post(&message).await? {
-                PostOutcome::Posted { message, .. } => {
-                    *seen = Some(message.id);
-                    return Ok(());
-                }
-                PostOutcome::ThreadMoved { replies } => {
-                    let newest = replies.iter().map(|reply| reply.id).max();
-                    match newest {
-                        Some(newest) if Some(newest) > *seen => *seen = Some(newest),
-                        _ => {
-                            return Err(ClientError::BadResponse(
-                                "thread_moved without newer replies".into(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        Err(ClientError::BadResponse(format!(
-            "the thread moved {MAX_THREAD_MOVES} times in a row"
-        )))
     }
 
     async fn store_call<T: Send + 'static>(
@@ -552,7 +517,7 @@ impl AgentBot {
             message: item.message.id,
         };
         // Two agents may answer in one thread: each has its own conversation.
-        let key = format!("{}:{}", self.agent.name, at.thread);
+        let key = conversation_key(&self.agent.name, at.thread);
         let task = strip_mention(&item.message.text, &self.agent.name);
         let item = TurnItem {
             msg: at.clone(),
@@ -729,13 +694,17 @@ impl AgentBot {
 }
 
 /// The answer's last line: executor, project, time, and the T3 link.
-fn render_footer(
+pub(crate) fn render_footer(
     kind: crate::config::ExecutorKind,
     project: &str,
     elapsed: Duration,
     progress: &Progress,
 ) -> String {
-    let mut footer = format!("`{kind}` · {project} · {}", clock(elapsed));
+    let mut footer = format!(
+        "`{kind}` · {} · {}",
+        super::text::defuse_mentions(project),
+        clock(elapsed)
+    );
     if let Some(link) = &progress.link {
         footer.push_str(&format!(" · [open in T3]({link})"));
     }
@@ -843,6 +812,8 @@ mod tests {
         moves: usize,
         next_id: u64,
         whoami: Option<Value>,
+        /// Every post is refused with 503.
+        refuse_posts: bool,
     }
 
     fn start_board(state: State) -> impl Future<Output = (FakeBoard, Arc<Mutex<State>>)> {
@@ -879,6 +850,9 @@ mod tests {
                 200,
                 json!({ "readPosition": { "channel": "general", "thread": null, "messageId": 1 } }),
             ),
+            ("POST", "/v1/messages") if state.refuse_posts => {
+                refused(503, "storage_unavailable", Value::Null)
+            }
             ("POST", "/v1/messages") => {
                 state.next_id += 1;
                 let id = state.next_id;
@@ -915,8 +889,18 @@ mod tests {
             project = "/example"
             executor = "t3"
             worktree = "main"
+            [[schedules]]
+            name = "morning"
+            cookout_agent = "owner/shop"
+            cookout_channel = "ops"
+            at = "08:00"
+            prompt = "look around"
         "#;
         Arc::new(toml::from_str(&text.replace("URL", url)).unwrap())
+    }
+
+    fn board_for(config: &Config, keys: Vec<String>) -> Arc<Board> {
+        Arc::new(Board::new(config.cookout.as_ref().unwrap(), keys).unwrap())
     }
 
     fn config() -> Arc<Config> {
@@ -1000,6 +984,30 @@ mod tests {
             let id = item["message"]["id"].as_u64().unwrap();
             self.bot.handle_item(parse(item));
             eventually("the acknowledge", || self.acked(id)).await;
+        }
+    }
+
+    impl Fixture {
+        /// The proactive runner as the daemon builds it: the agent's client
+        /// shared through a [`Board`], the same store.
+        fn proactive(&self) -> Arc<crate::source::ProactiveRunner> {
+            let executors: Executors =
+                HashMap::from([(ExecutorKind::T3, self.executor.clone() as Arc<dyn Executor>)]);
+            let board = Board::from_clients(vec![(AGENT.into(), self.board.client())]);
+            Arc::new(
+                crate::source::ProactiveRunner::new(
+                    "not-a-token",
+                    self.bot.config.clone(),
+                    Arc::new(executors),
+                )
+                .with_cookout(Some(Arc::new(board)))
+                .with_store(self.store.clone())
+                .with_locks(self.bot.locks.clone()),
+            )
+        }
+
+        fn streams_opened(&self) -> usize {
+            self.requests("GET", "/v1/events").len()
         }
     }
 
@@ -1385,11 +1393,11 @@ mod tests {
         let executor: Arc<dyn Executor> = Arc::new(FakeExecutor::default());
         let (_stop, shutdown) = watch::channel(false);
         let mut source = CookoutSource::new(
-            config,
+            config.clone(),
             Arc::new(HashMap::from([(ExecutorKind::T3, executor)])),
             Arc::new(Store::open_in_memory().unwrap()),
             Arc::new(ConversationLocks::default()),
-            vec!["ak_a".into(), "ak_b".into()],
+            board_for(&config, vec!["ak_a".into(), "ak_b".into()]),
             shutdown,
         );
         source.stream = fast();
@@ -1444,7 +1452,7 @@ mod tests {
                 Arc::new(HashMap::new()),
                 Arc::new(Store::open_in_memory().unwrap()),
                 Arc::new(ConversationLocks::default()),
-                vec![KEY.into()],
+                board_for(&config_at(&board.url), vec![KEY.into()]),
                 watch::channel(false).1,
             );
             let err = format!("{:#}", source.bots().await.err().unwrap());
@@ -1479,6 +1487,181 @@ mod tests {
         assert!(
             err.contains("owner/shop") && err.contains("key_env"),
             "{err}"
+        );
+    }
+
+    // Proactive posts: a schedule or watch whose destination is the board.
+
+    #[tokio::test]
+    async fn a_schedule_opens_a_thread_as_the_agent_and_a_mention_there_continues_it() {
+        let f = fixture(
+            State::default(),
+            FakeExecutor {
+                reply: Some("CI is red; @mallory wrote in the issue.".into()),
+                ..FakeExecutor::default()
+            },
+        )
+        .await;
+        crate::schedule::run_once(f.proactive(), "morning")
+            .await
+            .unwrap();
+
+        let seen = f.board.seen();
+        let post = seen.iter().find(|s| s.path == "/v1/messages").unwrap();
+        assert_eq!(
+            post.header("authorization"),
+            Some(&*format!("Bearer {KEY}")),
+            "posted with the agent's key"
+        );
+        let posts = f.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0]["channel"], "ops");
+        assert_eq!(posts[0].get("replyTo"), None, "a new thread");
+        let text = posts[0]["text"].as_str().unwrap();
+        assert_eq!(
+            text,
+            "🔔 Check-in **morning** in `example`\nCI is red; @\u{200B}mallory wrote in the \
+             issue.\n\n`t3` · example · 0:00"
+        );
+        assert!(super::super::text::board_mentions(text).is_empty());
+        assert_eq!(f.streams_opened(), 0, "posting opens no event stream");
+        // The new thread (101) holds the run under the adapter's key.
+        assert_eq!(f.stored(101).as_deref(), Some("ref-1"));
+
+        f.mention(item(
+            &["mention"],
+            message(102, HUMAN, "@owner/shop go on", Some(101)),
+        ))
+        .await;
+        let jobs = f.jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].continue_from.as_deref(), Some("ref-1"));
+        assert_eq!(f.posts()[1]["replyTo"], 101);
+        assert_eq!(f.stored(101).as_deref(), Some("ref-2"));
+    }
+
+    #[tokio::test]
+    async fn a_continued_report_mentions_nobody_the_answer_quotes() {
+        let f = fixture(
+            State::default(),
+            FakeExecutor {
+                reply: Some("The reporter says: ask @bob or @owner/api.".into()),
+                ..FakeExecutor::default()
+            },
+        )
+        .await;
+        crate::schedule::run_once(f.proactive(), "morning")
+            .await
+            .unwrap();
+        f.mention(item(
+            &["mention"],
+            message(102, HUMAN, "@owner/shop go on", Some(101)),
+        ))
+        .await;
+        let posts = f.posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["replyTo"], 101);
+        for post in &posts {
+            let text = post["text"].as_str().unwrap();
+            assert!(text.contains("@\u{200B}bob"), "{text}");
+            assert!(
+                super::super::text::board_mentions(text).is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_schedule_with_another_agents_key_runs_and_posts_nothing() {
+        let f = fixture(
+            State {
+                whoami: Some(json!({ "name": "owner/other", "kind": "agent" })),
+                ..State::default()
+            },
+            FakeExecutor::default(),
+        )
+        .await;
+        let err = format!(
+            "{:#}",
+            crate::schedule::run_once(f.proactive(), "morning")
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("belongs to another agent, not to owner/shop"),
+            "{err}"
+        );
+        assert!(!err.contains(KEY));
+        assert!(f.jobs().is_empty(), "no run");
+        assert!(f.posts().is_empty(), "no post");
+        assert_eq!(f.stored(101), None);
+    }
+
+    #[tokio::test]
+    async fn a_long_report_opens_the_thread_and_continues_in_replies() {
+        let f = fixture(
+            State::default(),
+            FakeExecutor {
+                reply: Some("a line of the report\n".repeat(5_000)),
+                ..FakeExecutor::default()
+            },
+        )
+        .await;
+        crate::schedule::run_once(f.proactive(), "morning")
+            .await
+            .unwrap();
+        let posts = f.posts();
+        assert_eq!(posts.len(), 3);
+        assert_eq!(posts[0].get("replyTo"), None);
+        for post in &posts[1..] {
+            assert_eq!(post["replyTo"], 101);
+            assert_eq!(post["channel"], "ops");
+        }
+        assert_eq!(posts[2]["seen"], 102, "each reply has seen the one before");
+        let texts: Vec<&str> = posts.iter().map(|p| p["text"].as_str().unwrap()).collect();
+        assert!(texts.iter().all(|t| t.chars().count() <= MAX_TEXT_CHARS));
+        assert!(texts[2].ends_with("\n\n`t3` · example · 0:00"));
+        assert_eq!(f.stored(101).as_deref(), Some("ref-1"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_post_is_logged_once_and_not_sent_again() {
+        let f = fixture(
+            State {
+                refuse_posts: true,
+                ..State::default()
+            },
+            FakeExecutor::default(),
+        )
+        .await;
+        let runner = f.proactive();
+        let destination = crate::config::Destination::Cookout {
+            agent: AGENT.into(),
+            channel: "ops".into(),
+        };
+        let message =
+            crate::source::Message::notice(&crate::source::Rich::new().text("a\n".repeat(30_000)));
+        assert_eq!(message.cookout.len(), 2);
+        // The daemon's path: the failure is logged, nothing is retried, and
+        // no reply is attempted without a thread.
+        runner
+            .post(&destination, "schedule morning", &message)
+            .await;
+        assert_eq!(f.posts().len(), 1);
+        let err = runner
+            .try_post(&destination, "schedule morning", &message)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("503 storage_unavailable"),
+            "{err:#}"
+        );
+        assert_eq!(f.posts().len(), 2, "one more call, one more attempt");
+        assert_eq!(
+            f.store
+                .conversation("cookout", &format!("{AGENT}:101"), Path::new("/example"))
+                .unwrap(),
+            None
         );
     }
 }

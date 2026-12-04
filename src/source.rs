@@ -4,8 +4,9 @@
 //!
 //! Proactive sources (check-ins, GitHub and Sentry events, follow-ups) post to
 //! a [`Target`]: a Discord channel from the config, a Discord channel that
-//! registered itself, or a Slack channel from the config. Their messages are
-//! built once as [`Message`], rendered for each platform.
+//! registered itself, a Slack channel from the config, or a channel on the
+//! cookout board, written by a configured agent. Their messages are built
+//! once as [`Message`], rendered for each platform.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,9 +18,12 @@ use serenity::all::Http;
 use tokio::sync::watch;
 
 use crate::config::{
-    ChannelRoute, Config, ConversationMode, Destination, ExecutorKind, PermissionMode, SlackChannel,
+    ChannelRoute, Config, ConversationMode, CookoutAgent, Destination, ExecutorKind,
+    PermissionMode, SlackChannel,
 };
-use crate::conversation::{ConversationLocks, Platform, Route};
+use crate::conversation::{ConversationLocks, Platform, Route, project_name};
+use crate::cookout::board::{Board, conversation_key};
+use crate::cookout::text as cookout_text;
 use crate::discord;
 use crate::executor::{Executor, Executors, Job, Progress, RunOutput};
 use crate::register;
@@ -120,6 +124,20 @@ impl Rich {
             })
             .collect()
     }
+
+    /// cookout's form (Markdown): every text part shown as written, and no
+    /// `@name` in it mentions anyone on the board.
+    pub fn cookout(&self) -> String {
+        self.0
+            .iter()
+            .map(|part| match part {
+                Part::Text(text) => cookout_text::plain(text),
+                Part::Bold(text) => format!("**{}**", cookout_text::plain(text)),
+                Part::Code(text) => cookout_text::code(text),
+                Part::Link(url) => cookout_text::link(url),
+            })
+            .collect()
+    }
 }
 
 /// A URL inside Slack's `<...>`: `&` escaped, and `|`, `<`, `>` (which would
@@ -138,6 +156,9 @@ pub struct Message {
     pub discord: String,
     /// The Slack messages, in order, each below Slack's limit.
     pub slack: Vec<String>,
+    /// The cookout messages, in order, each below the board's limit: the
+    /// first opens a thread, the rest are replies in it.
+    pub cookout: Vec<String>,
     /// The run behind the message and its project. On Slack, posting makes it
     /// the channel's current conversation (Slack has no reply footer).
     pub run: Option<(Conversation, PathBuf)>,
@@ -149,6 +170,7 @@ impl Message {
         Self {
             discord: text.discord(),
             slack: slack::split_escaped(&text.slack(), slack::MESSAGE_LIMIT),
+            cookout: cookout_text::split(&text.cookout(), None),
             run: None,
         }
     }
@@ -234,6 +256,46 @@ pub fn format_proactive_slack(
     messages
 }
 
+/// The same message for cookout: the header, the answer (or error) with no
+/// `@name` in it mentioning anyone, and on an answer the adapter's last line
+/// (executor, project, time, T3 link), split below the board's limit. As on
+/// Slack, the run is stored as the thread's conversation, not shown.
+pub fn format_proactive_cookout(
+    header: &Rich,
+    failed_header: &Rich,
+    executor: ExecutorKind,
+    project: &Path,
+    progress: &Progress,
+    elapsed: std::time::Duration,
+    result: &anyhow::Result<RunOutput>,
+) -> Vec<String> {
+    match result {
+        Ok(out) => {
+            // The agent writes Markdown; only its mentions are taken out,
+            // since it may quote text it read.
+            let body = match out.reply.trim() {
+                "" => "(the agent gave no answer)".to_string(),
+                reply => cookout_text::defuse_mentions(reply),
+            };
+            let footer = crate::cookout::source::render_footer(
+                executor,
+                &project_name(project),
+                elapsed,
+                progress,
+            );
+            cookout_text::split(&format!("{}\n{body}", header.cookout()), Some(&footer))
+        }
+        Err(err) => cookout_text::split(
+            &format!(
+                "{}\n{}",
+                failed_header.cookout(),
+                cookout_text::plain(&err.to_string())
+            ),
+            None,
+        ),
+    }
+}
+
 /// Runs one proactive job to its end and builds the message. Posting is the
 /// caller's job.
 pub async fn run_proactive_job(
@@ -268,6 +330,15 @@ pub async fn run_proactive_job(
             started.elapsed(),
             &result,
         ),
+        cookout: format_proactive_cookout(
+            header,
+            failed_header,
+            executor_kind,
+            &job.project,
+            &progress,
+            started.elapsed(),
+            &result,
+        ),
         run: result
             .as_ref()
             .ok()
@@ -298,6 +369,7 @@ pub async fn run_proactive_job(
 pub enum TargetRoute {
     Discord(ChannelRoute),
     Slack(SlackChannel),
+    Cookout(CookoutAgent),
 }
 
 impl Route for TargetRoute {
@@ -305,24 +377,28 @@ impl Route for TargetRoute {
         match self {
             TargetRoute::Discord(route) => &route.project,
             TargetRoute::Slack(route) => &route.project,
+            TargetRoute::Cookout(route) => &route.project,
         }
     }
     fn executor(&self) -> ExecutorKind {
         match self {
             TargetRoute::Discord(route) => route.executor,
             TargetRoute::Slack(route) => route.executor,
+            TargetRoute::Cookout(route) => route.executor,
         }
     }
     fn worktree(&self) -> Option<&str> {
         match self {
             TargetRoute::Discord(route) => route.worktree.as_deref(),
             TargetRoute::Slack(route) => route.worktree.as_deref(),
+            TargetRoute::Cookout(route) => route.worktree.as_deref(),
         }
     }
     fn conversation(&self) -> ConversationMode {
         match self {
             TargetRoute::Discord(route) => route.conversation,
             TargetRoute::Slack(route) => route.conversation,
+            TargetRoute::Cookout(route) => route.conversation,
         }
     }
 }
@@ -339,8 +415,8 @@ pub struct Target {
 /// Resolves a destination as things stand: a Discord channel from the config
 /// (which wins over a registration for the same id), else a registration that
 /// still passes every check (`register::load_routes`); a Slack channel from
-/// `[[slack.channels]]`. `None` means the Discord channel is not (or no
-/// longer) registered.
+/// `[[slack.channels]]`; a cookout agent from `[[cookout.agent]]`. `None`
+/// means the Discord channel is not (or no longer) registered.
 pub fn resolve_target(
     config: &Config,
     destination: &Destination,
@@ -359,6 +435,10 @@ pub fn resolve_target(
         },
         Destination::Slack(id) => (
             TargetRoute::Slack(config.slack.as_ref()?.route(id)?.clone()),
+            false,
+        ),
+        Destination::Cookout { agent, .. } => (
+            TargetRoute::Cookout(config.cookout.as_ref()?.agent(agent)?.clone()),
             false,
         ),
     };
@@ -432,6 +512,9 @@ pub struct ProactiveRunner {
     pub http: Http,
     /// Slack's Web API (paced); set when `[slack]` is configured.
     pub slack: Option<Arc<dyn SlackApi>>,
+    /// The cookout agents' clients, shared with the adapter; set when
+    /// `[cookout]` is configured.
+    pub cookout: Option<Arc<Board>>,
     /// Registrations are read here; a Slack post stores its run here.
     pub store: Option<Arc<Store>>,
     /// The conversation locks shared with the chat adapters.
@@ -447,6 +530,7 @@ impl ProactiveRunner {
             // their own client and do not depend on a gateway or socket.
             http: Http::new(token),
             slack: None,
+            cookout: None,
             store: None,
             locks: Arc::default(),
             config,
@@ -456,6 +540,11 @@ impl ProactiveRunner {
 
     pub fn with_slack(mut self, api: Option<Arc<dyn SlackApi>>) -> Self {
         self.slack = api;
+        self
+    }
+
+    pub fn with_cookout(mut self, board: Option<Arc<Board>>) -> Self {
+        self.cookout = board;
         self
     }
 
@@ -611,6 +700,41 @@ impl ProactiveRunner {
         }
     }
 
+    /// Makes the message's run the conversation of the agent's new thread on
+    /// cookout, under the adapter's key, so a mention of the agent there
+    /// continues it. A conversation already stored under the key is kept.
+    async fn save_cookout_thread(
+        &self,
+        agent: &str,
+        thread: crate::cookout::client::MessageId,
+        message: &Message,
+        label: &str,
+    ) {
+        let (Some((run, project)), Some(store)) = (
+            message.run.clone(),
+            self.store.clone().filter(|store| store.is_open()),
+        ) else {
+            return;
+        };
+        let key = conversation_key(agent, thread);
+        let lock = self.locks.for_conversation(Platform::Cookout, &key);
+        let _guard = lock.lock().await;
+        let saved = tokio::task::spawn_blocking(move || {
+            store.insert_conversation_if_absent(
+                Platform::Cookout.store_name(),
+                &key,
+                &run,
+                &project,
+            )
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+        if let Err(err) = saved {
+            eprintln!("{label}: could not save the thread's conversation: {err:#}");
+        }
+    }
+
     /// Posts a message where it belongs and logs a failure.
     pub async fn post(&self, destination: &Destination, label: &str, message: &Message) {
         if let Err(err) = self.try_post(destination, label, message).await {
@@ -654,6 +778,24 @@ impl ProactiveRunner {
                     }
                 }
                 failed.map_or(Ok(()), Err)
+            }
+            Destination::Cookout { agent, channel } => {
+                let board = self.cookout.as_ref().context("[cookout] is not set up")?;
+                let (first, rest) = message
+                    .cookout
+                    .split_first()
+                    .context("the message has no text")?;
+                // Posted once: a post that may have reached the board is
+                // never sent again.
+                let thread = board.post_thread(agent, channel, first).await?;
+                // Saved before the replies: a mention in the thread meanwhile
+                // continues the run.
+                self.save_cookout_thread(agent, thread, message, label)
+                    .await;
+                board
+                    .post_replies(agent, channel, thread, rest)
+                    .await
+                    .map_err(Into::into)
             }
         }
     }

@@ -162,11 +162,18 @@ async fn main() -> anyhow::Result<()> {
     // in its conversation.
     let locks = Arc::new(discord::ConversationLocks::default());
     let slack_api = slack_tokens.map(slack::web_api).transpose()?;
+    // One client per cookout agent, shared by the adapter (which holds each
+    // agent's only event stream) and proactive posts.
+    let cookout_board = match (&config.cookout, cookout_keys) {
+        (Some(cookout), Some(keys)) => Some(Arc::new(cookout::board::Board::new(cookout, keys)?)),
+        _ => None,
+    };
     // One client for every proactive post: Discord over REST, Slack over the
     // Web API, so they go out even while a gateway or socket is down.
     let proactive = Arc::new(
         ProactiveRunner::new(&token, config.clone(), executors.clone())
             .with_slack(slack_api.as_ref().map(|(_, paced)| paced.clone()))
+            .with_cookout(cookout_board.clone())
             .with_store(store.clone())
             .with_locks(locks.clone()),
     );
@@ -234,7 +241,7 @@ async fn main() -> anyhow::Result<()> {
     // Turns true at shutdown, so cookout closes its streams cleanly; the
     // sender sees when every receiver is gone.
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
-    if let Some(keys) = cookout_keys {
+    if let Some(board) = cookout_board {
         if config
             .cookout
             .as_ref()
@@ -247,7 +254,7 @@ async fn main() -> anyhow::Result<()> {
             executors.clone(),
             store.clone(),
             locks.clone(),
-            keys,
+            board,
             shutdown_rx,
         )));
     } else {
