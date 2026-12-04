@@ -19,14 +19,13 @@ const MENTION_BREAK: char = '\u{200B}';
 /// board ever read names case-blind.
 ///
 /// Inside a URL (from `://` to the next whitespace) a zero-width space would
-/// change where the link goes, so an `@` there that the board would read as a
-/// mention is percent-encoded instead; one after a name character (`user@host`)
-/// is no mention and stays.
+/// change where the link goes, so an `@` there is percent-encoded instead,
+/// even after a name character (`user@host`): a long answer may be split right
+/// before it, and the next part would then start with a mention.
 pub fn defuse_mentions(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_url = false;
-    let mut before = None;
     while let Some(c) = chars.next() {
         if c.is_whitespace() {
             in_url = false;
@@ -35,15 +34,11 @@ pub fn defuse_mentions(text: &str) -> String {
             .peek()
             .is_some_and(|next| next.is_ascii_alphanumeric() || "-_".contains(*next));
         if c == '@' && names {
-            let after_name =
-                before.is_some_and(|b: char| b.is_ascii_alphanumeric() || "_.@-".contains(b));
-            if !in_url {
+            if in_url {
+                out.push_str("%40");
+            } else {
                 out.push(c);
                 out.push(MENTION_BREAK);
-            } else if after_name {
-                out.push(c);
-            } else {
-                out.push_str("%40");
             }
         } else {
             out.push(c);
@@ -51,7 +46,6 @@ pub fn defuse_mentions(text: &str) -> String {
                 in_url = true;
             }
         }
-        before = Some(c);
     }
     out
 }
@@ -164,9 +158,19 @@ mod tests {
         assert_eq!(
             rendered,
             "See [the package](https://www.npmjs.com/package/%40scope/x), \
-             <https://example.com/%40bob> and https://git:pw@host/%40carol then @\u{200B}dave"
+             <https://example.com/%40bob> and https://git:pw%40host/%40carol then @\u{200B}dave"
         );
         assert!(mentions(&rendered).is_empty(), "{rendered}");
+    }
+
+    #[test]
+    fn a_split_url_does_not_start_a_part_with_a_mention() {
+        let answer = format!("https://{}@bob", "a".repeat(MAX_TEXT_CHARS - 8));
+        let parts = split(&defuse_mentions(&answer), Some("footer"));
+        assert!(parts.len() >= 2);
+        for part in &parts {
+            assert!(mentions(part).is_empty(), "{part}");
+        }
     }
 
     #[test]
