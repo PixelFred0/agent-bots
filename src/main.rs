@@ -44,7 +44,7 @@ const USAGE: &str =
   --poll-github-once    poll every GitHub watch once (24h window), print matches, and exit
   --poll-sentry-once    poll every Sentry watch once (24h window), print matches, and exit
   --poll-posthog-once   poll every PostHog watch once, print the big issues, and exit
-DISCORD_TOKEN must be set (not needed for the --poll-*-once flags).
+DISCORD_TOKEN must be set when [discord] is configured (not needed for the --poll-*-once flags).
 SENTRY_AUTH_TOKEN must be set when [[sentry.watch]] entries are configured.
 POSTHOG_API_KEY must be set when [[posthog.watch]] entries are configured.
 SLACK_APP_TOKEN and SLACK_BOT_TOKEN must be set when [slack] is configured.
@@ -153,7 +153,12 @@ async fn main() -> anyhow::Result<()> {
         .as_ref()
         .map(|cookout| cookout::source::keys_from_env(cookout, |var| std::env::var(var).ok()))
         .transpose()?;
-    let token = std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?;
+    // Without a [discord] table the bot runs only its other sources.
+    let token = if config.discord_configured {
+        Some(std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?)
+    } else {
+        None
+    };
     let executors = Arc::new(executor::from_config(&config));
     // A store that cannot be opened is logged once and does not stop the
     // daemon: check-ins still run, and what needs the store waits for it.
@@ -171,11 +176,17 @@ async fn main() -> anyhow::Result<()> {
     // One client for every proactive post: Discord over REST, Slack over the
     // Web API, so they go out even while a gateway or socket is down.
     let proactive = Arc::new(
-        ProactiveRunner::new(&token, config.clone(), executors.clone())
-            .with_slack(slack_api.as_ref().map(|(_, paced)| paced.clone()))
-            .with_cookout(cookout_board.clone())
-            .with_store(store.clone())
-            .with_locks(locks.clone()),
+        // Without [discord] no destination can be a Discord channel (config
+        // load refuses one), so the empty token is never sent.
+        ProactiveRunner::new(
+            token.as_deref().unwrap_or_default(),
+            config.clone(),
+            executors.clone(),
+        )
+        .with_slack(slack_api.as_ref().map(|(_, paced)| paced.clone()))
+        .with_cookout(cookout_board.clone())
+        .with_store(store.clone())
+        .with_locks(locks.clone()),
     );
 
     if let Some(name) = run_schedule {
@@ -186,7 +197,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(keep_reopening(store.clone()));
     }
 
-    if config.discord.allowed_user_ids.is_empty() {
+    if token.is_some() && config.discord.allowed_user_ids.is_empty() {
         eprintln!("warning: discord.allowed_user_ids is empty, so the bot will ignore everyone");
     }
 
@@ -260,9 +271,17 @@ async fn main() -> anyhow::Result<()> {
     } else {
         drop(shutdown_rx);
     }
-    sources.push(Box::new(DiscordSource::new(
-        token, config, executors, store, locks,
-    )));
+    if let Some(token) = token {
+        sources.push(Box::new(DiscordSource::new(
+            token, config, executors, store, locks,
+        )));
+    }
+    if sources.is_empty() {
+        anyhow::bail!(
+            "nothing to run: the config has no [discord], [slack] or [cookout] table, schedule, \
+             watch or follow-ups"
+        );
+    }
 
     // Sources run side by side; the first one to stop takes the bot down, and
     // whatever supervises it (launchd) starts it again.

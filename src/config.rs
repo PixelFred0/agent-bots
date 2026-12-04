@@ -94,7 +94,12 @@ pub struct Config {
     pub state_path: PathBuf,
     /// Wrapped around the user's text; must contain `{task}`.
     pub prompt_template: String,
+    /// Absent means no Discord connection: no gateway, no `DISCORD_TOKEN`.
+    #[serde(default)]
     pub discord: DiscordConfig,
+    /// Whether the file has a `[discord]` table; set by [`Config::parse`].
+    #[serde(skip)]
+    pub discord_configured: bool,
     #[serde(default)]
     pub executors: ExecutorsConfig,
     /// Check-ins the bot starts by itself.
@@ -255,7 +260,7 @@ pub(crate) fn valid_slack_id(id: &str, first: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiscordConfig {
     /// Discord user IDs allowed to start runs. Empty means nobody.
@@ -925,6 +930,8 @@ impl Config {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
         let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
+        config.discord_configured =
+            toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key("discord"));
         let at = Locator::new(text);
         config.state_path = expand_home(&config.state_path)?;
         check_state_path(&config.state_path, &at.at("", None, "state_path"))?;
@@ -2565,6 +2572,26 @@ events = ["ci_failure"]
 
     fn cookout_error(text: &str) -> String {
         format!("{:#}", parse_cookout(text).unwrap_err())
+    }
+
+    #[test]
+    fn a_config_without_a_discord_table_runs_without_discord() {
+        assert!(parse_cookout(&sample()).unwrap().discord_configured);
+        let text = format!(
+            "prompt_template = \"{{task}}\"\n[cookout]\nurl = \"http://127.0.0.1:4000\"\n{}",
+            cookout_agent("owner/shop", "COOKOUT_KEY_SHOP", "")
+        );
+        let config = parse_cookout(&text).unwrap();
+        assert!(!config.discord_configured);
+        assert!(config.discord.channels.is_empty());
+        // A Discord destination still needs a route under [discord].
+        let schedule =
+            "[[schedules]]\nname = \"m\"\nchannel_id = 1\nat = \"08:00\"\nprompt = \"p\"\n";
+        let err = format!(
+            "{:#}",
+            parse_cookout(&format!("{text}{schedule}")).unwrap_err()
+        );
+        assert!(err.contains("not listed under discord.channels"), "{err}");
     }
 
     #[test]
