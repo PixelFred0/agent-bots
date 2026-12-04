@@ -4,7 +4,9 @@
 //! event stream for an agent would end the first with `watch_replaced`, so
 //! this handle can post but never open one.
 
-use super::client::{Client, Error as ClientError, MessageId, NewMessage, PostOutcome};
+use super::client::{
+    Client, Error as ClientError, IdentityKind, MessageId, NewMessage, PostOutcome,
+};
 use crate::config::CookoutConfig;
 
 /// How often one reply is sent again after `thread_moved` before giving up.
@@ -53,6 +55,30 @@ impl Board {
     fn client_or_err(&self, agent: &str) -> Result<&Client, ClientError> {
         self.client(agent)
             .ok_or_else(|| ClientError::Config(format!("{agent} is not a configured agent")))
+    }
+
+    /// Asks the board once who `agent`'s key belongs to; it must be that
+    /// agent. A one-shot `--run-schedule` posts without the adapter's start-up
+    /// check, so it asks here before the run. The board's own values stay out
+    /// of the error, as in the adapter's check.
+    pub async fn check_identity(&self, agent: &str) -> anyhow::Result<()> {
+        match self.client_or_err(agent)?.whoami().await {
+            Ok(identity) if identity.kind != IdentityKind::Agent => {
+                anyhow::bail!("cookout agent {agent}: its key does not belong to an agent identity")
+            }
+            Ok(identity) if identity.name != agent => {
+                anyhow::bail!(
+                    "cookout agent {agent}: its key belongs to another agent, not to {agent}"
+                )
+            }
+            Ok(_) => Ok(()),
+            Err(ClientError::Refused { status, code, .. }) => {
+                anyhow::bail!("cookout agent {agent}: the board refused its key ({status} {code})")
+            }
+            Err(err) => anyhow::bail!(
+                "cookout agent {agent}: could not ask the board who the key is ({err})"
+            ),
+        }
     }
 
     /// Posts `text` as a new thread in `channel`, written by `agent`; returns

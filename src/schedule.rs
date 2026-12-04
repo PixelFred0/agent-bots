@@ -528,6 +528,16 @@ pub async fn run_once(proactive: Arc<ProactiveRunner>, name: &str) -> anyhow::Re
                 known.join(", ")
             )
         })?;
+    // The daemon checks each cookout agent's key when its adapter starts; a
+    // one-shot run has no adapter, so it checks the one it will post as.
+    if let Destination::Cookout { agent, .. } = &schedule.target {
+        let board = runner
+            .proactive
+            .cookout
+            .as_ref()
+            .context("no [cookout] table")?;
+        board.check_identity(agent).await?;
+    }
     let mut presence = Presence::default();
     let label = format!("schedule {name}");
     match runner.run(schedule, &mut presence).await? {

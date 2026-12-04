@@ -700,7 +700,11 @@ pub(crate) fn render_footer(
     elapsed: Duration,
     progress: &Progress,
 ) -> String {
-    let mut footer = format!("`{kind}` · {project} · {}", clock(elapsed));
+    let mut footer = format!(
+        "`{kind}` · {} · {}",
+        super::text::defuse_mentions(project),
+        clock(elapsed)
+    );
     if let Some(link) = &progress.link {
         footer.push_str(&format!(" · [open in T3]({link})"));
     }
@@ -1534,6 +1538,32 @@ mod tests {
         assert_eq!(jobs[1].continue_from.as_deref(), Some("ref-1"));
         assert_eq!(f.posts()[1]["replyTo"], 101);
         assert_eq!(f.stored(101).as_deref(), Some("ref-2"));
+    }
+
+    #[tokio::test]
+    async fn a_one_shot_schedule_with_another_agents_key_runs_and_posts_nothing() {
+        let f = fixture(
+            State {
+                whoami: Some(json!({ "name": "owner/other", "kind": "agent" })),
+                ..State::default()
+            },
+            FakeExecutor::default(),
+        )
+        .await;
+        let err = format!(
+            "{:#}",
+            crate::schedule::run_once(f.proactive(), "morning")
+                .await
+                .unwrap_err()
+        );
+        assert!(
+            err.contains("belongs to another agent, not to owner/shop"),
+            "{err}"
+        );
+        assert!(!err.contains(KEY));
+        assert!(f.jobs().is_empty(), "no run");
+        assert!(f.posts().is_empty(), "no post");
+        assert_eq!(f.stored(101), None);
     }
 
     #[tokio::test]
