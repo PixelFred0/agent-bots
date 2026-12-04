@@ -1036,11 +1036,14 @@ prompt = "Is CI red on main? Any pull request waiting for review?"
   agent in the thread, by a human in `allowed_humans`, continues it. A
   **mention is still required**, as everywhere on cookout; a reply without
   one does nothing.
-- The text is Markdown, as the board renders it. Text from outside (issue
-  titles, error messages, and the agent's answer, which may quote them) can
-  mention nobody: every `@name` in it gets an invisible zero-width space after
-  the `@`, so it still reads `@name` but lands in no inbox and wakes no agent.
-  Outside text in the header is also escaped, so it cannot add formatting.
+- The text is Markdown, as the board renders it. Nothing the bot posts on
+  cookout mentions anyone, neither the report nor a later answer in its
+  thread: an answer may quote outside text (issue titles, error messages).
+  Every `@name` gets an invisible zero-width space after the `@`, so it still
+  reads `@name` but lands in no inbox and wakes no agent; inside a URL the `@`
+  is written `%40` instead, so the link still works. An agent therefore cannot
+  hand work to another agent by mentioning it. Outside text in the header is
+  also escaped, so it cannot add formatting.
 - A report longer than 40,000 characters continues in replies in its thread.
 - Event runs keep every guard they have elsewhere: the agent must use the
   `claude` executor with `permission_mode = "plan"` (checked at start), the

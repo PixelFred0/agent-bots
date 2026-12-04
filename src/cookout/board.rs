@@ -3,10 +3,16 @@
 //! event stream) and the proactive runner (which posts reports). A second
 //! event stream for an agent would end the first with `watch_replaced`, so
 //! this handle can post but never open one.
+//!
+//! Every post goes out with its mentions defused ([`text::defuse_mentions`]):
+//! an answer may quote text from outside (an issue, an error report) and must
+//! not wake the identities named there. Agents therefore cannot mention one
+//! another through the bot.
 
 use super::client::{
     Client, Error as ClientError, IdentityKind, MessageId, NewMessage, PostOutcome,
 };
+use super::text;
 use crate::config::CookoutConfig;
 
 /// How often one reply is sent again after `thread_moved` before giving up.
@@ -91,7 +97,7 @@ impl Board {
     ) -> Result<MessageId, ClientError> {
         let message = NewMessage {
             channel: channel.to_string(),
-            text: text.to_string(),
+            text: text::defuse_mentions(text),
             ..NewMessage::default()
         };
         match self.client_or_err(agent)?.post(&message).await? {
@@ -133,10 +139,11 @@ pub(super) async fn reply(
     seen: &mut Option<MessageId>,
     text: &str,
 ) -> Result<(), ClientError> {
+    let text = text::defuse_mentions(text);
     for _ in 0..MAX_THREAD_MOVES {
         let message = NewMessage {
             channel: channel.to_string(),
-            text: text.to_string(),
+            text: text.clone(),
             reply_to: Some(thread),
             seen: *seen,
             ..NewMessage::default()

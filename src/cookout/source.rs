@@ -1541,6 +1541,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_continued_report_mentions_nobody_the_answer_quotes() {
+        let f = fixture(
+            State::default(),
+            FakeExecutor {
+                reply: Some("The reporter says: ask @bob or @owner/api.".into()),
+                ..FakeExecutor::default()
+            },
+        )
+        .await;
+        crate::schedule::run_once(f.proactive(), "morning")
+            .await
+            .unwrap();
+        f.mention(item(
+            &["mention"],
+            message(102, HUMAN, "@owner/shop go on", Some(101)),
+        ))
+        .await;
+        let posts = f.posts();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[1]["replyTo"], 101);
+        for post in &posts {
+            let text = post["text"].as_str().unwrap();
+            assert!(text.contains("@\u{200B}bob"), "{text}");
+            assert!(
+                super::super::text::board_mentions(text).is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_one_shot_schedule_with_another_agents_key_runs_and_posts_nothing() {
         let f = fixture(
             State {
