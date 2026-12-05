@@ -1,13 +1,17 @@
-//! Shared pieces of the polling event sources (GitHub, Sentry): the
+//! Shared pieces of the polling event sources (GitHub, Sentry, PostHog): the
 //! after-start/seen-once selection, the rolling-hour run budget, the
-//! poll-health notice, header cleaning, the untrusted data block, the loop
-//! body that starts each event's run and posts the result, and the state a
-//! watch keeps in the store across restarts ([`WatchState`]).
+//! poll-health notice, the loop body that starts each event's run and posts
+//! the result, and the state a watch keeps in the store across restarts
+//! ([`WatchState`]).
 //!
-//! `budget` holds the run budget, `watch_store` the seen events and the
-//! state a watch keeps in the store.
+//! `event_source` holds the trait a source implements ([`EventSource`]),
+//! `watch_loop` the loop core runs it on ([`WatchLoop`]), `budget` the run
+//! budget, and `watch_store` the seen events and the state a watch keeps in
+//! the store.
 
 mod budget;
+mod event_source;
+mod watch_loop;
 mod watch_store;
 
 use std::collections::HashSet;
@@ -22,6 +26,8 @@ use crate::core::untrusted::defuse_bot_markers;
 use crate::source::{Message, Outcome, ProactiveRunner, Rich};
 
 pub use budget::*;
+pub use event_source::*;
+pub use watch_loop::*;
 pub use watch_store::*;
 
 /// How long consecutive poll failures must persist before one notice is posted.

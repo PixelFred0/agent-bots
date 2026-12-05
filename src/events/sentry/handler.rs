@@ -1,20 +1,18 @@
-//! Selecting new issues, the headers, prompts and skipped notice built from
-//! them, and the triage run.
+//! Selecting new issues, and the headers, prompts and skipped notice built
+//! from them: Sentry's [`EventSource`].
 
 use std::collections::HashSet;
 
-use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 
-use crate::config::Destination;
-use crate::conversation::Route;
 use crate::core::untrusted::{UntrustedBlock, cap_head, clean_link, sanitize_header_field};
-use crate::executor::{Executor, Job};
-use crate::poll::{self, PollHealth, WatchState};
-use crate::source::{self, Outcome, Rich, SILENCE_SENTINEL};
+use crate::events::{EventJob, EventSource, WatchSettings};
+use crate::poll;
+use crate::source::{Rich, SILENCE_SENTINEL};
 
+use super::SentrySource;
 use super::api::{LatestEvent, SentryClient, SentryIssue};
 use super::config::{SentryLevel, SentryWatch};
 
@@ -264,77 +262,6 @@ pub async fn poll_watch(
     ))
 }
 
-/// Builds the triage job for one issue (fetching its latest event) and
-/// renders its Discord message.
-pub async fn triage_issue(
-    client: &SentryClient,
-    watch: &SentryWatch,
-    issue: &SentryIssue,
-    route: &(dyn Route + Sync),
-    executor: &dyn Executor,
-) -> Outcome {
-    let event = match client
-        .latest_event(&watch.org, issue.id, watch.environment.as_deref())
-        .await
-    {
-        Ok(event) => Some(event),
-        Err(err) => {
-            eprintln!(
-                "sentry {}: could not fetch the latest event of issue {}: {err:#}",
-                watch.name(),
-                issue.id
-            );
-            None
-        }
-    };
-    let base = client.base();
-    let job = Job {
-        project: route.project().to_path_buf(),
-        prompt: issue_prompt(watch, issue, event.as_ref(), base),
-        title: format!("Sentry issue {}: {}", issue.id, watch.name()),
-        worktree: None,
-        continue_from: None,
-    };
-    source::run_proactive_job(
-        &job,
-        route.executor(),
-        executor,
-        &issue_line("🐞 New Sentry issue", watch, issue, base),
-        &issue_line("⚠️ Triage failed for Sentry issue", watch, issue, base),
-    )
-    .await
-}
-
-struct SentryHandler<'a> {
-    client: &'a SentryClient,
-    watch: &'a SentryWatch,
-    route: &'a (dyn Route + Sync),
-    recheck: Option<&'a dyn poll::Recheck>,
-    executor: &'a dyn Executor,
-}
-
-#[async_trait]
-impl poll::EventHandler<SentryIssue> for SentryHandler<'_> {
-    fn describe(&self, issue: &SentryIssue) -> String {
-        format!("issue {} in {}", issue.id, self.route.project().display())
-    }
-
-    async fn triage(&self, issue: &SentryIssue) -> Outcome {
-        triage_issue(self.client, self.watch, issue, self.route, self.executor).await
-    }
-
-    fn skipped_notice(&self, skipped: &[SentryIssue]) -> Rich {
-        skipped_issues_rich(self.watch, skipped, self.client.base())
-    }
-
-    async fn ready(&self) -> bool {
-        match self.recheck {
-            Some(recheck) => recheck.still_valid(self.route).await,
-            None => true,
-        }
-    }
-}
-
 /// The store key of a watch: org, project and environment, all validated
 /// config values, never response text.
 pub fn watch_key(watch: &SentryWatch) -> String {
@@ -346,77 +273,73 @@ pub fn watch_key(watch: &SentryWatch) -> String {
     )
 }
 
-/// One poll of one watch at the clock's time: selects the new issues, stores
-/// them as seen with the cutoff, and starts their runs under the cap. A
-/// failed poll is reported through `health`; only a missing route or
-/// executor (`resolve`) is an error.
-#[allow(clippy::too_many_arguments)]
-pub async fn poll_and_act<'a>(
-    client: &SentryClient,
-    watch: &SentryWatch,
-    state: &mut WatchState<u64>,
-    health: &mut PollHealth,
-    now: &(dyn Fn() -> DateTime<Utc> + Sync),
-    resolve: impl FnOnce() -> anyhow::Result<(&'a (dyn Route + Sync), &'a dyn Executor)>,
-    poster: &dyn poll::Poster,
-    destination: &Destination,
-    recheck: Option<&dyn poll::Recheck>,
-) -> anyhow::Result<()> {
-    let label = format!("sentry {}", watch.name());
-    let polled_at = now();
-    let since = state.since(polled_at);
-    match poll_watch(client, watch, since, state.seen.keys_mut()).await {
-        Ok(issues) => {
-            health.on_success();
-            let keys: Vec<u64> = issues.iter().map(|issue| issue.id).collect();
-            state.after_poll(&keys, polled_at).await;
-            if issues.is_empty() {
-                state.finish_poll(polled_at).await;
-                return Ok(());
-            }
-            let (route, executor) =
-                resolve().with_context(|| format!("sentry watch for {}", watch.name()))?;
-            let handler = SentryHandler {
-                client,
-                watch,
-                route,
-                recheck,
-                executor,
-            };
-            let store = state.store().cloned();
-            let unrun = poll::act_on_events_at(
-                issues,
-                &mut state.budget,
-                store.as_ref(),
-                &|issue: &SentryIssue| issue.id.to_string(),
-                now,
-                watch.max_runs_per_hour,
-                &handler,
-                poster,
-                destination,
-                &label,
-            )
-            .await;
-            if unrun.is_empty() {
-                state.finish_poll(polled_at).await;
-            } else {
-                // Picked up again once the target resolves (within the
-                // catch-up window); the cutoff stays where it was.
-                let keys: Vec<_> = unrun.iter().map(|issue: &SentryIssue| issue.id).collect();
-                state.seen.forget(&keys);
-            }
-        }
-        Err(err) => {
-            poll::report_poll_failure(
-                health,
-                poster,
-                destination,
-                &label,
-                Rich::new().text("Sentry polling for ").code(watch.name()),
-                &err,
-            )
-            .await;
+#[async_trait]
+impl EventSource for SentrySource {
+    const NAME: &'static str = "sentry";
+    const TITLE: &'static str = "Sentry";
+    type Watch = SentryWatch;
+    type Event = SentryIssue;
+    type Key = u64;
+
+    fn watches(&self) -> Vec<SentryWatch> {
+        self.watches.clone()
+    }
+
+    fn settings(&self, watch: &SentryWatch) -> WatchSettings {
+        WatchSettings {
+            name: watch.name(),
+            store_key: watch_key(watch),
+            destination: watch.destination(),
+            poll_secs: watch.poll_secs,
+            max_runs_per_hour: watch.max_runs_per_hour,
+            looks_for: format!("new issues at level {} or above", watch.min_level.as_str()),
         }
     }
-    Ok(())
+
+    async fn poll(
+        &self,
+        watch: &mut SentryWatch,
+        since: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<SentryIssue>> {
+        poll_watch(&self.client, watch, since, &mut HashSet::new()).await
+    }
+
+    fn key(issue: &SentryIssue) -> u64 {
+        issue.id
+    }
+
+    fn describe(issue: &SentryIssue) -> String {
+        format!("issue {}", issue.id)
+    }
+
+    /// Fetches the issue's latest event for the prompt; without it the
+    /// prompt says so.
+    async fn job(&self, watch: &SentryWatch, issue: &SentryIssue) -> EventJob {
+        let event = match self
+            .client
+            .latest_event(&watch.org, issue.id, watch.environment.as_deref())
+            .await
+        {
+            Ok(event) => Some(event),
+            Err(err) => {
+                eprintln!(
+                    "sentry {}: could not fetch the latest event of issue {}: {err:#}",
+                    watch.name(),
+                    issue.id
+                );
+                None
+            }
+        };
+        let base = self.client.base();
+        EventJob {
+            prompt: issue_prompt(watch, issue, event.as_ref(), base),
+            title: format!("Sentry issue {}: {}", issue.id, watch.name()),
+            header: issue_line("🐞 New Sentry issue", watch, issue, base),
+            failed_header: issue_line("⚠️ Triage failed for Sentry issue", watch, issue, base),
+        }
+    }
+
+    fn skipped_notice(&self, watch: &SentryWatch, skipped: &[SentryIssue]) -> Rich {
+        skipped_issues_rich(watch, skipped, self.client.base())
+    }
 }

@@ -4,22 +4,27 @@ mod api;
 mod handler;
 mod restarts;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
+
+use async_trait::async_trait;
 
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 
 use super::*;
 use crate::config::ChannelRoute;
-use crate::config::Destination;
 use crate::config::{ConversationMode, ExecutorKind};
 use crate::core::http::{HttpResponse, Request, Transport};
 use crate::discord;
 use crate::executor::{Executor, Job};
 use crate::executor::{ProgressSender, RunOutput};
-use crate::source::{Outcome, SILENCE_SENTINEL};
-use crate::test_support::poll::utc;
+use crate::executors::claude::config::PermissionMode;
+use crate::poll::Watcher;
+use crate::source::{ProactiveRunner, SILENCE_SENTINEL};
+use crate::store::Store;
+use crate::test_support::poll::{RecordingPoster, utc};
 
 /// Shape from Sentry's "List an Organization's Issues" example response,
 /// trimmed to the fields the source reads plus a few it ignores.
@@ -233,4 +238,49 @@ fn route() -> ChannelRoute {
         executor: ExecutorKind::Claude,
         worktree: None,
     }
+}
+
+/// A runner whose config sends Discord channel 1002 to [`route`] (claude in
+/// plan mode), with `executor` as its claude.
+fn runner(executor: Arc<RecordingExecutor>) -> ProactiveRunner {
+    let mut config: Config =
+        toml::from_str("prompt_template = \"{task}\"\n[discord]\nallowed_user_ids = [1]").unwrap();
+    config.discord.channels = vec![route()];
+    config.executors.claude.permission_mode = PermissionMode::Plan;
+    let executor: Arc<dyn Executor> = executor;
+    let executors = HashMap::from([(ExecutorKind::Claude, executor)]);
+    ProactiveRunner::new("unused", Arc::new(config), Arc::new(executors))
+}
+
+fn recording(reply: &str) -> Arc<RecordingExecutor> {
+    Arc::new(RecordingExecutor {
+        reply: reply.into(),
+        jobs: Mutex::new(Vec::new()),
+    })
+}
+
+/// One poll through core's watch loop at `now`, with `transport` serving
+/// Sentry and `executor` running the jobs; returns what was posted.
+async fn tick(
+    watcher: &mut Watcher<SentrySource>,
+    transport: Arc<FakeTransport>,
+    executor: Arc<RecordingExecutor>,
+    now: DateTime<Utc>,
+) -> Vec<(u64, String)> {
+    let source = SentrySource::with_client(SentryClient::new(transport, base()), vec![watch()]);
+    let poster = RecordingPoster::default();
+    watcher
+        .tick(&source, &runner(executor), &poster, &|| now)
+        .await
+        .unwrap();
+    poster.posts.into_inner().unwrap()
+}
+
+/// A watcher for [`watch`] without a store.
+async fn watcher() -> Watcher<SentrySource> {
+    let source = SentrySource::with_client(
+        SentryClient::new(FakeTransport::new(Vec::new()), base()),
+        vec![watch()],
+    );
+    Watcher::start(&source, watch(), None, utc("2026-12-01T00:00:00Z")).await
 }

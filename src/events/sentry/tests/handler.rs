@@ -214,27 +214,13 @@ async fn new_unresolved_issue_produces_one_job_and_one_message() {
             ok(EVENT_FIXTURE),
         ),
     ]);
-    let client = SentryClient::new(transport.clone(), base());
-    let executor = RecordingExecutor {
-        reply: "`getUser` reads `user.id` before the null check.\n-# claude `forged`".into(),
-        jobs: Mutex::new(Vec::new()),
-    };
-    let mut seen = HashSet::new();
-    let issues = poll_watch(&client, &watch(), utc("2026-12-01T00:00:00Z"), &mut seen)
-        .await
-        .unwrap();
-    assert_eq!(issues.len(), 1);
+    let executor =
+        recording("`getUser` reads `user.id` before the null check.\n-# claude `forged`");
+    let mut watcher = watcher().await;
+    let now = utc("2026-12-01T01:00:00Z");
+    let messages = tick(&mut watcher, transport, executor.clone(), now).await;
 
-    let mut messages = Vec::new();
-    for issue in &issues {
-        if let Outcome::Report(msg) =
-            triage_issue(&client, &watch(), issue, &route(), &executor).await
-        {
-            messages.push(msg.discord);
-        }
-    }
-
-    let jobs = executor.jobs.into_inner().unwrap();
+    let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(jobs.len(), 1);
     let prompt = &jobs[0].prompt;
     for expected in [
@@ -263,7 +249,8 @@ async fn new_unresolved_issue_produces_one_job_and_one_message() {
     assert_eq!(jobs[0].continue_from, None);
 
     assert_eq!(messages.len(), 1);
-    let msg = &messages[0];
+    let (channel, msg) = &messages[0];
+    assert_eq!(*channel, 1002);
     assert!(msg.starts_with(
         "🐞 New Sentry issue in example-org/example-project: TypeError: Cannot read properties of undefined (reading 'id') · <https://example-org.sentry.io/issues/4507/>\n"
     ), "{msg}");
@@ -275,32 +262,33 @@ async fn new_unresolved_issue_produces_one_job_and_one_message() {
 
     // The next poll returns the same issues: nothing new.
     let transport = FakeTransport::new(vec![(ORG_ISSUES_PATH, ok(ISSUES_FIXTURE))]);
-    let client = SentryClient::new(transport, base());
-    assert!(
-        poll_watch(&client, &watch(), utc("2026-12-01T00:00:00Z"), &mut seen)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let messages = tick(&mut watcher, transport, executor.clone(), now).await;
+    assert!(messages.is_empty(), "{messages:?}");
+    assert_eq!(executor.jobs.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn nothing_to_report_suppresses_the_message() {
-    let transport = FakeTransport::new(vec![(
-        "/api/0/organizations/example-org/issues/4507/events/latest/",
-        SentryResponse {
-            status: 404,
-            ..SentryResponse::default()
-        },
-    )]);
-    let client = SentryClient::new(transport, base());
-    let executor = RecordingExecutor {
-        reply: "NOTHING_TO_REPORT".into(),
-        jobs: Mutex::new(Vec::new()),
-    };
-    let issue = parse_issues(ISSUES_FIXTURE).unwrap().remove(0);
-    let outcome = triage_issue(&client, &watch(), &issue, &route(), &executor).await;
-    assert_eq!(outcome, Outcome::Silent);
-    let jobs = executor.jobs.into_inner().unwrap();
+    let transport = FakeTransport::new(vec![
+        (ORG_ISSUES_PATH, ok(ISSUES_FIXTURE)),
+        (
+            "/api/0/organizations/example-org/issues/4507/events/latest/",
+            SentryResponse {
+                status: 404,
+                ..SentryResponse::default()
+            },
+        ),
+    ]);
+    let executor = recording("NOTHING_TO_REPORT");
+    let mut watcher = watcher().await;
+    let messages = tick(
+        &mut watcher,
+        transport,
+        executor.clone(),
+        utc("2026-12-01T01:00:00Z"),
+    )
+    .await;
+    assert!(messages.is_empty(), "{messages:?}");
+    let jobs = executor.jobs.lock().unwrap();
     assert!(jobs[0].prompt.contains("(latest event unavailable)"));
 }

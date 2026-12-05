@@ -9,9 +9,9 @@
 //!
 //! `config` holds the `[sentry]` section and its checks, `api` the parsed
 //! Sentry types, the rate-limit backoff and the HTTP client, and `handler`
-//! selects new issues, renders headers, prompts and the skipped notice, and
-//! runs triage. The token, the source loop and the `--poll-sentry-once` hook
-//! are here. All HTTP goes through [`Transport`], so tests feed fixture
+//! selects new issues and renders headers, prompts and the skipped notice
+//! ([`crate::events::EventSource`]). The token, the source and the
+//! `--poll-sentry-once` hook are here; core runs the watches. All HTTP goes through [`Transport`], so tests feed fixture
 //! responses and never reach Sentry.
 //!
 //! [`Transport`]: crate::core::http::Transport
@@ -22,19 +22,12 @@ mod handler;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
-use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
-use tokio::task::JoinSet;
 
 use crate::config::Config;
-use crate::conversation::Route;
 use crate::executor;
-use crate::poll::{PollHealth, WatchState, WatchStore};
-use crate::source::{self, Presence, ProactiveRunner, Source};
-use crate::store::Store;
 
 pub use api::*;
 pub use config::*;
@@ -53,103 +46,23 @@ pub fn token_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result
     }
 }
 
-/// The source that polls every `[[sentry.watch]]` entry.
+/// The source that polls every `[[sentry.watch]]` entry; core runs it
+/// ([`crate::poll::WatchLoop`]).
 pub struct SentrySource {
-    proactive: Arc<ProactiveRunner>,
-    client: Arc<SentryClient>,
-    store: Arc<Store>,
+    client: SentryClient,
+    watches: Vec<SentryWatch>,
 }
 
 impl SentrySource {
-    pub fn new(
-        proactive: Arc<ProactiveRunner>,
-        sentry_token: String,
-        store: Arc<Store>,
-    ) -> anyhow::Result<Self> {
-        let client = Arc::new(client_for(&proactive.config, sentry_token)?);
-        Ok(Self {
-            proactive,
-            client,
-            store,
-        })
+    pub fn new(config: &Config, sentry_token: String) -> anyhow::Result<Self> {
+        Ok(Self::with_client(
+            client_for(config, sentry_token)?,
+            config.sentry.watch.clone(),
+        ))
     }
 
-    async fn follow_watch(
-        proactive: Arc<ProactiveRunner>,
-        client: Arc<SentryClient>,
-        store: Arc<Store>,
-        watch: SentryWatch,
-    ) -> anyhow::Result<()> {
-        let label = format!("sentry {}", watch.name());
-        let store = WatchStore::new(store, "sentry", watch_key(&watch), label.clone());
-        let mut state = WatchState::start(Some(store), watch.max_runs_per_hour, Utc::now()).await;
-        let mut health = PollHealth::default();
-        let interval = Duration::from_secs(watch.poll_secs);
-
-        eprintln!(
-            "{label}: polling every {}s for new issues at level {} or above (cap {} runs/hour), \
-             issues since {}",
-            watch.poll_secs,
-            watch.min_level.as_str(),
-            watch.max_runs_per_hour,
-            state.since(Utc::now()).to_rfc3339()
-        );
-
-        let destination = watch.destination();
-        let mut presence = Presence::default();
-        // Says at startup when the target is not there yet (issue #17).
-        proactive
-            .target_for(&destination, &label, true, &mut presence)
-            .await;
-        loop {
-            tokio::time::sleep(interval).await;
-            // Idle while the target is missing or refused: nothing is polled,
-            // so the watch resumes from its cutoff once the channel is back.
-            let Some(target) = proactive
-                .target_for(&destination, &label, true, &mut presence)
-                .await
-            else {
-                continue;
-            };
-            let executor = proactive.executor(target.route.executor())?.clone();
-            poll_and_act(
-                &client,
-                &watch,
-                &mut state,
-                &mut health,
-                &Utc::now,
-                || Ok((&target.route as &(dyn Route + Sync), executor.as_ref())),
-                proactive.as_ref(),
-                &destination,
-                Some(&source::TargetRecheck {
-                    runner: proactive.as_ref(),
-                    destination: &destination,
-                    label: &label,
-                }),
-            )
-            .await?;
-        }
-    }
-}
-
-#[async_trait]
-impl Source for SentrySource {
-    fn name(&self) -> &'static str {
-        "sentry"
-    }
-
-    async fn run(self: Box<Self>) -> anyhow::Result<()> {
-        let mut loops = JoinSet::new();
-        for watch in self.proactive.config.sentry.watch.clone() {
-            let proactive = self.proactive.clone();
-            let client = self.client.clone();
-            let store = self.store.clone();
-            loops.spawn(async move { Self::follow_watch(proactive, client, store, watch).await });
-        }
-        match loops.join_next().await {
-            Some(ended) => ended.context("a sentry watch loop crashed")?,
-            None => std::future::pending().await,
-        }
+    fn with_client(client: SentryClient, watches: Vec<SentryWatch>) -> Self {
+        Self { client, watches }
     }
 }
 
