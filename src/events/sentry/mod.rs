@@ -11,8 +11,9 @@
 //! Sentry types, the rate-limit backoff and the HTTP client, and `handler`
 //! selects new issues and renders headers, prompts and the skipped notice
 //! ([`crate::events::EventSource`]). The token, the source and the
-//! `--poll-sentry-once` hook are here; core runs the watches. All HTTP goes through [`Transport`], so tests feed fixture
-//! responses and never reach Sentry.
+//! `--poll-sentry-once` hook are here; core runs the watches. All HTTP goes
+//! through [`Transport`], so tests feed fixture responses and never reach
+//! Sentry.
 //!
 //! [`Transport`]: crate::core::http::Transport
 
