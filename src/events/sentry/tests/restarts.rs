@@ -13,15 +13,18 @@ fn issues_json(issues: &[(u64, DateTime<Utc>)]) -> String {
     format!("[{}]", items.join(","))
 }
 
-async fn start_watch(dir: &tempfile::TempDir, now: DateTime<Utc>) -> WatchState<u64> {
+async fn start_watch(dir: &tempfile::TempDir, now: DateTime<Utc>) -> Watcher<SentrySource> {
     let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-    let store = WatchStore::new(store, "sentry", watch_key(&watch()), "test".into());
-    WatchState::start(Some(store), 5, now).await
+    let source = SentrySource::with_client(
+        SentryClient::new(FakeTransport::new(Vec::new()), base()),
+        vec![watch()],
+    );
+    Watcher::start(&source, watch(), Some(store), now).await
 }
 
 /// One poll at `now`; returns the titles of the jobs started.
 async fn poll_at(
-    state: &mut WatchState<u64>,
+    watcher: &mut Watcher<SentrySource>,
     issues: &[(u64, DateTime<Utc>)],
     now: DateTime<Utc>,
 ) -> Vec<String> {
@@ -33,32 +36,20 @@ async fn poll_at(
     for path in &event_paths {
         responses.push((path.as_str(), ok(EVENT_FIXTURE)));
     }
-    let client = SentryClient::new(FakeTransport::new(responses), base());
-    let executor = RecordingExecutor {
-        reply: "Looked at it.".into(),
-        jobs: Mutex::new(Vec::new()),
-    };
-    let route = route();
-    let poster = crate::test_support::poll::RecordingPoster::default();
-    poll_and_act(
-        &client,
-        &watch(),
-        state,
-        &mut PollHealth::default(),
-        &|| now,
-        || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
-        &poster,
-        &Destination::Discord(1002),
-        None,
+    let executor = recording("Looked at it.");
+    tick(
+        watcher,
+        FakeTransport::new(responses),
+        executor.clone(),
+        now,
     )
-    .await
-    .unwrap();
+    .await;
     executor
         .jobs
-        .into_inner()
+        .lock()
         .unwrap()
-        .into_iter()
-        .map(|j| j.title)
+        .iter()
+        .map(|j| j.title.clone())
         .collect()
 }
 

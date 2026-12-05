@@ -213,11 +213,11 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
     if let Some(sentry_token) = sentry_token {
-        sources.push(Box::new(SentrySource::new(
+        sources.push(Box::new(poll::WatchLoop::new(
+            SentrySource::new(&config, sentry_token)?,
             proactive.clone(),
-            sentry_token,
             store.clone(),
-        )?));
+        )));
     }
     if let Some(posthog_token) = posthog_token {
         sources.push(Box::new(PosthogSource::new(

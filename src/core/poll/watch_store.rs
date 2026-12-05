@@ -333,7 +333,8 @@ impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
         Self::start_with(store, max_per_hour, now, false).await
     }
 
-    async fn start_with(
+    /// [`Self::start`] when `first_cutoff`, else [`Self::start_lazy`].
+    pub async fn start_with(
         store: Option<WatchStore>,
         max_per_hour: usize,
         now: DateTime<Utc>,
