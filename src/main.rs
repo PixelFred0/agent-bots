@@ -12,7 +12,6 @@ mod poll;
 mod posthog;
 mod schedule;
 mod sentry;
-mod slack;
 mod source;
 #[cfg(test)]
 mod test_support;
@@ -23,6 +22,7 @@ mod test_support;
 use crate::core::{config, conversation, http, store};
 use crate::executors as executor;
 use crate::platforms::discord::{self, register};
+use crate::platforms::slack;
 
 use std::path::PathBuf;
 use std::sync::Arc;

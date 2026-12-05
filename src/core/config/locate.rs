@@ -4,7 +4,7 @@
 /// Where something sits in the config file, for error messages that must
 /// name a place but never a value: a token pasted into the wrong field must
 /// not reach the log.
-pub(super) struct Locator<'a> {
+pub(crate) struct Locator<'a> {
     lines: Vec<&'a str>,
 }
 
@@ -16,7 +16,7 @@ impl<'a> Locator<'a> {
     }
 
     /// `table[index].key (line N)`; the line where the file shows it plainly.
-    pub(super) fn at(&self, table: &str, index: Option<usize>, key: &str) -> String {
+    pub(crate) fn at(&self, table: &str, index: Option<usize>, key: &str) -> String {
         let mut name = match index {
             Some(i) => format!("{table}[{i}]"),
             None => table.to_string(),

@@ -6,10 +6,9 @@
 mod checks;
 mod cookout;
 mod destination;
-mod locate;
+pub(crate) mod locate;
 mod posthog;
 mod sentry;
-mod slack;
 #[cfg(test)]
 mod tests;
 
@@ -26,17 +25,18 @@ use crate::posthog::PosthogConfig;
 use crate::schedule::Schedule;
 use crate::sentry::SentryConfig;
 
-use self::checks::{check_branch, check_state_path};
+pub(crate) use self::checks::check_branch;
+use self::checks::check_state_path;
 use self::cookout::validate_cookout;
 pub use self::cookout::{CookoutAgent, CookoutConfig};
 pub use self::destination::{Destination, DestinationFields, destination, valid_cookout_channel};
 use self::locate::{Locator, toml_error};
-pub(crate) use self::slack::valid_slack_id;
-use self::slack::validate_slack;
-pub use self::slack::{SlackChannel, SlackConfig};
 pub use crate::platforms::discord::config::{
     AutoRegister, ChannelKind, ChannelRoute, DiscordConfig,
 };
+pub(crate) use crate::platforms::slack::config::valid_slack_id;
+use crate::platforms::slack::config::validate_slack;
+pub use crate::platforms::slack::config::{SlackChannel, SlackConfig};
 
 /// Placeholder in `prompt_template` that is replaced by the user's text.
 pub const TASK_PLACEHOLDER: &str = "{task}";
@@ -313,7 +313,7 @@ impl Config {
     }
 }
 
-fn expand_home(path: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn expand_home(path: &Path) -> anyhow::Result<PathBuf> {
     match path.strip_prefix("~") {
         Ok(rest) => {
             let home = std::env::var_os("HOME").context("HOME is not set, cannot expand ~")?;

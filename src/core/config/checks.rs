@@ -8,7 +8,7 @@ use super::{Config, Destination, valid_cookout_channel, valid_slack_id};
 use crate::github::validate_branch;
 
 /// [`validate_branch`] without its message, which quotes the value.
-pub(super) fn check_branch(branch: &str, place: &str) -> anyhow::Result<()> {
+pub(crate) fn check_branch(branch: &str, place: &str) -> anyhow::Result<()> {
     if validate_branch(branch).is_err() {
         bail!(
             "{place}: not a branch name (letters, digits, `_`, `.`, `-`, `/`; not starting with `-`)"
