@@ -1664,4 +1664,105 @@ mod tests {
             None
         );
     }
+
+    const FULL: &str = "Not queued: 10 messages are already waiting in this conversation. Send it again once the current run has finished.";
+
+    /// Holds the conversation's lock like a running run, with `waiters`
+    /// other messages queued behind it; each takes its turn and lets go
+    /// once the run ends.
+    async fn hold_with_waiters(
+        lock: &Arc<tokio::sync::Mutex<()>>,
+        waiters: usize,
+    ) -> (
+        tokio::sync::OwnedMutexGuard<()>,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        let running = lock.clone().try_lock_owned().unwrap();
+        let (queued, mut told) = tokio::sync::mpsc::unbounded_channel();
+        let handles = (0..waiters)
+            .map(|_| {
+                let (lock, queued) = (lock.clone(), queued.clone());
+                tokio::spawn(async move {
+                    conversation::lock_or_queue(&lock, || async move {
+                        queued.send(()).unwrap();
+                        None::<()>
+                    })
+                    .await
+                    .unwrap();
+                })
+            })
+            .collect();
+        for _ in 0..waiters {
+            told.recv().await.unwrap();
+        }
+        (running, handles)
+    }
+
+    /// Whether the queue of `lock` is full: one more message would be
+    /// turned away at once. Polls a probe once and drops it.
+    fn queue_is_full(lock: &Arc<tokio::sync::Mutex<()>>) -> bool {
+        use std::future::Future;
+        let probe = std::pin::pin!(conversation::lock_or_queue(lock, || async { None::<()> }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        matches!(probe.poll(&mut cx), std::task::Poll::Ready(None))
+    }
+
+    #[tokio::test]
+    async fn a_mention_that_finds_the_queue_full_is_told_so_and_not_run() {
+        let f = fixture(State::default(), FakeExecutor::default()).await;
+        let lock = f
+            .bot
+            .locks
+            .for_conversation(PLATFORM, &conversation_key(AGENT, 10));
+        let (running, waiters) = hold_with_waiters(&lock, conversation::MAX_WAITING).await;
+        f.mention(item(
+            &["followed-thread", "mention"],
+            message(10, HUMAN, "@owner/shop fix the bug", None),
+        ))
+        .await;
+        assert!(f.jobs().is_empty());
+        let posts = f.posts();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0]["text"], FULL);
+        assert_eq!(posts[0]["replyTo"], 10);
+        drop(running);
+        for waiter in waiters {
+            waiter.await.unwrap();
+        }
+    }
+
+    /// A note cannot be edited or removed on the board, so a mention that
+    /// waits for the thread's current run says nothing until its answer.
+    #[tokio::test]
+    async fn a_mention_waiting_for_its_turn_says_nothing_until_its_answer() {
+        let f = fixture(State::default(), FakeExecutor::default()).await;
+        let lock = f
+            .bot
+            .locks
+            .for_conversation(PLATFORM, &conversation_key(AGENT, 10));
+        let (running, waiters) = hold_with_waiters(&lock, conversation::MAX_WAITING - 1).await;
+        f.bot.handle_item(parse(item(
+            &["followed-thread", "mention"],
+            message(10, HUMAN, "@owner/shop fix the bug", None),
+        )));
+        // The mention waits too once the queue is full.
+        let mut tries = 0;
+        while !queue_is_full(&lock) {
+            tries += 1;
+            assert!(tries < 1_000_000, "the mention never queued");
+            tokio::task::yield_now().await;
+        }
+        drop(running);
+        for waiter in waiters {
+            waiter.await.unwrap();
+        }
+        eventually("the acknowledge", || f.acked(10)).await;
+        assert_eq!(f.jobs().len(), 1);
+        let posts = f.posts();
+        assert_eq!(posts.len(), 1, "only the answer: {posts:?}");
+        assert!(
+            posts[0]["text"].as_str().unwrap().starts_with("answer 1"),
+            "{posts:?}"
+        );
+    }
 }

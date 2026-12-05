@@ -1630,8 +1630,7 @@ mod tests {
 
     use super::*;
     use crate::conversation::{
-        FORGOTTEN_NOT_SAVED, MEMORY_OFF_NOTE, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE, batch_note,
-        dropped_by_new_note,
+        FORGOTTEN_NOT_SAVED, MEMORY_OFF_NOTE, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE,
     };
     use crate::executor::{Executor, Job, ProgressSender, RunOutput};
 
@@ -3323,14 +3322,23 @@ mod tests {
             bot.handle(free("two", "1.3", thread)).await;
             bot.handle(free(&format!("<@{BOT}> three"), "1.4", thread))
                 .await;
-            let counts: Vec<String> = api
-                .updates
-                .lock()
-                .unwrap()
+            let updates = api.updates.lock().unwrap().clone();
+            let counts: Vec<&str> = updates
                 .iter()
-                .map(|u| u["text"].as_str().unwrap().to_string())
+                .map(|u| u["text"].as_str().unwrap())
                 .collect();
-            assert_eq!(counts, [batch_note(2), batch_note(3)]);
+            assert_eq!(
+                counts,
+                [
+                    "⏳ 2 messages queued behind the current run in this conversation; they start together as one task when that one ends.",
+                    "⏳ 3 messages queued behind the current run in this conversation; they start together as one task when that one ends.",
+                ]
+            );
+            // Each edit goes to the note's channel, which the message it is
+            // attached to decides.
+            for update in &updates {
+                assert_eq!(update["channel"], json!(FREE), "{update}");
+            }
             assert_eq!(
                 texts(&api).iter().filter(|t| t.starts_with('⏳')).count(),
                 1,
@@ -3391,9 +3399,57 @@ mod tests {
         assert!(!jobs[1].prompt.contains("old idea"));
         let notices: Vec<_> = texts(&api)
             .into_iter()
-            .filter(|t| t == &escape(&dropped_by_new_note(1)))
+            .filter(|t| t == "1 earlier message was dropped: `new` came after it.")
             .collect();
         assert_eq!(notices.len(), 1);
+    }
+
+    /// In a mention-free channel the eleventh message that arrives during a
+    /// run is told the queue is full, in its place, and is not run.
+    #[tokio::test]
+    async fn a_full_batch_in_a_mention_free_channel_is_answered_with_the_full_queue_note() {
+        let api = FakeApi::new(SOCKET_URL);
+        let executor = Arc::new(GateExecutor {
+            hold_first: true,
+            ..GateExecutor::default()
+        });
+        let bot = Arc::new(free_bot(api.clone(), executor.clone()));
+        let first = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(free("first", "1.1", None)).await }
+        });
+        executor.started.notified().await;
+        let leader = tokio::spawn({
+            let bot = bot.clone();
+            async move { bot.handle(free("m0", "2.0", None)).await }
+        });
+        until("the queued note", || {
+            texts(&api).iter().any(|t| t == QUEUED_NOTE)
+        })
+        .await;
+        for n in 1..conversation::MAX_WAITING {
+            bot.handle(free(&format!("m{n}"), &format!("2.{n}"), None))
+                .await;
+        }
+        let posts_before = texts(&api).len();
+        bot.handle(free("late", "3.0", None)).await;
+        let posts = api.posts.lock().unwrap().clone();
+        assert_eq!(posts.len(), posts_before + 1);
+        let told = posts.last().unwrap();
+        assert_eq!(
+            told["text"],
+            json!(
+                "Not queued: 10 messages are already waiting in this conversation. Send it again once the current run has finished."
+            )
+        );
+        assert_eq!(told["channel"], json!(FREE));
+        executor.release.notify_one();
+        first.await.unwrap();
+        leader.await.unwrap();
+        let jobs = executor.jobs.lock().unwrap().clone();
+        assert_eq!(jobs.len(), 2);
+        assert!(jobs[1].prompt.contains("m9"));
+        assert!(!jobs[1].prompt.contains("late"));
     }
 
     #[tokio::test]

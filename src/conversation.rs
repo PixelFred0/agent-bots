@@ -1011,6 +1011,7 @@ mod tests {
             "no queued note for a refused message"
         );
         assert!(QUEUE_FULL_NOTE.contains(&MAX_WAITING.to_string()));
+        assert_eq!(QUEUE_FULL_NOTE, FULL);
         // Once the run ends, the ten run one after another and the count
         // goes back to nothing.
         drop(running);
@@ -1283,12 +1284,18 @@ mod tests {
         assert_eq!(items, (1..=MAX_WAITING).collect::<Vec<_>>());
     }
 
-    /// A chat that records each note: `say <at>: <text>`, `update <note>:
-    /// <text>`, `remove <note>`. Notes are numbered in posting order.
+    /// A chat that records each note: `say <at>: <text>`, `update <at>
+    /// <note>: <text>`, `remove <at> <note>`, where `<at>` is the message
+    /// the call is attached to (on Slack it decides the channel). Notes are
+    /// numbered in posting order. With `hold_updates`, each edit waits for
+    /// `release` (after telling `updating`) before it is recorded.
     #[derive(Default)]
     struct FakeNotes {
         log: Mutex<Vec<String>>,
         posted: Mutex<usize>,
+        hold_updates: std::sync::atomic::AtomicBool,
+        updating: tokio::sync::Notify,
+        release: tokio::sync::Notify,
     }
 
     #[async_trait::async_trait]
@@ -1304,17 +1311,30 @@ mod tests {
             Some(*posted)
         }
 
-        async fn update(&self, _at: &&'static str, note: &usize, text: &str) {
+        async fn update(&self, at: &&'static str, note: &usize, text: &str) {
+            if self.hold_updates.load(std::sync::atomic::Ordering::SeqCst) {
+                self.updating.notify_one();
+                self.release.notified().await;
+            }
             self.log
                 .lock()
                 .unwrap()
-                .push(format!("update {note}: {text}"));
+                .push(format!("update {at} {note}: {text}"));
         }
 
-        async fn remove(&self, _at: &&'static str, note: &usize) {
-            self.log.lock().unwrap().push(format!("remove {note}"));
+        async fn remove(&self, at: &&'static str, note: &usize) {
+            self.log.lock().unwrap().push(format!("remove {at} {note}"));
         }
     }
+
+    /// The texts a chat shows, written out: the code under test builds them.
+    const QUEUED: &str =
+        "⏳ Queued behind the current run in this conversation; it starts when that one ends.";
+    const TWO_QUEUED: &str = "⏳ 2 messages queued behind the current run in this conversation; they start together as one task when that one ends.";
+    const THREE_QUEUED: &str = "⏳ 3 messages queued behind the current run in this conversation; they start together as one task when that one ends.";
+    const ONE_DROPPED: &str = "1 earlier message was dropped: `new` came after it.";
+    const TWO_DROPPED: &str = "2 earlier messages were dropped: `new` came after them.";
+    const FULL: &str = "Not queued: 10 messages are already waiting in this conversation. Send it again once the current run has finished.";
 
     struct TurnWorld {
         locks: Arc<ConversationLocks>,
@@ -1385,12 +1405,14 @@ mod tests {
         let running = world.busy();
         let waiting = world.turn("next", true, false, Some(QUEUE_FULL_NOTE));
         settle("the queued note", || world.log().len() == 1).await;
-        assert_eq!(world.log(), [format!("say next: {QUEUED_NOTE}")]);
+        assert_eq!(world.log(), [format!("say next: {QUEUED}")]);
         drop(running);
         let turn = waiting.await.unwrap().unwrap();
         assert_eq!((turn.msg, turn.single), ("next", true));
-        assert_eq!(world.log()[1], "remove 1");
-        assert_eq!(world.log().len(), 2);
+        assert_eq!(
+            world.log(),
+            [format!("say next: {QUEUED}"), "remove next 1".into()]
+        );
     }
 
     #[tokio::test]
@@ -1437,10 +1459,7 @@ mod tests {
         );
         assert_eq!(
             world.log(),
-            [
-                format!("say only: {}", batch_note(1)),
-                "remove 1".to_string()
-            ]
+            [format!("say only: {QUEUED}"), "remove only 1".to_string()]
         );
     }
 
@@ -1474,10 +1493,10 @@ mod tests {
         assert_eq!(
             world.log(),
             [
-                format!("say one: {}", batch_note(1)),
-                format!("update 1: {}", batch_note(2)),
-                format!("update 1: {}", batch_note(3)),
-                "remove 1".to_string(),
+                format!("say one: {QUEUED}"),
+                format!("update two 1: {TWO_QUEUED}"),
+                format!("update three 1: {THREE_QUEUED}"),
+                "remove one 1".to_string(),
             ]
         );
     }
@@ -1501,8 +1520,14 @@ mod tests {
         assert_eq!((turn.msg, turn.task.as_str()), ("new c", "new c"));
         assert!(turn.mentions_bot);
         assert_eq!(
-            world.log().last().unwrap(),
-            &format!("say new c: {}", dropped_by_new_note(2))
+            world.log(),
+            [
+                format!("say a: {QUEUED}"),
+                format!("update b 1: {TWO_QUEUED}"),
+                format!("update new c 1: {THREE_QUEUED}"),
+                "remove a 1".to_string(),
+                format!("say new c: {TWO_DROPPED}"),
+            ]
         );
     }
 
@@ -1528,6 +1553,90 @@ mod tests {
             leader.await.unwrap().unwrap().task.matches('m').count(),
             MAX_WAITING
         );
+    }
+
+    #[tokio::test]
+    async fn a_batch_with_new_after_one_message_says_one_was_dropped() {
+        let world = TurnWorld::new();
+        let running = world.busy();
+        let leader = world.turn("a", false, true, None);
+        settle("the note", || world.log().len() == 1).await;
+        assert!(
+            world
+                .turn("new", false, true, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(running);
+        let turn = leader.await.unwrap().unwrap();
+        assert_eq!((turn.msg, turn.task.as_str()), ("new", "new "));
+        assert_eq!(
+            world.log(),
+            [
+                format!("say a: {QUEUED}"),
+                format!("update new 1: {TWO_QUEUED}"),
+                "remove a 1".to_string(),
+                format!("say new: {ONE_DROPPED}"),
+            ]
+        );
+    }
+
+    /// The leader of a batch takes the lock and drains the batch while a
+    /// joiner is still editing the note: the joiner's message runs in that
+    /// batch, the note is removed only after the edit, and a message that
+    /// arrives once the batch was taken starts the next batch with a note
+    /// of its own and runs after it.
+    #[tokio::test]
+    async fn a_message_joining_while_the_leader_drains_runs_in_that_batch() {
+        let world = TurnWorld::new();
+        world
+            .notes
+            .hold_updates
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let running = world.busy();
+        let leader = world.turn("one", false, true, Some(QUEUE_FULL_NOTE));
+        settle("the note", || world.log().len() == 1).await;
+        let joiner = world.turn("two", false, true, None);
+        // "two" is in the batch and holds the note while it edits it.
+        world.notes.updating.notified().await;
+
+        drop(running);
+        settle("the leader took the batch", || {
+            world.batches.open.lock().unwrap().is_empty()
+        })
+        .await;
+        assert!(!leader.is_finished(), "waits for the edit to land");
+        let next = world.turn("three", false, true, None);
+        settle("the next batch's note", || world.log().len() == 2).await;
+        assert_eq!(world.log()[1], format!("say three: {QUEUED}"));
+
+        world.notes.release.notify_one();
+        assert!(joiner.await.unwrap().is_none());
+        let turn = leader.await.unwrap().unwrap();
+        assert_eq!(
+            (turn.msg, turn.task.as_str(), turn.single),
+            ("two", "one\n\ntwo", false)
+        );
+        assert_eq!(
+            world.log(),
+            [
+                format!("say one: {QUEUED}"),
+                format!("say three: {QUEUED}"),
+                format!("update two 1: {TWO_QUEUED}"),
+                "remove one 1".to_string(),
+            ]
+        );
+        assert!(!next.is_finished(), "runs after the batch");
+
+        drop(turn);
+        let turn = next.await.unwrap().unwrap();
+        assert_eq!(
+            (turn.msg, turn.task.as_str(), turn.single),
+            ("three", "three", true)
+        );
+        assert_eq!(world.log().last().unwrap(), "remove three 2");
+        assert_eq!(world.log().len(), 5);
     }
 
     #[test]
