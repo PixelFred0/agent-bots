@@ -798,3 +798,8 @@ fn escape_bot_hint(text: &str) -> String {
 #[cfg(test)]
 #[path = "tests/handler.rs"]
 pub(super) mod tests;
+
+/// Slack's answer flow end to end through the fake Web API.
+#[cfg(test)]
+#[path = "tests/answer.rs"]
+mod answer_tests;

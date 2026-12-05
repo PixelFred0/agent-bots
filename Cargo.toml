@@ -25,8 +25,9 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 
 [dev-dependencies]
 tempfile = "3"
-# The cookout client tests run a small fake board on loopback.
-tokio = { version = "1", features = ["net"] }
+# The cookout client tests run a small fake board on loopback; the answer
+# flow tests run on paused time (test-util).
+tokio = { version = "1", features = ["net", "test-util"] }
 
 # Small and fast; see scripts/budgets for what is measured.
 [profile.release]
