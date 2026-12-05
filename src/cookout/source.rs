@@ -694,7 +694,7 @@ impl AgentBot {
         };
         let footer =
             render_footer(kind, &project_name(&job.project), elapsed, &progress) + &notes.suffix();
-        let parts = crate::discord::split_with_footer(&answer, &footer, MAX_TEXT_CHARS);
+        let parts = crate::core::text::split_with_footer(&answer, &footer, MAX_TEXT_CHARS);
         self.reply(&at, &parts).await;
     }
 }

@@ -5,6 +5,7 @@
 mod config;
 mod conversation;
 mod cookout;
+mod core;
 mod discord;
 mod executor;
 mod followup;
@@ -167,7 +168,7 @@ async fn main() -> anyhow::Result<()> {
     let store = Arc::new(store::Store::open_or_unavailable(&config.state_path));
     // Shared so a follow-up or a proactive post never runs beside a user's run
     // in its conversation.
-    let locks = Arc::new(discord::ConversationLocks::default());
+    let locks = Arc::new(conversation::ConversationLocks::default());
     let slack_api = slack_tokens.map(slack::web_api).transpose()?;
     // One client per cookout agent, shared by the adapter (which holds each
     // agent's only event stream) and proactive posts.

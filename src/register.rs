@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::config::{AutoRegister, ChannelRoute, ConversationMode, DiscordConfig, ExecutorKind};
-use crate::discord::defuse_bot_markers;
+use crate::core::untrusted::defuse_bot_markers;
 use crate::github::validate_branch;
 use crate::store::{Registration, Store};
 

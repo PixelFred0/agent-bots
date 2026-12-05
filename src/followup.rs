@@ -19,8 +19,10 @@ use serde::Deserialize;
 use tokio::sync::watch;
 
 use crate::config::{ChannelRoute, Config, ExecutorKind};
-use crate::conversation::{Platform, Route};
-use crate::discord::{self, ConversationLocks, MESSAGE_LIMIT};
+use crate::conversation::{ConversationLocks, Platform, Route, project_name};
+use crate::core::text::split_with_footer;
+use crate::core::untrusted;
+use crate::discord::{self, MESSAGE_LIMIT};
 use crate::executor::{Executors, Job, Progress};
 use crate::register;
 use crate::schedule::QuietHours;
@@ -217,7 +219,7 @@ pub fn clean_note(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     // A cut only shortens the end, so it cannot rebuild a broken marker.
-    discord::defuse_bot_markers(&flat)
+    untrusted::defuse_bot_markers(&flat)
         .chars()
         .take(NOTE_MAX)
         .collect::<String>()
@@ -543,13 +545,13 @@ pub fn fired_message(
         .unwrap_or_default();
     let body = match body.trim() {
         "" => "(the agent gave no answer)".to_string(),
-        body => discord::defuse_bot_markers(body),
+        body => untrusted::defuse_bot_markers(body),
     };
     let footer = footer_with(
         discord::render_footer(executor, elapsed, progress, reference),
         part,
     );
-    discord::split_with_footer(
+    split_with_footer(
         &format!("⏰ Follow-up in `{project}`{link}\n{body}"),
         &footer,
         MESSAGE_LIMIT,
@@ -567,7 +569,7 @@ pub fn failed_message(project: &str, progress: &Progress, error: &str) -> String
     let short: String = flat.chars().take(300).collect();
     format!(
         "⚠️ Follow-up in `{project}` failed{link}\n{}",
-        discord::defuse_bot_markers(&short)
+        untrusted::defuse_bot_markers(&short)
     )
 }
 
@@ -809,7 +811,7 @@ impl Firing {
         let id = conversation.clone();
         blocking(move || store.mark_fired(name, &id, now)).await?;
 
-        let project = discord::project_name(&chosen.project);
+        let project = project_name(&chosen.project);
         let (progress_tx, progress_rx) = watch::channel(Progress::default());
         let started = Instant::now();
         let result = executor.run(&job, &progress_tx).await;
@@ -1684,7 +1686,7 @@ mod tests {
             ),
             result.part.as_deref(),
         );
-        let chunks = discord::split_with_footer(&result.body, &footer, MESSAGE_LIMIT);
+        let chunks = split_with_footer(&result.body, &footer, MESSAGE_LIMIT);
         println!("{}", chunks[0]);
         assert_eq!(
             chunks,
