@@ -2,6 +2,7 @@
 
 pub mod conversation;
 pub mod http;
+pub mod secrets;
 pub mod store;
 pub mod text;
 pub mod untrusted;

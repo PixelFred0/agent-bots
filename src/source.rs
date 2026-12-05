@@ -17,8 +17,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 use crate::config::{
-    ChannelRoute, Config, ConversationMode, CookoutAgent, Destination, ExecutorKind,
-    PermissionMode, SlackChannel,
+    ChannelRoute, Config, ConversationMode, CookoutAgent, Destination, ExecutorKind, SlackChannel,
 };
 use crate::conversation::{ConversationLocks, Platform, Route, project_name};
 use crate::cookout::board::{Board, conversation_key};
@@ -26,6 +25,7 @@ use crate::cookout::text as cookout_text;
 use crate::core::untrusted;
 use crate::discord::{self, Http};
 use crate::executor::{Executor, Executors, Job, Progress, RunOutput};
+use crate::executors::claude::config::PermissionMode;
 use crate::register;
 use crate::slack::{self, SlackApi};
 use crate::store::{Conversation, Registration, Store, valid_reference};

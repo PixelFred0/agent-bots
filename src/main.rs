@@ -6,7 +6,7 @@ mod config;
 mod cookout;
 mod core;
 mod discord;
-mod executor;
+mod executors;
 mod followup;
 mod github;
 mod poll;
@@ -22,6 +22,7 @@ mod test_support;
 // Old paths for modules that moved into core/, so `crate::store::...` and
 // the like still resolve. The last slice of stage 2 removes these.
 use crate::core::{conversation, http, store};
+use crate::executors as executor;
 
 use std::path::PathBuf;
 use std::sync::Arc;
