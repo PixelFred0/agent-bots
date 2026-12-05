@@ -1,4 +1,7 @@
 //! Pieces every platform and event source shares.
 
+pub mod conversation;
+pub mod http;
+pub mod store;
 pub mod text;
 pub mod untrusted;
