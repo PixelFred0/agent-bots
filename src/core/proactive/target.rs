@@ -57,9 +57,6 @@ impl Route for TargetRoute {
 #[derive(Debug, Clone)]
 pub struct Target {
     pub route: TargetRoute,
-    /// A Discord channel that registered itself (`[discord.auto_register]`):
-    /// its executor comes from there, so it is checked at each use.
-    pub registered: bool,
 }
 
 /// Resolves a destination as things stand: a Discord channel from the config
@@ -72,32 +69,30 @@ pub fn resolve_target(
     destination: &Destination,
     registrations: &[Registration],
 ) -> Option<Target> {
-    let (route, registered) = match destination {
+    let route = match destination {
         Destination::Discord(id) => match config.discord.route(*id) {
-            Some(route) => (TargetRoute::Discord(route.clone()), false),
+            Some(route) => TargetRoute::Discord(route.clone()),
             None => {
                 config.discord.auto_register.as_ref()?;
                 let route = register::load_routes(&config.discord, registrations)
                     .into_iter()
                     .find(|route| route.channel_id == *id)?;
-                (TargetRoute::Discord(route), true)
+                TargetRoute::Discord(route)
             }
         },
-        Destination::Slack(id) => (
-            TargetRoute::Slack(config.slack.as_ref()?.route(id)?.clone()),
-            false,
-        ),
-        Destination::Cookout { agent, .. } => (
-            TargetRoute::Cookout(config.cookout.as_ref()?.agent(agent)?.clone()),
-            false,
-        ),
+        Destination::Slack(id) => TargetRoute::Slack(config.slack.as_ref()?.route(id)?.clone()),
+        Destination::Cookout { agent, .. } => {
+            TargetRoute::Cookout(config.cookout.as_ref()?.agent(agent)?.clone())
+        }
     };
-    Some(Target { route, registered })
+    Some(Target { route })
 }
 
-/// Why event runs (GitHub, Sentry: text from strangers, run unattended) may
-/// not use an executor, if they may not: only `claude` in plan mode is
-/// read-only.
+/// Why event runs (GitHub, Sentry, PostHog: text from strangers, run
+/// unattended) may not use an executor, if they may not: only `claude` in
+/// plan mode is read-only. The one rule: core's watch loop asks it for every
+/// event run's target ([`ProactiveRunner::target_for`]), and the config load
+/// for every configured one.
 pub fn read_only_problem(config: &Config, executor: ExecutorKind) -> Option<String> {
     let mode = config.executors.claude.permission_mode;
     (executor != ExecutorKind::Claude || mode != PermissionMode::Plan).then(|| {
@@ -152,7 +147,7 @@ pub enum Presence {
     Ready,
     /// Not configured and not registered: idle.
     Missing,
-    /// Registered with an executor event runs may not use: idle.
+    /// An event run's target whose executor is not read-only: idle.
     Refused,
 }
 
@@ -181,9 +176,9 @@ impl ProactiveRunner {
     }
 
     /// Resolves the target before a run and logs once when it goes idle or
-    /// comes back. `events`: the run is an event run, so a registered
-    /// target must pass [`read_only_problem`] (a config target was checked
-    /// at startup).
+    /// comes back. `events`: the run is an event run, so the target must
+    /// pass [`read_only_problem`], whether it is registered or in the config
+    /// (which the config load checked as well).
     pub async fn target_for(
         &self,
         destination: &Destination,
@@ -198,7 +193,7 @@ impl ProactiveRunner {
             }
             Ok(None) => (Presence::Missing, None),
             Ok(Some(target)) => {
-                let problem = (events && target.registered)
+                let problem = events
                     .then(|| read_only_problem(&self.config, target.route.executor()))
                     .flatten();
                 match problem {

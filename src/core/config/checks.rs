@@ -4,8 +4,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::bail;
 
-use super::{Config, Destination, valid_cookout_channel, valid_slack_id};
+use super::locate::Locator;
+use super::{
+    Config, Destination, DestinationFields, ExecutorKind, destination, valid_cookout_channel,
+    valid_slack_id,
+};
 use crate::github::validate_branch;
+use crate::source::read_only_problem;
 
 /// [`validate_branch`] without its message, which quotes the value.
 pub(crate) fn check_branch(branch: &str, place: &str) -> anyhow::Result<()> {
@@ -75,39 +80,69 @@ impl Config {
         Ok(())
     }
 
-    /// Event runs posting to a Slack channel or as a cookout agent: its
-    /// executor must be read-only.
-    pub(crate) fn check_events_route(
+    /// Checks an event watch's destination at load (`here("")` names the
+    /// watch): it must be one destination ([`destination`]) that exists
+    /// ([`Self::check_target`]), and a configured route there must be
+    /// read-only ([`read_only_problem`]), with the source's own reason in the
+    /// error for a Discord channel. A Discord channel that registers itself
+    /// is not known yet; core's watch loop checks every target, configured
+    /// or registered, before each run.
+    pub(crate) fn check_watch_target(
         &self,
-        what: &str,
-        target: &Destination,
+        at: &Locator,
+        here: &dyn Fn(&str) -> String,
+        fields: DestinationFields,
+        why: &ReadOnlyReason,
     ) -> anyhow::Result<()> {
-        let (place, executor) = match target {
-            Destination::Discord(_) => return Ok(()),
-            Destination::Slack(id) => (
-                "Slack channel",
-                self.slack
-                    .as_ref()
-                    .and_then(|slack| slack.route(id))
-                    .map(|route| route.executor),
-            ),
-            Destination::Cookout { agent, .. } => (
-                "cookout agent",
-                self.cookout
-                    .as_ref()
-                    .and_then(|cookout| cookout.agent(agent))
-                    .map(|agent| agent.executor),
-            ),
+        let what = here("");
+        let target = destination(&what, fields)?;
+        self.check_target(&what, &target)?;
+        let executor = match &target {
+            Destination::Discord(id) => self.discord.route(*id).map(|route| route.executor),
+            Destination::Slack(id) => self
+                .slack
+                .as_ref()
+                .and_then(|slack| slack.route(id))
+                .map(|route| route.executor),
+            Destination::Cookout { agent, .. } => self
+                .cookout
+                .as_ref()
+                .and_then(|cookout| cookout.agent(agent))
+                .map(|agent| agent.executor),
         };
-        if let Some(executor) = executor
-            && crate::source::read_only_problem(self, executor).is_some()
-        {
-            bail!(
-                "{what}: its {place} must use the `claude` executor with \
-                 `executors.claude.permission_mode = \"plan\"`, because the event text comes \
-                 from strangers and the run is unattended; plan mode is the only read-only setting"
-            );
+        let Some(executor) = executor else {
+            return Ok(());
+        };
+        if read_only_problem(self, executor).is_none() {
+            return Ok(());
         }
-        Ok(())
+        let place = match &target {
+            Destination::Discord(_) => match why.mode {
+                Some(mode) if executor == ExecutorKind::Claude => {
+                    bail!(
+                        "{}: {mode}",
+                        at.at("executors.claude", None, "permission_mode")
+                    )
+                }
+                _ => bail!("{}: {}", here("channel_id"), why.channel),
+            },
+            Destination::Slack(_) => "Slack channel",
+            Destination::Cookout { .. } => "cookout agent",
+        };
+        bail!(
+            "{what}: its {place} must use the `claude` executor with \
+             `executors.claude.permission_mode = \"plan\"`, because the event text comes from \
+             strangers and the run is unattended; plan mode is the only read-only setting"
+        )
     }
+}
+
+/// Why a source's event runs must be read-only, as its config errors say it
+/// for a watch on a configured Discord channel that is not.
+pub(crate) struct ReadOnlyReason {
+    /// After `<watch>.channel_id: `.
+    pub channel: &'static str,
+    /// When set, said after `executors.claude.permission_mode: ` instead
+    /// when the channel uses `claude` but not in plan mode.
+    pub mode: Option<&'static str>,
 }

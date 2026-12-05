@@ -18,7 +18,7 @@ fn watch_store(store: Arc<Store>) -> WatchStore {
 
 /// A "restart": a second `Store` on the same file and new in-memory state.
 async fn restart(dir: &tempfile::TempDir, cap: usize, now: DateTime<Utc>) -> WatchState<u64> {
-    WatchState::start(Some(watch_store(temp_store(dir))), cap, now).await
+    WatchState::start(Some(watch_store(temp_store(dir))), cap, now, true).await
 }
 
 #[test]
@@ -107,7 +107,7 @@ async fn old_rows_are_cleaned_up_in_the_store_and_in_memory() {
     let dir = tempfile::tempdir().unwrap();
     let t0 = utc("2026-12-01T10:00:00Z");
     let raw = temp_store(&dir);
-    let mut state = WatchState::<u64>::start(Some(watch_store(raw.clone())), 5, t0).await;
+    let mut state = WatchState::<u64>::start(Some(watch_store(raw.clone())), 5, t0, true).await;
     let store = watch_store(raw.clone());
     state.after_poll(&[1], t0).await;
     store.record_seen(&[1u64], t0).await;
@@ -155,7 +155,7 @@ async fn a_failing_store_does_not_stop_the_watch() {
     raw.raw_batch("DROP TABLE event_seen; DROP TABLE event_charges; DROP TABLE event_cutoffs;");
     let now = utc("2026-12-01T10:00:00Z");
     // Loading fails: start empty, from now.
-    let mut state = WatchState::<u64>::start(Some(watch_store(raw)), 1, now).await;
+    let mut state = WatchState::<u64>::start(Some(watch_store(raw)), 1, now, true).await;
     assert_eq!(state.since(now), now);
     state.after_poll(&[1], now).await;
     assert_eq!(state.seen.len(), 1, "the event is still seen in memory");

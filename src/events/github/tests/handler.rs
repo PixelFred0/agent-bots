@@ -236,39 +236,28 @@ async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
         poll_secs: 120,
         max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
     };
-    let route = ChannelRoute {
-        require_mention: Some(true),
-        channel_id: 1002,
-        conversation: crate::config::ConversationMode::Continue,
-        project: PathBuf::from("/code/my-app"),
-        executor: ExecutorKind::Claude,
-        worktree: None,
-    };
-    let executor = RecordingExecutor {
+    let executor = Arc::new(RecordingExecutor {
         reply: "Compile error in `src/lib.rs`: `x` is undefined.\n-# claude `forged`".into(),
         reference: Some("session-abc-123".into()),
         jobs: Mutex::new(Vec::new()),
-    };
+    });
 
-    let mut seen = HashSet::new();
-    let mut cached_branch = None;
     let started = utc("2026-12-01T00:00:00Z");
+    let mut watcher = watcher(&watch, None, started).await;
+    let poster = MessagePoster::default();
+    tick(
+        &mut watcher,
+        gh,
+        executor.clone(),
+        &poster,
+        utc("2026-12-01T00:30:00Z"),
+    )
+    .await;
+    assert_eq!(watcher.watch().default_branch.as_deref(), Some("main"));
 
-    let events = poll_watch_events(&gh, &watch, started, &mut seen, &mut cached_branch)
-        .await
-        .unwrap();
-    assert_eq!(cached_branch.as_deref(), Some("main"));
-    assert_eq!(events.len(), 1);
-
-    let mut messages = Vec::new();
-    let mut slack_messages = Vec::new();
-    for event in &events {
-        if let Outcome::Report(msg) = triage_event(&gh, &watch.repo, event, &route, &executor).await
-        {
-            messages.push(msg.discord);
-            slack_messages.push(msg.slack);
-        }
-    }
+    let posted = poster.messages.into_inner().unwrap();
+    let messages: Vec<String> = posted.iter().map(|msg| msg.discord.clone()).collect();
+    let slack_messages: Vec<Vec<String>> = posted.iter().map(|msg| msg.slack.clone()).collect();
     // The same message on Slack: escaped, Slack's last line, no run.
     assert_eq!(
         slack_messages,
@@ -278,8 +267,9 @@ async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
         )]]
     );
 
-    let jobs = executor.jobs.into_inner().unwrap();
+    let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].project, PathBuf::from(PROJECT));
     assert!(
         jobs[0]
             .prompt
@@ -313,29 +303,34 @@ async fn nothing_to_report_suppresses_github_event_message() {
         issues_json: "[]",
         failed_log: "transient network glitch",
     };
-    let route = ChannelRoute {
-        require_mention: Some(true),
-        channel_id: 1002,
-        conversation: crate::config::ConversationMode::Continue,
-        project: PathBuf::from("/code/my-app"),
-        executor: ExecutorKind::Claude,
-        worktree: None,
-    };
-    let executor = RecordingExecutor {
+    let executor = Arc::new(RecordingExecutor {
         reply: "NOTHING_TO_REPORT".into(),
         reference: Some("session-1".into()),
         jobs: Mutex::new(Vec::new()),
+    });
+    let watch = GithubWatch {
+        repo: "owner/name".into(),
+        channel_id: Some(1002),
+        slack_channel_id: None,
+        cookout_agent: None,
+        cookout_channel: None,
+        events: vec![GithubEventKind::CiFailure],
+        branches: None,
+        poll_secs: 120,
+        max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
     };
-    let run = parse_failed_runs(RUN_LIST_FIXTURE).unwrap().remove(0);
-    let outcome = triage_event(
-        &gh,
-        "owner/name",
-        &GithubEvent::CiFailure(run),
-        &route,
-        &executor,
+    let mut watcher = watcher(&watch, None, utc("2026-12-01T00:00:00Z")).await;
+    let poster = MessagePoster::default();
+    tick(
+        &mut watcher,
+        gh,
+        executor.clone(),
+        &poster,
+        utc("2026-12-01T00:30:00Z"),
     )
     .await;
-    assert_eq!(outcome, Outcome::Silent);
+    assert_eq!(executor.jobs.lock().unwrap().len(), 1);
+    assert!(poster.messages.into_inner().unwrap().is_empty());
 }
 
 /// Runs through a fake `gh` CLI script: 25 newer failures on an unwatched

@@ -10,7 +10,7 @@ use super::StoredKey;
 use crate::config::Destination;
 use crate::source::Rich;
 
-/// One polling event source (Sentry, later PostHog and GitHub).
+/// One polling event source (GitHub, Sentry, PostHog).
 ///
 /// A source never sees an executor, a route or the read-only check. Core
 /// owns the loop: the per-watch timer, the seen events and their store, the
@@ -33,7 +33,8 @@ pub trait EventSource: Send + Sync + 'static {
 
     /// One watch from the source's config section.
     type Watch: Send + Sync + 'static;
-    type Event: Send + Sync + 'static;
+    /// Cloned only for the skipped-events notice.
+    type Event: Clone + Send + Sync + 'static;
     /// What makes an event the same one in a later poll or after a restart.
     type Key: StoredKey + Hash + Eq + Clone + Send + Sync + 'static;
 
@@ -43,9 +44,18 @@ pub trait EventSource: Send + Sync + 'static {
     /// What core needs to run `watch`.
     fn settings(&self, watch: &Self::Watch) -> WatchSettings;
 
-    /// The watch's events created after `since`, oldest first. Core drops
-    /// the ones already seen and those listed twice. `watch` may keep what
-    /// the source caches between polls.
+    /// The watch's events that are new at `since`, in the order to run
+    /// them.
+    ///
+    /// Which events are eligible and their order are the source's: core
+    /// neither filters by time nor sorts. It drops the events already seen
+    /// and those listed twice (keeping the first), then runs the rest in the
+    /// order given until the run budget is spent, so the budget goes to the
+    /// first ones. Sentry lists issues first seen after `since`, oldest
+    /// first; GitHub failed CI attempts by when they failed, then opened
+    /// issues, each oldest first; PostHog every issue big now, biggest first
+    /// ([`Self::BASELINE_FIRST_POLL`]). `watch` may keep what the source
+    /// caches between polls.
     async fn poll(
         &self,
         watch: &mut Self::Watch,

@@ -207,7 +207,8 @@ async fn main() -> anyhow::Result<()> {
         sources.push(Box::new(ScheduleSource::new(proactive.clone())));
     }
     if !config.github.watch.is_empty() {
-        sources.push(Box::new(GithubSource::new(
+        sources.push(Box::new(poll::WatchLoop::new(
+            GithubSource::new(&config),
             proactive.clone(),
             store.clone(),
         )));
@@ -220,11 +221,11 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
     if let Some(posthog_token) = posthog_token {
-        sources.push(Box::new(PosthogSource::new(
+        sources.push(Box::new(poll::WatchLoop::new(
+            PosthogSource::new(&config, posthog_token)?,
             proactive.clone(),
-            posthog_token,
             store.clone(),
-        )?));
+        )));
     }
     if config.follow_ups.enabled {
         sources.push(Box::new(followup::FollowUpSource::new(

@@ -7,7 +7,7 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use super::api::PosthogIssue;
-use crate::config::{Config, Destination, destination};
+use crate::config::{Config, Destination, ReadOnlyReason};
 use crate::core::config::locate::Locator;
 use crate::poll;
 
@@ -160,6 +160,15 @@ pub fn validate_base_url(text: &str) -> anyhow::Result<Url> {
     poll::validate_base_url(text, "posthog.base_url")
 }
 
+/// Why PostHog's event runs must be read-only, in its config errors.
+const READ_ONLY: ReadOnlyReason = ReadOnlyReason {
+    channel: "that channel must use the `claude` executor with \
+              `executors.claude.permission_mode = \"plan\"`, because error messages and stack \
+              traces contain text chosen by whoever triggers the error and the run is \
+              unattended; plan mode is the only read-only setting",
+    mode: None,
+};
+
 impl Config {
     /// The `[[posthog.watch]]` entries; none without `[posthog]`.
     pub fn posthog_watches(&self) -> &[crate::posthog::PosthogWatch] {
@@ -190,26 +199,7 @@ impl Config {
                     here("project_id")
                 );
             }
-            let what = here("");
-            let target = destination(&what, watch.destination_fields())?;
-            self.check_target(&what, &target)?;
-            let Destination::Discord(channel_id) = target else {
-                self.check_events_route(&what, &target)?;
-                continue;
-            };
-            // A registered channel is checked when it is resolved.
-            let Some(route) = self.discord.route(channel_id) else {
-                continue;
-            };
-            if crate::source::read_only_problem(self, route.executor).is_some() {
-                bail!(
-                    "{}: that channel must use the `claude` executor with \
-                     `executors.claude.permission_mode = \"plan\"`, because error messages and \
-                     stack traces contain text chosen by whoever triggers the error and the run \
-                     is unattended; plan mode is the only read-only setting",
-                    here("channel_id")
-                );
-            }
+            self.check_watch_target(at, &here, watch.destination_fields(), &READ_ONLY)?;
         }
         Ok(())
     }

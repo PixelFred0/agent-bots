@@ -6,9 +6,8 @@ use anyhow::bail;
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::config::{Config, Destination, ExecutorKind, destination};
+use crate::config::{Config, Destination, ReadOnlyReason};
 use crate::core::config::locate::Locator;
-use crate::executors::claude::config::PermissionMode;
 use crate::poll;
 
 /// Default polling interval in seconds.
@@ -186,6 +185,15 @@ pub fn validate_base_url(text: &str) -> anyhow::Result<Url> {
     poll::validate_base_url(text, "sentry.base_url")
 }
 
+/// Why Sentry's event runs must be read-only, in its config errors.
+const READ_ONLY: ReadOnlyReason = ReadOnlyReason {
+    channel: "that channel must use the `claude` executor with \
+              `executors.claude.permission_mode = \"plan\"`, because error messages and stack \
+              traces contain text chosen by whoever triggers the error and the run is \
+              unattended; plan mode is the only read-only setting",
+    mode: None,
+};
+
 impl Config {
     pub(crate) fn validate_sentry(&self, at: &Locator) -> anyhow::Result<()> {
         use crate::sentry;
@@ -236,28 +244,7 @@ impl Config {
                     sentry::MIN_MAX_RUNS_PER_HOUR
                 );
             }
-            let what = here("");
-            let target = destination(&what, watch.destination_fields())?;
-            self.check_target(&what, &target)?;
-            let Destination::Discord(channel_id) = target else {
-                self.check_events_route(&what, &target)?;
-                continue;
-            };
-            // A registered channel is checked when it is resolved.
-            let Some(route) = self.discord.route(channel_id) else {
-                continue;
-            };
-            if route.executor != ExecutorKind::Claude
-                || self.executors.claude.permission_mode != PermissionMode::Plan
-            {
-                bail!(
-                    "{}: that channel must use the `claude` executor with \
-                     `executors.claude.permission_mode = \"plan\"`, because error messages and \
-                     stack traces contain text chosen by whoever triggers the error and the run \
-                     is unattended; plan mode is the only read-only setting",
-                    here("channel_id")
-                );
-            }
+            self.check_watch_target(at, &here, watch.destination_fields(), &READ_ONLY)?;
         }
         Ok(())
     }

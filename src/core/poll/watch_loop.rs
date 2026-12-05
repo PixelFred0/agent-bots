@@ -12,8 +12,8 @@ use chrono::{DateTime, Utc};
 use tokio::task::JoinSet;
 
 use super::{
-    EventHandler, EventSource, PollHealth, Poster, Recheck, StoredKey, WatchSettings, WatchState,
-    WatchStore, act_on_events_at, report_poll_failure,
+    EventHandler, EventJob, EventSource, PollHealth, Poster, Recheck, StoredKey, WatchSettings,
+    WatchState, WatchStore, act_on_events_at, report_poll_failure,
 };
 use crate::conversation::Route;
 use crate::executor::{Executor, Job};
@@ -69,8 +69,8 @@ async fn follow_watch<S: EventSource>(
 ) -> anyhow::Result<()> {
     let mut watcher = Watcher::start(source.as_ref(), watch, Some(store), Utc::now()).await;
     // Says at startup when the target is not there yet (issue #17).
-    watcher.target(&proactive).await;
-    let interval = Duration::from_secs(watcher.settings.poll_secs);
+    watcher.core.target(&proactive).await;
+    let interval = Duration::from_secs(watcher.core.settings.poll_secs);
     loop {
         tokio::time::sleep(interval).await;
         watcher
@@ -79,15 +79,83 @@ async fn follow_watch<S: EventSource>(
     }
 }
 
-/// One watch between polls: what it has seen, its budget, its poll health
-/// and what it last knew about its target.
+/// One watch between polls: what it has seen, its budget, and (in
+/// [`WatchCore`]) its poll health and what it last knew about its target.
 pub struct Watcher<S: EventSource> {
     watch: S::Watch,
+    state: WatchState<S::Key>,
+    core: WatchCore,
+}
+
+/// The part of a watch that is the same for every source, so its code is
+/// there once rather than once per source.
+struct WatchCore {
     settings: WatchSettings,
     label: String,
-    state: WatchState<S::Key>,
     health: PollHealth,
     presence: Presence,
+}
+
+impl WatchCore {
+    /// The target as an event run may use it: missing, or on an executor
+    /// that is not read-only (configured or registered), is `None`.
+    async fn target(&mut self, runner: &ProactiveRunner) -> Option<Target> {
+        runner
+            .target_for(
+                &self.settings.destination,
+                &self.label,
+                true,
+                &mut self.presence,
+            )
+            .await
+    }
+
+    /// The target and its executor; `None` while the target is missing or
+    /// refused. Only a missing executor is an error.
+    async fn ready(
+        &mut self,
+        runner: &ProactiveRunner,
+        source: &str,
+    ) -> anyhow::Result<Option<(Target, Arc<dyn Executor>)>> {
+        let Some(target) = self.target(runner).await else {
+            return Ok(None);
+        };
+        let executor = runner
+            .executor(target.route.executor())
+            .with_context(|| format!("{source} watch for {}", self.settings.name))?
+            .clone();
+        Ok(Some((target, executor)))
+    }
+
+    /// Reports a failed poll through the watch's poll health.
+    async fn poll_failed(&mut self, poster: &dyn Poster, title: &str, err: &anyhow::Error) {
+        let what = Rich::new()
+            .text(format!("{title} polling for "))
+            .code(&self.settings.name);
+        report_poll_failure(
+            &mut self.health,
+            poster,
+            &self.settings.destination,
+            &self.label,
+            what,
+            err,
+        )
+        .await;
+    }
+}
+
+/// The startup line: what the watch polls for, and from when.
+fn log_start(core: &WatchCore, baseline: bool, polled: bool, since: DateTime<Utc>) {
+    let from = match (baseline, polled) {
+        (false, _) => format!(", events since {}", since.to_rfc3339()),
+        (true, true) => String::new(),
+        (true, false) => "; the first poll records what is there without a run".into(),
+    };
+    let settings = &core.settings;
+    eprintln!(
+        "{}: polling every {}s for {} (cap {} runs/hour){from}",
+        core.label, settings.poll_secs, settings.looks_for, settings.max_runs_per_hour,
+    );
 }
 
 impl<S: EventSource> Watcher<S> {
@@ -105,37 +173,20 @@ impl<S: EventSource> Watcher<S> {
             WatchStore::new(store, S::NAME, settings.store_key.clone(), label.clone())
         });
         let max = settings.max_runs_per_hour;
-        let state = WatchState::start_with(store, max, now, !S::BASELINE_FIRST_POLL).await;
-        let from = match (S::BASELINE_FIRST_POLL, state.has_polled()) {
-            (false, _) => format!(", events since {}", state.since(now).to_rfc3339()),
-            (true, true) => String::new(),
-            (true, false) => "; the first poll records what is there without a run".into(),
-        };
-        eprintln!(
-            "{label}: polling every {}s for {} (cap {max} runs/hour){from}",
-            settings.poll_secs, settings.looks_for,
-        );
-        Self {
-            watch,
+        let state = WatchState::start(store, max, now, !S::BASELINE_FIRST_POLL).await;
+        let core = WatchCore {
             settings,
             label,
-            state,
             health: PollHealth::default(),
             presence: Presence::default(),
-        }
-    }
-
-    /// The target as an event run may use it: missing, or registered with
-    /// an executor that is not read-only, is `None`.
-    async fn target(&mut self, runner: &ProactiveRunner) -> Option<Target> {
-        runner
-            .target_for(
-                &self.settings.destination,
-                &self.label,
-                true,
-                &mut self.presence,
-            )
-            .await
+        };
+        log_start(
+            &core,
+            S::BASELINE_FIRST_POLL,
+            state.has_polled(),
+            state.since(now),
+        );
+        Self { watch, state, core }
     }
 
     /// One poll at the clock's time: selects the new events, records them as
@@ -150,35 +201,19 @@ impl<S: EventSource> Watcher<S> {
     ) -> anyhow::Result<()> {
         // Idle while the target is missing or refused: nothing is polled,
         // so the watch resumes from its cutoff once the channel is back.
-        let Some(target) = self.target(runner).await else {
+        let Some((target, executor)) = self.core.ready(runner, S::NAME).await? else {
             return Ok(());
         };
-        let executor = runner
-            .executor(target.route.executor())
-            .with_context(|| format!("{} watch for {}", S::NAME, self.settings.name))?
-            .clone();
-        let destination = &self.settings.destination;
         let polled_at = now();
         let since = self.state.since(polled_at);
         let events = match source.poll(&mut self.watch, since).await {
             Ok(events) => events,
             Err(err) => {
-                let what = Rich::new()
-                    .text(format!("{} polling for ", S::TITLE))
-                    .code(&self.settings.name);
-                report_poll_failure(
-                    &mut self.health,
-                    poster,
-                    destination,
-                    &self.label,
-                    what,
-                    &err,
-                )
-                .await;
+                self.core.poll_failed(poster, S::TITLE, &err).await;
                 return Ok(());
             }
         };
-        self.health.on_success();
+        self.core.health.on_success();
         // A baseline poll takes everything it finds as seen; otherwise each
         // event once: neither seen by an earlier poll nor listed twice in
         // this one.
@@ -197,7 +232,7 @@ impl<S: EventSource> Watcher<S> {
         if baseline {
             eprintln!(
                 "{}: first poll: {} event(s) already there, recorded as seen without a run",
-                self.label,
+                self.core.label,
                 keys.len()
             );
             self.state.finish_first_poll(polled_at).await;
@@ -207,29 +242,33 @@ impl<S: EventSource> Watcher<S> {
             self.state.finish_poll(polled_at).await;
             return Ok(());
         }
+        let destination = &self.core.settings.destination;
         let handler = Handler {
             source,
             watch: &self.watch,
+            events: &events,
             route: &target.route,
             executor: executor.as_ref(),
             recheck: TargetRecheck {
                 runner,
                 destination,
-                label: &self.label,
+                label: &self.core.label,
             },
         };
+        // The shared loop body runs on positions in `events`, so its code is
+        // there once for every source.
         let store = self.state.store().cloned();
         let unrun = act_on_events_at(
-            events,
+            (0..events.len()).collect(),
             &mut self.state.budget,
             store.as_ref(),
-            &|event: &S::Event| S::key(event).to_stored(),
+            &|i: &usize| S::key(&events[*i]).to_stored(),
             now,
-            self.settings.max_runs_per_hour,
+            self.core.settings.max_runs_per_hour,
             &handler,
             poster,
             destination,
-            &self.label,
+            &self.core.label,
         )
         .await;
         if unrun.is_empty() {
@@ -237,60 +276,80 @@ impl<S: EventSource> Watcher<S> {
         } else {
             // Picked up again once the target resolves (within the catch-up
             // window); the cutoff stays where it was.
-            let keys: Vec<S::Key> = unrun.iter().map(S::key).collect();
+            let keys: Vec<S::Key> = unrun.iter().map(|i| S::key(&events[*i])).collect();
             self.state.seen.forget(&keys);
         }
         Ok(())
     }
 }
 
-/// Runs one watch's events in the resolved route.
+#[cfg(test)]
+impl<S: EventSource> Watcher<S> {
+    /// What the watch keeps between polls.
+    pub fn state(&mut self) -> &mut WatchState<S::Key> {
+        &mut self.state
+    }
+
+    /// The watch, with what its source caches in it.
+    pub fn watch(&mut self) -> &mut S::Watch {
+        &mut self.watch
+    }
+}
+
+/// Runs one watch's events (by their position in `events`) in the resolved
+/// route.
 struct Handler<'a, S: EventSource> {
     source: &'a S,
     watch: &'a S::Watch,
+    events: &'a [S::Event],
     route: &'a TargetRoute,
     executor: &'a dyn Executor,
     recheck: TargetRecheck<'a>,
 }
 
 #[async_trait]
-impl<S: EventSource> EventHandler<S::Event> for Handler<'_, S> {
-    fn describe(&self, event: &S::Event) -> String {
+impl<S: EventSource> EventHandler<usize> for Handler<'_, S> {
+    fn describe(&self, event: &usize) -> String {
         format!(
             "{} in {}",
-            S::describe(event),
+            S::describe(&self.events[*event]),
             self.route.project().display()
         )
     }
 
-    async fn triage(&self, event: &S::Event) -> Outcome {
-        let job = self.source.job(self.watch, event).await;
-        // An event run works in the route's project, never in a worktree or
-        // an earlier conversation.
-        let run = Job {
-            project: self.route.project().to_path_buf(),
-            prompt: job.prompt,
-            title: job.title,
-            worktree: None,
-            continue_from: None,
-        };
-        run_proactive_job(
-            &run,
-            self.route.executor(),
-            self.executor,
-            &job.header,
-            &job.failed_header,
-        )
-        .await
+    async fn triage(&self, event: &usize) -> Outcome {
+        let job = self.source.job(self.watch, &self.events[*event]).await;
+        run_event_job(job, self.route, self.executor).await
     }
 
-    fn skipped_notice(&self, skipped: &[S::Event]) -> Rich {
-        self.source.skipped_notice(self.watch, skipped)
+    fn skipped_notice(&self, skipped: &[usize]) -> Rich {
+        let skipped: Vec<S::Event> = skipped.iter().map(|i| self.events[*i].clone()).collect();
+        self.source.skipped_notice(self.watch, &skipped)
     }
 
     async fn ready(&self) -> bool {
         self.recheck.still_valid(self.route).await
     }
+}
+
+/// Runs one event's job in `route`: in the route's project, never in a
+/// worktree or an earlier conversation.
+async fn run_event_job(job: EventJob, route: &TargetRoute, executor: &dyn Executor) -> Outcome {
+    let run = Job {
+        project: route.project().to_path_buf(),
+        prompt: job.prompt,
+        title: job.title,
+        worktree: None,
+        continue_from: None,
+    };
+    run_proactive_job(
+        &run,
+        route.executor(),
+        executor,
+        &job.header,
+        &job.failed_header,
+    )
+    .await
 }
 
 #[cfg(test)]

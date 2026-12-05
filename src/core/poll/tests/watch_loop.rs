@@ -227,6 +227,73 @@ async fn an_event_run_never_uses_a_target_that_is_not_read_only() {
     assert_eq!(jobs[0].continue_from, None);
 }
 
+/// Discord channel [`REGISTERED`] under `discord.channels` on `executor`,
+/// with the given claude permission mode and a Sentry watch posting there,
+/// as the file says it.
+fn configured(root: &Path, executor: ExecutorKind, mode: &str) -> String {
+    std::fs::create_dir_all(root.join("example-project")).unwrap();
+    format!(
+        r#"
+prompt_template = "{{task}}"
+[discord]
+[[discord.channels]]
+channel_id = {REGISTERED}
+project = "{project}"
+executor = "{executor}"
+[executors.claude]
+permission_mode = "{mode}"
+[[sentry.watch]]
+org = "example-org"
+project = "example-project"
+channel_id = {REGISTERED}
+"#,
+        project = root.join("example-project").display()
+    )
+}
+
+#[tokio::test]
+async fn a_configured_target_that_is_not_read_only_is_refused_too() {
+    for (executor, mode) in [
+        (ExecutorKind::T3, "plan"),
+        (ExecutorKind::Claude, "acceptEdits"),
+    ] {
+        let world = world(ExecutorKind::Claude);
+        let text = configured(&world.root, executor, mode);
+        // The config load refuses it; a config that got past that check
+        // (a bug there, or a later change) is still refused here.
+        assert!(Config::parse(&text).is_err(), "{executor} {mode}");
+        let config: Config = toml::from_str(&text).unwrap();
+        let recording = Arc::new(Recording::default());
+        let runner = runner(config, world.store.clone(), recording.clone());
+        let source = fake::<false>(&[1]);
+        let mut watcher = watcher(&source, &world.store).await;
+        let poster = RecordingPoster::default();
+        watcher.tick(&source, &runner, &poster, &now).await.unwrap();
+        assert_eq!(*source.polls.lock().unwrap(), 0, "{executor} {mode}");
+        assert!(recording.titles().is_empty(), "{executor} {mode}");
+        assert!(post_texts(poster).is_empty(), "{executor} {mode}");
+    }
+
+    // claude in plan mode: the configured route runs the job.
+    let world = world(ExecutorKind::T3);
+    let text = configured(&world.root, ExecutorKind::Claude, "plan");
+    let recording = Arc::new(Recording::default());
+    let runner = runner(
+        Config::parse(&text).unwrap(),
+        world.store.clone(),
+        recording.clone(),
+    );
+    let source = fake::<false>(&[1]);
+    let mut watcher = watcher(&source, &world.store).await;
+    watcher
+        .tick(&source, &runner, &RecordingPoster::default(), &now)
+        .await
+        .unwrap();
+    let jobs = recording.jobs.lock().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].project, world.root.join("example-project"));
+}
+
 #[tokio::test]
 async fn runs_stop_at_the_cap_and_one_notice_lists_the_rest() {
     let world = world(ExecutorKind::Claude);

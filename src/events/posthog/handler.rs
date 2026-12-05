@@ -1,21 +1,17 @@
-//! Selecting new issues, the headers, prompts and skipped notice built from
-//! them, and the triage run.
+//! The headers, prompts and skipped notice built from big issues: PostHog's
+//! [`EventSource`].
 
-use std::collections::HashSet;
-
-use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 
-use crate::config::Destination;
-use crate::conversation::Route;
 use crate::core::untrusted::{UntrustedBlock, cap_head, sanitize_header_field};
-use crate::executor::{Executor, Job};
-use crate::poll::{self, PollHealth, StoredKey, WatchState};
-use crate::source::{self, Outcome, Rich, SILENCE_SENTINEL};
+use crate::events::{EventJob, EventSource, WatchSettings};
+use crate::poll;
+use crate::source::{Rich, SILENCE_SENTINEL};
 
-use super::api::{IssueId, PosthogClient, PosthogIssue};
+use super::PosthogSource;
+use super::api::{IssueId, PosthogIssue};
 use super::config::PosthogWatch;
 
 /// Total characters of untrusted text in one prompt.
@@ -161,168 +157,73 @@ pub fn issue_prompt(watch: &PosthogWatch, issue: &PosthogIssue, base: &Url) -> S
     )
 }
 
-/// The big issues not reported yet, marking them seen in `seen`.
-pub fn select_new(issues: Vec<PosthogIssue>, seen: &mut HashSet<IssueId>) -> Vec<PosthogIssue> {
-    issues
-        .into_iter()
-        .filter(|issue| seen.insert(issue.id.clone()))
-        .collect()
-}
-
-/// Builds the triage job for one issue and renders its message.
-pub async fn triage_issue(
-    base: &Url,
-    watch: &PosthogWatch,
-    issue: &PosthogIssue,
-    route: &(dyn Route + Sync),
-    executor: &dyn Executor,
-) -> Outcome {
-    let job = Job {
-        project: route.project().to_path_buf(),
-        prompt: issue_prompt(watch, issue, base),
-        title: format!(
-            "PostHog issue {} in project {}",
-            issue.id.as_str(),
-            watch.project_id
-        ),
-        worktree: None,
-        continue_from: None,
-    };
-    source::run_proactive_job(
-        &job,
-        route.executor(),
-        executor,
-        &issue_line("📈 PostHog error", watch, issue, base),
-        &issue_line("⚠️ Triage failed for PostHog error", watch, issue, base),
-    )
-    .await
-}
-
-struct PosthogHandler<'a> {
-    base: &'a Url,
-    watch: &'a PosthogWatch,
-    route: &'a (dyn Route + Sync),
-    recheck: Option<&'a dyn poll::Recheck>,
-    executor: &'a dyn Executor,
-}
-
-#[async_trait]
-impl poll::EventHandler<PosthogIssue> for PosthogHandler<'_> {
-    fn describe(&self, issue: &PosthogIssue) -> String {
-        format!(
-            "issue {} in {}",
-            issue.id.as_str(),
-            self.route.project().display()
-        )
-    }
-
-    async fn triage(&self, issue: &PosthogIssue) -> Outcome {
-        triage_issue(self.base, self.watch, issue, self.route, self.executor).await
-    }
-
-    fn skipped_notice(&self, skipped: &[PosthogIssue]) -> Rich {
-        skipped_issues_rich(self.watch, skipped, self.base)
-    }
-
-    async fn ready(&self) -> bool {
-        match self.recheck {
-            Some(recheck) => recheck.still_valid(self.route).await,
-            None => true,
-        }
-    }
-}
-
 /// The store key of a watch: its project id, a validated config number.
 pub fn watch_key(watch: &PosthogWatch) -> String {
     watch.project_id.to_string()
 }
 
-/// One poll of one watch at the clock's time. On the watch's first poll
-/// ever, every big issue is recorded as seen without a run; afterwards each
-/// issue that is big and not yet seen starts one run under the cap. A failed
-/// poll is reported through `health`; only a missing route or executor
-/// (`resolve`) is an error.
-#[allow(clippy::too_many_arguments)]
-pub async fn poll_and_act<'a>(
-    client: &PosthogClient,
-    watch: &PosthogWatch,
-    state: &mut WatchState<IssueId>,
-    health: &mut PollHealth,
-    now: &(dyn Fn() -> DateTime<Utc> + Sync),
-    resolve: impl FnOnce() -> anyhow::Result<(&'a (dyn Route + Sync), &'a dyn Executor)>,
-    poster: &dyn poll::Poster,
-    destination: &Destination,
-    recheck: Option<&dyn poll::Recheck>,
-) -> anyhow::Result<()> {
-    let label = format!("posthog {}", watch.name());
-    let polled_at = now();
-    let issues = match client.list_big_issues(watch).await {
-        Ok(issues) => issues,
-        Err(err) => {
-            poll::report_poll_failure(
-                health,
-                poster,
-                destination,
-                &label,
-                Rich::new().text("PostHog polling for ").code(watch.name()),
-                &err,
-            )
-            .await;
-            return Ok(());
-        }
-    };
-    health.on_success();
-    if !state.has_polled() {
-        // Issues that were already big before the watch existed are not
-        // reported in bulk: they count as seen.
-        let keys: Vec<IssueId> = issues.into_iter().map(|issue| issue.id).collect();
-        if let Some(store) = state.store() {
-            store
-                .record_seen_ids(keys.iter().map(StoredKey::to_stored).collect(), polled_at)
-                .await;
-        }
-        state.after_poll(&keys, polled_at).await;
-        eprintln!(
-            "{label}: first poll: {} issue(s) already big, recorded as seen without a run",
-            keys.len()
-        );
-        state.finish_first_poll(polled_at).await;
-        return Ok(());
+#[async_trait]
+impl EventSource for PosthogSource {
+    const NAME: &'static str = "posthog";
+    const TITLE: &'static str = "PostHog";
+    /// Issues that were already big before the watch existed are not
+    /// reported in bulk: they count as seen.
+    const BASELINE_FIRST_POLL: bool = true;
+    type Watch = PosthogWatch;
+    type Event = PosthogIssue;
+    type Key = IssueId;
+
+    fn watches(&self) -> Vec<PosthogWatch> {
+        self.watches.clone()
     }
-    let issues = select_new(issues, state.seen.keys_mut());
-    let keys: Vec<IssueId> = issues.iter().map(|issue| issue.id.clone()).collect();
-    state.after_poll(&keys, polled_at).await;
-    if issues.is_empty() {
-        state.finish_poll(polled_at).await;
-        return Ok(());
+
+    fn settings(&self, watch: &PosthogWatch) -> WatchSettings {
+        WatchSettings {
+            name: watch.name(),
+            store_key: watch_key(watch),
+            destination: watch.destination(),
+            poll_secs: watch.poll_secs,
+            max_runs_per_hour: watch.max_runs_per_hour,
+            looks_for: format!(
+                "issues with {} occurrences or {} users in {}h",
+                watch.min_occurrences, watch.min_users, watch.window_hours
+            ),
+        }
     }
-    let (route, executor) =
-        resolve().with_context(|| format!("posthog watch for {}", watch.name()))?;
-    let handler = PosthogHandler {
-        base: client.base(),
-        watch,
-        route,
-        recheck,
-        executor,
-    };
-    let store = state.store().cloned();
-    let unrun = poll::act_on_events_at(
-        issues,
-        &mut state.budget,
-        store.as_ref(),
-        &|issue: &PosthogIssue| issue.id.to_stored(),
-        now,
-        watch.max_runs_per_hour,
-        &handler,
-        poster,
-        destination,
-        &label,
-    )
-    .await;
-    // Unrun issues (the target changed) are picked up again by a later poll
-    // while they are still big.
-    let keys: Vec<IssueId> = unrun.into_iter().map(|issue| issue.id).collect();
-    state.seen.forget(&keys);
-    state.finish_poll(polled_at).await;
-    Ok(())
+
+    /// Every issue big at the time of the poll, biggest first; a big issue
+    /// is an event however long ago it appeared, so `since` is not used.
+    async fn poll(
+        &self,
+        watch: &mut PosthogWatch,
+        _since: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<PosthogIssue>> {
+        self.client.list_big_issues(watch).await
+    }
+
+    fn key(issue: &PosthogIssue) -> IssueId {
+        issue.id.clone()
+    }
+
+    fn describe(issue: &PosthogIssue) -> String {
+        format!("issue {}", issue.id.as_str())
+    }
+
+    async fn job(&self, watch: &PosthogWatch, issue: &PosthogIssue) -> EventJob {
+        let base = self.client.base();
+        EventJob {
+            prompt: issue_prompt(watch, issue, base),
+            title: format!(
+                "PostHog issue {} in project {}",
+                issue.id.as_str(),
+                watch.project_id
+            ),
+            header: issue_line("📈 PostHog error", watch, issue, base),
+            failed_header: issue_line("⚠️ Triage failed for PostHog error", watch, issue, base),
+        }
+    }
+
+    fn skipped_notice(&self, watch: &PosthogWatch, skipped: &[PosthogIssue]) -> Rich {
+        skipped_issues_rich(watch, skipped, self.client.base())
+    }
 }

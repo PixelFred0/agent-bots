@@ -4,9 +4,11 @@ mod api;
 mod handler;
 mod restarts;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use super::*;
@@ -16,9 +18,11 @@ use crate::config::ExecutorKind;
 use crate::discord;
 use crate::executor::{self, Executor, Job};
 use crate::executor::{ProgressSender, RunOutput};
+use crate::executors::claude::config::PermissionMode;
 use crate::poll;
-use crate::poll::{RunBudget, partition_by_budget};
-use crate::source::{Outcome, SILENCE_SENTINEL};
+use crate::poll::{PollHealth, Poster, RunBudget, Watcher, partition_by_budget};
+use crate::source::{Message, ProactiveRunner, SILENCE_SENTINEL};
+use crate::store::Store;
 
 const REPO_VIEW_FIXTURE: &str = r#"{
         "defaultBranchRef": {
@@ -134,4 +138,85 @@ fn dummy_issue(number: u64, title: &str) -> GithubEvent {
         created_at: utc("2026-12-01T00:10:00Z"),
         author: "stranger".into(),
     })
+}
+
+/// The route of Discord channel 1002 (claude) and of the cookout agent
+/// `owner/shop` (claude) in [`runner`]'s config.
+const PROJECT: &str = "/code/my-app";
+
+/// A runner whose config sends Discord channel 1002 and the cookout agent
+/// `owner/shop` to [`PROJECT`] on claude in plan mode, with `executor` as
+/// its claude.
+fn runner(executor: Arc<dyn Executor>) -> ProactiveRunner {
+    let mut config: Config = toml::from_str(&format!(
+        "prompt_template = \"{{task}}\"\n[discord]\nallowed_user_ids = [1]\n\
+         [cookout]\nurl = \"http://127.0.0.1:4000\"\n[[cookout.agent]]\nname = \"owner/shop\"\n\
+         key_env = \"COOKOUT_KEY_SHOP\"\nproject = \"{PROJECT}\"\nexecutor = \"claude\"\n"
+    ))
+    .unwrap();
+    config.discord.channels = vec![ChannelRoute {
+        require_mention: Some(true),
+        channel_id: 1002,
+        conversation: crate::config::ConversationMode::Continue,
+        project: PathBuf::from(PROJECT),
+        executor: ExecutorKind::Claude,
+        worktree: None,
+    }];
+    config.executors.claude.permission_mode = PermissionMode::Plan;
+    let executors = HashMap::from([(ExecutorKind::Claude, executor)]);
+    ProactiveRunner::new("unused", Arc::new(config), Arc::new(executors))
+}
+
+/// A source asking `gh` for nothing but `watch`.
+fn source(gh: FakeGh, watch: &GithubWatch) -> GithubSource {
+    GithubSource::with_client(Box::new(gh), vec![watch.clone()])
+}
+
+/// A `gh` with nothing to list.
+fn quiet_gh() -> FakeGh {
+    FakeGh {
+        default_branch: REPO_VIEW_FIXTURE,
+        runs_json: "[]",
+        issues_json: "[]",
+        failed_log: "",
+    }
+}
+
+/// A watcher for `watch`, with its state in `store` (none: in memory).
+async fn watcher(
+    watch: &GithubWatch,
+    store: Option<Arc<Store>>,
+    now: DateTime<Utc>,
+) -> Watcher<GithubSource> {
+    let source = source(quiet_gh(), watch);
+    Watcher::start(&source, watch.clone().into(), store, now).await
+}
+
+/// One poll through core's watch loop at `now`, with `gh` answering and
+/// `executor` running the jobs.
+async fn tick(
+    watcher: &mut Watcher<GithubSource>,
+    gh: FakeGh,
+    executor: Arc<dyn Executor>,
+    poster: &dyn Poster,
+    now: DateTime<Utc>,
+) {
+    let watch = watcher.watch().config.clone();
+    watcher
+        .tick(&source(gh, &watch), &runner(executor), poster, &|| now)
+        .await
+        .unwrap();
+}
+
+/// Records every posted message whole, on every platform.
+#[derive(Default)]
+struct MessagePoster {
+    messages: Mutex<Vec<Message>>,
+}
+
+#[async_trait]
+impl Poster for MessagePoster {
+    async fn post(&self, _: &Destination, _: &str, message: &Message) {
+        self.messages.lock().unwrap().push(message.clone());
+    }
 }

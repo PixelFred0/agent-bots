@@ -15,12 +15,12 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
-use crate::executors::claude::config::{ClaudeConfig, PermissionMode};
+use crate::executors::claude::config::ClaudeConfig;
 use crate::executors::t3::config::T3Config;
 use crate::github::{MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
 
-pub(crate) use self::checks::check_branch;
 use self::checks::check_state_path;
+pub(crate) use self::checks::{ReadOnlyReason, check_branch};
 pub use self::destination::{Destination, DestinationFields, destination, valid_cookout_channel};
 use self::locate::{Locator, toml_error};
 pub use crate::events::github::config::GithubConfig;
@@ -272,32 +272,12 @@ impl Config {
                     check_branch(branch, &here("branches"))?;
                 }
             }
-            let what = here("");
-            let target = destination(&what, watch.destination_fields())?;
-            config.check_target(&what, &target)?;
-            let Destination::Discord(channel_id) = target else {
-                config.check_events_route(&what, &target)?;
-                continue;
-            };
-            // A registered channel is checked when it is resolved.
-            let Some(route) = config.discord.route(channel_id) else {
-                continue;
-            };
-            if route.executor != ExecutorKind::Claude {
-                bail!(
-                    "{}: that channel must use the `claude` executor with \
-                     `executors.claude.permission_mode = \"plan\"`, because issue text and CI \
-                     logs come from strangers and run unattended",
-                    here("channel_id")
-                );
-            }
-            if config.executors.claude.permission_mode != PermissionMode::Plan {
-                bail!(
-                    "{}: GitHub event runs require `plan`, because issue text and CI logs come \
-                     from strangers and run unattended, and plan mode is the only read-only setting",
-                    at.at("executors.claude", None, "permission_mode")
-                );
-            }
+            config.check_watch_target(
+                &at,
+                &here,
+                watch.destination_fields(),
+                &crate::github::READ_ONLY,
+            )?;
         }
 
         config.validate_sentry(&at)?;
