@@ -14,7 +14,6 @@ use std::time::Instant;
 
 use anyhow::Context;
 use async_trait::async_trait;
-use serenity::all::Http;
 use tokio::sync::watch;
 
 use crate::config::{
@@ -24,7 +23,7 @@ use crate::config::{
 use crate::conversation::{ConversationLocks, Platform, Route, project_name};
 use crate::cookout::board::{Board, conversation_key};
 use crate::cookout::text as cookout_text;
-use crate::discord;
+use crate::discord::{self, Http};
 use crate::executor::{Executor, Executors, Job, Progress, RunOutput};
 use crate::register;
 use crate::slack::{self, SlackApi};
