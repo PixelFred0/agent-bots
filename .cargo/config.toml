@@ -1,0 +1,14 @@
+# Compile options for the SQLite that rusqlite bundles (libsqlite3-sys reads
+# LIBSQLITE3_FLAGS in its build script and adds these after its own flags).
+# agent-bots uses plain tables, indexes, upserts, unixepoch() and PRAGMA
+# user_version; it uses no full-text search, R-tree, JSON functions, dbstat,
+# soundex, column metadata, sqlite_stat4 or loadable extensions, so they are
+# left out to keep the binary small. Remove a -U/OMIT here before using one.
+[env]
+LIBSQLITE3_FLAGS = """\
+  -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 \
+  -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 \
+  -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_JSON1 \
+  -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION \
+  -DSQLITE_OMIT_JSON -DSQLITE_OMIT_DEPRECATED -DSQLITE_OMIT_SHARED_CACHE\
+  """
