@@ -4,7 +4,6 @@
 
 mod core;
 mod executors;
-mod followup;
 mod github;
 mod platforms;
 mod posthog;
@@ -16,9 +15,8 @@ mod test_support;
 // Old paths for modules that moved into core/, executors/ and platforms/,
 // so `crate::store::...`, `crate::discord::...` and the like still resolve.
 // The last slice of stage 2 removes these.
-use crate::core::poll;
 use crate::core::proactive as source;
-use crate::core::{config, conversation, http, store};
+use crate::core::{config, conversation, followup, http, poll, store};
 use crate::executors as executor;
 use crate::platforms::discord::{self, register};
 use crate::platforms::{cookout, slack};

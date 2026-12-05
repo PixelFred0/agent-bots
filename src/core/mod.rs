@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod conversation;
+pub mod followup;
 pub mod http;
 pub mod poll;
 pub mod proactive;
