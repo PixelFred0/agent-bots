@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use serde::Deserialize;
 
-use super::locate::Locator;
-use super::{ConversationMode, ExecutorKind, check_branch, default_true, expand_home};
+use crate::core::config::locate::Locator;
+use crate::core::config::{
+    ConversationMode, ExecutorKind, check_branch, default_true, expand_home,
+};
 
 /// `[slack]`. The tokens come from `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN`.
 #[derive(Debug, Clone, Deserialize)]
@@ -70,7 +72,7 @@ pub(crate) fn valid_slack_id(id: &str, first: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-pub(super) fn validate_slack(slack: &mut SlackConfig, at: &Locator) -> anyhow::Result<()> {
+pub(crate) fn validate_slack(slack: &mut SlackConfig, at: &Locator) -> anyhow::Result<()> {
     if !slack
         .allowed_user_ids
         .iter()

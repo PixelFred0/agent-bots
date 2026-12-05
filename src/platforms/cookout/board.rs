@@ -9,9 +9,7 @@
 //! not wake the identities named there. Agents therefore cannot mention one
 //! another through the bot.
 
-use super::client::{
-    Client, Error as ClientError, IdentityKind, MessageId, NewMessage, PostOutcome,
-};
+use super::api::{Client, Error as ClientError, IdentityKind, MessageId, NewMessage, PostOutcome};
 use super::text;
 use crate::config::CookoutConfig;
 

@@ -277,12 +277,8 @@ pub fn format_proactive_cookout(
                 "" => "(the agent gave no answer)".to_string(),
                 reply => cookout_text::defuse_mentions(reply),
             };
-            let footer = crate::cookout::source::render_footer(
-                executor,
-                &project_name(project),
-                elapsed,
-                progress,
-            );
+            let footer =
+                crate::cookout::render_footer(executor, &project_name(project), elapsed, progress);
             cookout_text::split(&format!("{}\n{body}", header.cookout()), Some(&footer))
         }
         Err(err) => cookout_text::split(
@@ -706,7 +702,7 @@ impl ProactiveRunner {
     async fn save_cookout_thread(
         &self,
         agent: &str,
-        thread: crate::cookout::client::MessageId,
+        thread: crate::cookout::api::MessageId,
         message: &Message,
         label: &str,
     ) {

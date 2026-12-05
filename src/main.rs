@@ -2,7 +2,6 @@
 //! comes due; a coding agent (T3 Code or Claude Code) works on the task in the
 //! mapped project, and the answer is posted in Discord (or Slack).
 
-mod cookout;
 mod core;
 mod executors;
 mod followup;
@@ -12,7 +11,6 @@ mod poll;
 mod posthog;
 mod schedule;
 mod sentry;
-mod slack;
 mod source;
 #[cfg(test)]
 mod test_support;
@@ -23,6 +21,7 @@ mod test_support;
 use crate::core::{config, conversation, http, store};
 use crate::executors as executor;
 use crate::platforms::discord::{self, register};
+use crate::platforms::{cookout, slack};
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +31,7 @@ use anyhow::Context;
 use tokio::task::JoinSet;
 
 use crate::config::Config;
-use crate::cookout::source::CookoutSource;
+use crate::cookout::CookoutSource;
 use crate::discord::DiscordSource;
 use crate::github::GithubSource;
 use crate::posthog::PosthogSource;
@@ -156,7 +155,7 @@ async fn main() -> anyhow::Result<()> {
     let cookout_keys = config
         .cookout
         .as_ref()
-        .map(|cookout| cookout::source::keys_from_env(cookout, |var| std::env::var(var).ok()))
+        .map(|cookout| cookout::keys_from_env(cookout, |var| std::env::var(var).ok()))
         .transpose()?;
     // Without a [discord] table the bot runs only its other sources.
     let token = if config.discord_configured {

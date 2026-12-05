@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use serde::Deserialize;
 
-use super::locate::Locator;
-use super::{ConversationMode, ExecutorKind, check_branch, expand_home};
+use crate::core::config::locate::Locator;
+use crate::core::config::{ConversationMode, ExecutorKind, check_branch, expand_home};
 
 /// `[cookout]`: one board, and one agent on it per project. Each agent's key
 /// comes from the environment variable its `key_env` names.
@@ -83,7 +83,7 @@ fn valid_cookout_name(name: &str, agent: bool) -> bool {
     }
 }
 
-pub(super) fn validate_cookout(
+pub(crate) fn validate_cookout(
     cookout: &mut CookoutConfig,
     at: &Locator,
     env: &dyn Fn(&str) -> Option<String>,
