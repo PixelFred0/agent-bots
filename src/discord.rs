@@ -6,17 +6,20 @@
 //! later while unknown). Proactive posts (check-ins, watches, follow-ups) go
 //! through [`post`], which opens a new post when the target is a forum.
 
+// The Discord client's own parts, flat files beside this one, declared here
+// so the crate root does not change.
+#[path = "discord_gateway.rs"]
+pub mod gateway;
+#[path = "discord_model.rs"]
+pub mod model;
+#[path = "discord_rest.rs"]
+pub mod rest;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use serenity::Client;
-use serenity::all::{
-    ChannelId, ChannelType, Context as Ctx, CreateAllowedMentions, CreateForumPost, CreateMessage,
-    EditMessage, EventHandler, GatewayIntents, Http, Message, MessageFlags, MessageReferenceKind,
-    MessageType, Ready, UserId,
-};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
@@ -33,6 +36,12 @@ use crate::followup;
 use crate::register::{self, Facts, Outcome, Unregister};
 use crate::source::Source;
 use crate::store::{Conversation, Store, valid_reference};
+use gateway::{Event, Fatal, Gateway};
+use model::{
+    ChannelType, GatewayIntents, GuildChannel, Message, MessageFlags, MessageReferenceKind,
+    MessageType, Ready,
+};
+pub use rest::Http;
 
 /// Discord rejects messages longer than this many characters.
 pub const MESSAGE_LIMIT: usize = 2000;
@@ -111,7 +120,7 @@ fn kind_dependent(config: &DiscordConfig) -> Vec<u64> {
 }
 
 /// How long one channel lookup may take, and all of them together, before
-/// the gateway connects. Serenity's own client has no timeout.
+/// the gateway connects, on top of the REST client's own timeout.
 const KIND_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 const KIND_LOOKUPS_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -148,21 +157,18 @@ pub trait DiscordRest: Send + Sync {
 impl DiscordRest for Http {
     async fn channel(&self, id: u64) -> anyhow::Result<ChannelInfo> {
         let channel = self
-            .get_channel(ChannelId::new(id))
+            .get_channel(id)
             .await?
             .guild()
             .ok_or_else(|| anyhow::anyhow!("not a guild channel"))?;
         Ok(ChannelInfo {
             kind: channel.kind,
-            parent: channel.parent_id.map(|id| id.get()),
+            parent: channel.parent_id,
         })
     }
 
     async fn send(&self, channel: u64, text: String) -> anyhow::Result<()> {
-        let message = CreateMessage::new()
-            .content(text)
-            .allowed_mentions(CreateAllowedMentions::new());
-        ChannelId::new(channel).send_message(self, message).await?;
+        self.send_message(channel, &text, None).await?;
         Ok(())
     }
 
@@ -172,13 +178,8 @@ impl DiscordRest for Http {
         title: String,
         text: String,
     ) -> anyhow::Result<u64> {
-        let message = CreateMessage::new()
-            .content(text)
-            .allowed_mentions(CreateAllowedMentions::new());
-        let post = ChannelId::new(forum)
-            .create_forum_post(self, CreateForumPost::new(title, message))
-            .await?;
-        Ok(post.id.get())
+        let post = self.create_forum_post(forum, &title, &text).await?;
+        Ok(post.id)
     }
 }
 
@@ -333,7 +334,6 @@ async fn retry_kinds(
 /// announcement channel (`IS_CROSSPOST`), a webhook's or an application's
 /// message, an interaction's response, and a forwarded message (a forward
 /// reference or message snapshots).
-#[allow(deprecated)] // `interaction` is still sent on older messages.
 pub fn not_typed_here(msg: &Message) -> bool {
     msg.flags
         .is_some_and(|flags| flags.contains(MessageFlags::IS_CROSSPOST))
@@ -345,7 +345,10 @@ pub fn not_typed_here(msg: &Message) -> bool {
             .message_reference
             .as_ref()
             .is_some_and(|reference| reference.kind == MessageReferenceKind::Forward)
-        || !msg.message_snapshots.is_empty()
+        || msg
+            .message_snapshots
+            .as_ref()
+            .is_some_and(|snapshots| !snapshots.is_empty())
 }
 
 /// Only ordinary messages and replies can be tasks: joins, pins,
@@ -385,13 +388,12 @@ pub fn effective_registrations(
 pub const INTENT_REFUSED: &str = "discord: Discord refused the connection because the Message Content intent is not enabled for this application, which a forum channel or `require_mention = false` needs. Turn it on in the Discord Developer Portal: your application, Bot, Privileged Gateway Intents, Message Content Intent. Then restart agent-bots. Discord stays off until then; everything else keeps running.";
 
 /// What to do when the gateway client stops: a refused privileged intent
-/// keeps the source parked (logged once, no retry) so the rest of the
-/// daemon runs on; anything else stops the source as before.
-pub async fn after_client_stopped(result: serenity::Result<()>) -> anyhow::Result<()> {
+/// (close code 4014) keeps the source parked (logged once, no retry) so the
+/// rest of the daemon runs on; anything else (an invalid token, close code
+/// 4004; the other fatal close codes) stops the source as before.
+pub async fn after_client_stopped(result: Result<(), Fatal>) -> anyhow::Result<()> {
     match result {
-        Err(serenity::Error::Gateway(
-            serenity::gateway::GatewayError::DisallowedGatewayIntents,
-        )) => {
+        Err(Fatal::DisallowedIntents) => {
             eprintln!("{INTENT_REFUSED}");
             std::future::pending::<()>().await;
             Ok(())
@@ -461,8 +463,9 @@ impl Source for DiscordSource {
             .iter()
             .flat_map(|routes| routes.values().map(|route| route.resolved_needs_mention()))
             .collect();
+        let http = Arc::new(Http::new(&self.token));
         let kinds = fetch_kinds(
-            &Http::new(&self.token),
+            http.as_ref(),
             &kind_dependent(&self.config.discord),
             KIND_LOOKUP_TIMEOUT,
             KIND_LOOKUPS_TIMEOUT,
@@ -471,7 +474,8 @@ impl Source for DiscordSource {
         .await;
         let forums = configured_forums(&self.config.discord, &kinds.known);
         let intents = intents(&self.config.discord, &forums, &stored);
-        let handler = Handler {
+        let handler = Arc::new(Handler {
+            http: http.clone(),
             registered: Mutex::new(loaded),
             kinds: Arc::new(KindState {
                 forums: Mutex::new(forums),
@@ -486,19 +490,20 @@ impl Source for DiscordSource {
             conversations: self.locks,
             batches: Batches::default(),
             parents: Mutex::new(HashMap::new()),
-        };
-        let mut client = Client::builder(&self.token, intents)
-            .event_handler(handler)
-            .await?;
-        after_client_stopped(client.start().await).await
+        });
+        let gateway = Gateway::new(&self.token, intents, http);
+        let on_event = move |event: Event| handler.clone().dispatch(event);
+        after_client_stopped(gateway.run(&on_event).await).await
     }
 }
 
 struct Handler {
+    /// Discord's REST API, for replies, status edits and lookups.
+    http: Arc<Http>,
     config: Arc<Config>,
     executors: Arc<Executors>,
     store: Arc<Store>,
-    bot_id: OnceLock<UserId>,
+    bot_id: OnceLock<u64>,
     conversations: Arc<ConversationLocks>,
     /// The batches waiting under mention-free routes.
     batches: Batches<TurnItem<Message>, Message>,
@@ -555,8 +560,8 @@ impl Handler {
     /// The route for a message (a configured or registered channel, or the
     /// parent of a thread), and for a guild text channel or the forum of a
     /// post without a route what auto-registration needs.
-    async fn lookup(&self, ctx: &Ctx, msg: &Message) -> Lookup {
-        let channel = msg.channel_id.get();
+    async fn lookup(&self, msg: &Message) -> Lookup {
+        let channel = msg.channel_id;
         let registered = self.registered().await;
         let is_routed =
             |id: u64| self.config.discord.route(id).is_some() || registered.contains_key(&id);
@@ -569,14 +574,14 @@ impl Handler {
         } else if let Some(parent) = cached {
             parent
         } else {
-            // Served from the gateway cache (GUILDS intent), else one HTTP lookup.
-            let Ok(found) = msg.channel_id.to_channel(ctx).await else {
+            // One HTTP lookup; no gateway cache is kept.
+            let Ok(found) = self.http.get_channel(channel).await else {
                 return Lookup::default();
             };
             let found = found.guild();
             let is_thread = found.as_ref().is_some_and(|c| is_thread(c.kind));
             if is_thread {
-                let parent = found.as_ref().and_then(|c| c.parent_id).map(|id| id.get());
+                let parent = found.as_ref().and_then(|c| c.parent_id);
                 self.parents.lock().unwrap().insert(channel, parent);
                 parent
             } else {
@@ -590,7 +595,7 @@ impl Handler {
         // A post in a forum without a route: the forum may register itself.
         // Not cached: a channel's name or category can change.
         if let Some(forum) = parent.filter(|&id| !is_routed(id))
-            && let Ok(found) = ChannelId::new(forum).to_channel(ctx).await
+            && let Ok(found) = self.http.get_channel(forum).await
         {
             unrouted = found
                 .guild()
@@ -675,7 +680,7 @@ impl Handler {
 
     /// A channel without a route: maybe register it, maybe ask. Returns the
     /// route when the message should run as the first one of the channel.
-    async fn unrouted(&self, ctx: &Ctx, msg: &Message, facts: Facts) -> Option<ChannelRoute> {
+    async fn unrouted(&self, msg: &Message, facts: Facts) -> Option<ChannelRoute> {
         if !self.store.is_open() {
             // Auto-registration is off until the store opens (logged once).
             return None;
@@ -693,7 +698,7 @@ impl Handler {
         match outcome {
             Ok(Outcome::Ignore) => None,
             Ok(Outcome::Say(text)) => {
-                reply(ctx, msg, &text).await;
+                reply(&self.http, msg, &text).await;
                 None
             }
             Ok(Outcome::Registered { route, say }) => {
@@ -707,7 +712,7 @@ impl Handler {
                 self.update_registered(|registered| {
                     registered.insert(route.channel_id, route);
                 });
-                reply(ctx, msg, &say).await;
+                reply(&self.http, msg, &say).await;
                 None
             }
             Ok(Outcome::Start { route, say }) => {
@@ -722,7 +727,7 @@ impl Handler {
                 self.update_registered(|registered| {
                     registered.insert(added.channel_id, added);
                 });
-                reply(ctx, msg, &say).await;
+                reply(&self.http, msg, &say).await;
                 Some(route)
             }
             Err(err) => {
@@ -731,7 +736,7 @@ impl Handler {
                     msg.channel_id
                 );
                 reply(
-                    ctx,
+                    &self.http,
                     msg,
                     "Could not register this channel; see the bot's log.",
                 )
@@ -741,7 +746,7 @@ impl Handler {
         }
     }
 
-    async fn unregister(&self, ctx: &Ctx, msg: &Message, route_channel: u64) {
+    async fn unregister(&self, msg: &Message, route_channel: u64) {
         let text = match register::unregister(&self.config.discord, route_channel) {
             Unregister::InConfig => {
                 "This channel is set in the config file; remove its `[[discord.channels]]` block there.".to_string()
@@ -764,7 +769,7 @@ impl Handler {
                 }
             }
         };
-        reply(ctx, msg, &text).await;
+        reply(&self.http, msg, &text).await;
     }
 }
 
@@ -778,27 +783,40 @@ pub(crate) fn job_for(
     conversation::job_for(config, route, task, continuation, Platform::Discord)
 }
 
-#[async_trait]
-impl EventHandler for Handler {
-    async fn ready(&self, ctx: Ctx, ready: Ready) {
-        let _ = self.bot_id.set(ready.user.id);
+impl Handler {
+    /// Handles one gateway event on its own task, so a long run never
+    /// holds up the next message. The bot's id is set
+    /// before that, so no message is read before it is known.
+    fn dispatch(self: Arc<Self>, event: Event) {
+        match event {
+            Event::Ready(ready) => {
+                let _ = self.bot_id.set(ready.user.id);
+                tokio::spawn(async move { self.ready(ready).await });
+            }
+            Event::Message(msg) => {
+                tokio::spawn(async move { self.message(msg).await });
+            }
+        }
+    }
+
+    async fn ready(&self, ready: Ready) {
         self.retrying.call_once(|| {
             let (http, kinds, mention_free) =
-                (ctx.http.clone(), self.kinds.clone(), self.mention_free);
+                (self.http.clone(), self.kinds.clone(), self.mention_free);
             tokio::spawn(async move {
                 retry_kinds(http.as_ref(), &kinds, mention_free, KIND_RETRY_EVERY).await;
             });
         });
         eprintln!(
             "discord: connected as {} ({}), watching {} configured and {} registered channel(s)",
-            ready.user.name,
+            ready.user.username,
             ready.user.id,
             self.config.discord.channels.len(),
             self.registered().await.len()
         );
     }
 
-    async fn message(&self, ctx: Ctx, msg: Message) {
+    async fn message(&self, msg: Message) {
         let Some(bot_id) = self.bot_id.get().copied() else {
             return;
         };
@@ -811,11 +829,11 @@ impl EventHandler for Handler {
             self.config
                 .discord
                 .allowed_user_ids
-                .contains(&msg.author.id.get()),
+                .contains(&msg.author.id),
             msg.author.bot,
             is_ordinary(msg.kind),
             mentions_bot,
-            &strip_mention(&msg.content, bot_id.get()),
+            &strip_mention(&msg.content, bot_id),
         );
         // Dropped here without a trace: the text is never logged or kept.
         if conversation::intake(incoming, Some(false)).is_err() {
@@ -827,7 +845,7 @@ impl EventHandler for Handler {
         // The route is looked up before the lock: a plain message counts
         // only under a mention-free route, and nothing (not even "not
         // queued") is posted in a channel without one.
-        let found = self.lookup(&ctx, &msg).await;
+        let found = self.lookup(&msg).await;
         let forums = self.kinds.forums();
         let routes = Routes {
             config: &self.config.discord,
@@ -848,8 +866,8 @@ impl EventHandler for Handler {
             return;
         }
         let early_route = route_for(&routes, sent);
-        let channel = msg.channel_id.get();
-        let task = strip_mention(&msg.content, bot_id.get());
+        let channel = msg.channel_id;
+        let task = strip_mention(&msg.content, bot_id);
         let Some(Turn {
             guard: _guard,
             msg,
@@ -857,7 +875,7 @@ impl EventHandler for Handler {
             mentions_bot,
             single,
         }) = self
-            .take_turn(&ctx, msg, task, mentions_bot, early_route.as_ref())
+            .take_turn(msg, task, mentions_bot, early_route.as_ref())
             .await
         else {
             return;
@@ -870,7 +888,7 @@ impl EventHandler for Handler {
             registered,
             parent,
             unrouted,
-        } = self.lookup(&ctx, &msg).await;
+        } = self.lookup(&msg).await;
         let forums = self.kinds.forums();
         let routes = Routes {
             config: &self.config.discord,
@@ -881,7 +899,7 @@ impl EventHandler for Handler {
         let route = match routed {
             Some(route) => {
                 if conversation::is_unregister_for(&task, mentions_bot) {
-                    self.unregister(&ctx, &msg, route.channel_id).await;
+                    self.unregister(&msg, route.channel_id).await;
                     return;
                 }
                 route
@@ -901,7 +919,7 @@ impl EventHandler for Handler {
                     mentions_bot,
                     text: task.clone(),
                 };
-                let Some(route) = self.unrouted(&ctx, &msg, facts).await else {
+                let Some(route) = self.unrouted(&msg, facts).await else {
                     return;
                 };
                 route
@@ -918,7 +936,12 @@ impl EventHandler for Handler {
             .await
             .unwrap_or(false);
             if !inside {
-                reply(&ctx, &msg, &format!("Not started: {}.", register::GONE)).await;
+                reply(
+                    &self.http,
+                    &msg,
+                    &format!("Not started: {}.", register::GONE),
+                )
+                .await;
                 return;
             }
         }
@@ -926,8 +949,8 @@ impl EventHandler for Handler {
             Some(parent) if parent.author.id == bot_id && !is_reset_for(&task, mentions_bot) => {
                 let content = if parent.content.is_empty() {
                     // The gateway may leave the quoted message's content out.
-                    msg.channel_id
-                        .message(&ctx.http, parent.id)
+                    self.http
+                        .get_message(msg.channel_id, parent.id)
                         .await
                         .map(|m| m.content)
                         .unwrap_or_default()
@@ -946,19 +969,19 @@ impl EventHandler for Handler {
                         match checked {
                             Ok(Ok(run)) => Some(run),
                             Ok(Err(reason)) => {
-                                reply(&ctx, &msg, reason).await;
+                                reply(&self.http, &msg, reason).await;
                                 return;
                             }
                             Err(err) => {
                                 eprintln!("discord: could not check a replied-to run: {err:#}");
-                                reply(&ctx, &msg, "Cannot check that run; see the bot's log. Send @bot new <task> to start fresh.").await;
+                                reply(&self.http, &msg, "Cannot check that run; see the bot's log. Send @bot new <task> to start fresh.").await;
                                 return;
                             }
                         }
                     }
                     Ok(None) => None,
                     Err(reason) => {
-                        reply(&ctx, &msg, reason).await;
+                        reply(&self.http, &msg, reason).await;
                         return;
                     }
                 }
@@ -995,7 +1018,7 @@ impl EventHandler for Handler {
             Ok(stored) => stored,
             Err(err) => {
                 reply(
-                    &ctx,
+                    &self.http,
                     &msg,
                     &format!("Cannot read conversation: {err}. Send @bot new <task>."),
                 )
@@ -1021,11 +1044,11 @@ impl EventHandler for Handler {
                     Ok(_) => "Conversation forgotten. Mention me with a task to start a new run.",
                     Err(_) => conversation::FORGOTTEN_NOT_SAVED,
                 };
-                reply(&ctx, &msg, text).await;
+                reply(&self.http, &msg, text).await;
                 return;
             }
             Decision::Refuse(reason) => {
-                reply(&ctx, &msg, reason).await;
+                reply(&self.http, &msg, reason).await;
                 return;
             }
         };
@@ -1045,7 +1068,12 @@ impl EventHandler for Handler {
         let kind = route.executor;
 
         let Some(executor) = self.executors.get(&kind).cloned() else {
-            reply(&ctx, &msg, &format!("No `{}` executor is available.", kind)).await;
+            reply(
+                &self.http,
+                &msg,
+                &format!("No `{}` executor is available.", kind),
+            )
+            .await;
             return;
         };
 
@@ -1098,9 +1126,9 @@ impl EventHandler for Handler {
         };
 
         let mut shown = status_line(&Progress::default(), None);
-        let status = send_one(&ctx, &msg, &shown).await;
+        let status = send_one(&self.http, &msg, &shown).await;
         let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
-        let _typing = msg.channel_id.start_typing(&ctx.http);
+        let _typing = self.http.start_typing(msg.channel_id);
 
         let run = executor.run(&job, &progress_tx);
         tokio::pin!(run);
@@ -1127,7 +1155,7 @@ impl EventHandler for Handler {
                 _ = tick.tick() => {
                     let text = status_line(&progress_rx.borrow(), None);
                     if text != shown {
-                        edit(&ctx, status.as_ref(), &text).await;
+                        edit(&self.http, status.as_ref(), &text).await;
                         shown = text;
                     }
                 }
@@ -1136,11 +1164,11 @@ impl EventHandler for Handler {
         let progress = progress_rx.borrow().clone();
         let elapsed = started.elapsed();
         if let Some(sent) = status.as_ref()
-            && let Err(err) = sent.delete(&ctx.http).await
+            && let Err(err) = self.http.delete_message(sent.channel_id, sent.id).await
         {
             eprintln!("discord: could not delete status: {err}");
             edit(
-                &ctx,
+                &self.http,
                 Some(sent),
                 &status_line(&progress, Some(result.is_ok())),
             )
@@ -1226,7 +1254,7 @@ impl EventHandler for Handler {
         );
         // New replies notify; the last chunk owns the trusted continuation footer.
         for chunk in split_with_footer(&answer, &footer, MESSAGE_LIMIT) {
-            send_one(&ctx, &msg, &chunk).await;
+            send_one(&self.http, &msg, &chunk).await;
         }
     }
 }
@@ -1238,7 +1266,6 @@ impl Handler {
     /// message.
     async fn take_turn(
         &self,
-        ctx: &Ctx,
         msg: Message,
         task: String,
         mentions_bot: bool,
@@ -1246,11 +1273,11 @@ impl Handler {
     ) -> Option<Turn<Message>> {
         // Unbatched, the lock serializes registering a channel too, not
         // only its runs.
-        let channel = msg.channel_id.get();
+        let channel = msg.channel_id;
         conversation::take_turn(
             &self.conversations,
             &self.batches,
-            &DiscordNotes(ctx),
+            &DiscordNotes(&self.http),
             &channel.to_string(),
             TurnItem {
                 msg,
@@ -1265,7 +1292,7 @@ impl Handler {
 }
 
 /// Discord's notes for [`conversation::take_turn`].
-struct DiscordNotes<'a>(&'a Ctx);
+struct DiscordNotes<'a>(&'a Http);
 
 #[async_trait]
 impl TurnNotes for DiscordNotes<'_> {
@@ -1300,32 +1327,19 @@ fn queue_full_reply(route: Option<&ChannelRoute>) -> Option<&'static str> {
 }
 
 /// Removes a queued note once its run starts.
-async fn remove_note(ctx: &Ctx, note: &Message) {
+async fn remove_note(http: &Http, note: &Message) {
     conversation::remove_queued_note(
         Platform::Discord,
-        async { note.delete(&ctx.http).await.map_err(anyhow::Error::from) },
-        || async {
-            let builder = EditMessage::new()
-                .content(conversation::QUEUED_NOTE_STARTED)
-                .allowed_mentions(CreateAllowedMentions::new());
-            note.channel_id
-                .edit_message(&ctx.http, note.id, builder)
-                .await
-                .map(|_| ())
-                .map_err(anyhow::Error::from)
-        },
+        http.delete_message(note.channel_id, note.id),
+        || http.edit_message(note.channel_id, note.id, conversation::QUEUED_NOTE_STARTED),
     )
     .await;
 }
 
 /// Sends one reply (cut to the length limit) and returns it, for later edits.
-async fn send_one(ctx: &Ctx, msg: &Message, text: &str) -> Option<Message> {
+async fn send_one(http: &Http, msg: &Message, text: &str) -> Option<Message> {
     let text: String = text.chars().take(MESSAGE_LIMIT).collect();
-    let message = CreateMessage::new()
-        .content(text)
-        .reference_message(msg)
-        .allowed_mentions(CreateAllowedMentions::new());
-    match msg.channel_id.send_message(&ctx.http, message).await {
+    match http.send_message(msg.channel_id, &text, Some(msg)).await {
         Ok(sent) => Some(sent),
         Err(err) => {
             eprintln!("discord: could not send reply in {}: {err}", msg.channel_id);
@@ -1335,17 +1349,10 @@ async fn send_one(ctx: &Ctx, msg: &Message, text: &str) -> Option<Message> {
 }
 
 /// Replaces the content of a message the bot sent. Failures are logged, not fatal.
-async fn edit(ctx: &Ctx, sent: Option<&Message>, text: &str) {
+async fn edit(http: &Http, sent: Option<&Message>, text: &str) {
     let Some(sent) = sent else { return };
     let text: String = text.chars().take(MESSAGE_LIMIT).collect();
-    let builder = EditMessage::new()
-        .content(text)
-        .allowed_mentions(CreateAllowedMentions::new());
-    if let Err(err) = sent
-        .channel_id
-        .edit_message(&ctx.http, sent.id, builder)
-        .await
-    {
+    if let Err(err) = http.edit_message(sent.channel_id, sent.id, &text).await {
         eprintln!(
             "discord: could not update status in {}: {err}",
             sent.channel_id
@@ -1354,8 +1361,8 @@ async fn edit(ctx: &Ctx, sent: Option<&Message>, text: &str) {
 }
 
 /// Posts `text` as replies to `msg`. Failures are logged, not fatal.
-async fn reply(ctx: &Ctx, msg: &Message, text: &str) {
-    if let Err(err) = send_split(&ctx.http, msg.channel_id, Some(msg), text).await {
+async fn reply(http: &Http, msg: &Message, text: &str) {
+    if let Err(err) = send_split(http, msg.channel_id, Some(msg), text).await {
         eprintln!(
             "discord: could not send reply in {}: {err:#}",
             msg.channel_id
@@ -1461,18 +1468,12 @@ async fn post_with_timeout(
 /// agent output cannot mention @everyone or users.
 async fn send_split(
     http: &Http,
-    channel_id: ChannelId,
+    channel_id: u64,
     in_reply_to: Option<&Message>,
     text: &str,
 ) -> anyhow::Result<()> {
     for chunk in split_message(text, MESSAGE_LIMIT) {
-        let mut message = CreateMessage::new()
-            .content(chunk)
-            .allowed_mentions(CreateAllowedMentions::new());
-        if let Some(msg) = in_reply_to {
-            message = message.reference_message(msg);
-        }
-        channel_id.send_message(http, message).await?;
+        http.send_message(channel_id, &chunk, in_reply_to).await?;
     }
     Ok(())
 }
@@ -1497,12 +1498,12 @@ struct Unrouted {
 }
 
 impl Unrouted {
-    fn of(channel: &serenity::all::GuildChannel) -> Self {
+    fn of(channel: &GuildChannel) -> Self {
         Self {
-            channel_id: channel.id.get(),
+            channel_id: channel.id,
             name: channel.name.clone(),
-            guild_id: channel.guild_id.get(),
-            category_id: channel.parent_id.map(|id| id.get()),
+            guild_id: channel.guild_id,
+            category_id: channel.parent_id,
             kind: if channel.kind == ChannelType::Forum {
                 ChannelKind::Forum
             } else {
@@ -1559,9 +1560,9 @@ pub struct Sent {
 impl Sent {
     fn of(msg: &Message, mentions_bot: bool, parent_id: Option<u64>) -> Self {
         Self {
-            author_id: msg.author.id.get(),
+            author_id: msg.author.id,
             author_is_bot: msg.author.bot,
-            channel_id: msg.channel_id.get(),
+            channel_id: msg.channel_id,
             parent_id,
             mentions_bot,
         }
@@ -2832,9 +2833,7 @@ mod tests {
         // Refused: logged once, then the source never returns, so the other
         // sources (Slack, schedules, event sources) keep the daemon running
         // and nothing reconnects.
-        let refused = after_client_stopped(Err(serenity::Error::Gateway(
-            serenity::gateway::GatewayError::DisallowedGatewayIntents,
-        )));
+        let refused = after_client_stopped(Err(Fatal::DisallowedIntents));
         let other = tokio::spawn(async { "other source still running" });
         tokio::select! {
             _ = refused => panic!("the Discord source returned"),
@@ -2845,11 +2844,9 @@ mod tests {
         assert!(INTENT_REFUSED.contains("require_mention = false"));
         // Anything else stops the source as before; a clean stop is Ok.
         assert!(
-            after_client_stopped(Err(serenity::Error::Gateway(
-                serenity::gateway::GatewayError::InvalidAuthentication,
-            )))
-            .await
-            .is_err()
+            after_client_stopped(Err(Fatal::InvalidToken))
+                .await
+                .is_err()
         );
         assert!(after_client_stopped(Ok(())).await.is_ok());
     }
