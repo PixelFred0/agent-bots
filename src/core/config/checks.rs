@@ -39,7 +39,7 @@ impl Config {
     /// must be under `discord.channels`, unless `[discord.auto_register]` is
     /// set: then it may be a channel that registers itself, resolved when the
     /// daemon runs (issue #17). A Slack channel must be under `slack.channels`.
-    pub(super) fn check_target(&self, what: &str, target: &Destination) -> anyhow::Result<()> {
+    pub(crate) fn check_target(&self, what: &str, target: &Destination) -> anyhow::Result<()> {
         match target {
             Destination::Discord(id) => {
                 if self.discord.route(*id).is_none() && self.discord.auto_register.is_none() {
@@ -77,7 +77,7 @@ impl Config {
 
     /// Event runs posting to a Slack channel or as a cookout agent: its
     /// executor must be read-only.
-    pub(super) fn check_events_route(
+    pub(crate) fn check_events_route(
         &self,
         what: &str,
         target: &Destination,

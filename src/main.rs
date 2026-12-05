@@ -8,7 +8,6 @@ mod executors;
 mod platforms;
 mod posthog;
 mod schedule;
-mod sentry;
 #[cfg(test)]
 mod test_support;
 
@@ -18,7 +17,7 @@ mod test_support;
 // The last slice of stage 2 removes these.
 use crate::core::proactive as source;
 use crate::core::{config, conversation, followup, http, poll, store};
-use crate::events::github;
+use crate::events::{github, sentry};
 use crate::executors as executor;
 use crate::platforms::discord::{self, register};
 use crate::platforms::{cookout, slack};
