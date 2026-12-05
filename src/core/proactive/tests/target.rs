@@ -74,7 +74,6 @@ async fn a_registered_channel_is_idle_until_it_registers_and_again_after_it_is_r
         .target_for(&destination, "test", false, &mut presence)
         .await
         .unwrap();
-    assert!(target.registered);
     assert_eq!(target.route.project(), root.join("example-project"));
     assert_eq!(target.route.executor(), ExecutorKind::Claude);
     assert_eq!(presence, Presence::Ready);
@@ -100,7 +99,6 @@ async fn a_config_channel_wins_over_a_registration_with_the_same_id() {
         .await
         .unwrap()
         .unwrap();
-    assert!(!target.registered);
     assert_eq!(target.route.project(), root.join("other"));
     assert_eq!(target.route.executor(), ExecutorKind::Claude);
 

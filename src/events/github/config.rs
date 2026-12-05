@@ -4,7 +4,18 @@
 use anyhow::bail;
 use serde::Deserialize;
 
-use crate::config::Destination;
+use crate::config::{Destination, ReadOnlyReason};
+
+/// Why GitHub's event runs must be read-only, in its config errors.
+pub(crate) const READ_ONLY: ReadOnlyReason = ReadOnlyReason {
+    channel: "that channel must use the `claude` executor with \
+              `executors.claude.permission_mode = \"plan\"`, because issue text and CI logs \
+              come from strangers and run unattended",
+    mode: Some(
+        "GitHub event runs require `plan`, because issue text and CI logs come from strangers \
+         and run unattended, and plan mode is the only read-only setting",
+    ),
+};
 
 /// Default polling interval in seconds.
 pub const DEFAULT_POLL_SECS: u64 = 120;

@@ -6,12 +6,14 @@ mod discord;
 mod github;
 mod locate;
 mod posthog;
+mod read_only;
 mod root;
 mod schedules;
 mod sentry;
 mod slack;
 
 use super::*;
+use crate::executors::claude::config::PermissionMode;
 
 fn repo_dir() -> &'static str {
     env!("CARGO_MANIFEST_DIR")

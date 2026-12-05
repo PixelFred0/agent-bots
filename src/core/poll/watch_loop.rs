@@ -97,8 +97,8 @@ struct WatchCore {
 }
 
 impl WatchCore {
-    /// The target as an event run may use it: missing, or registered with
-    /// an executor that is not read-only, is `None`.
+    /// The target as an event run may use it: missing, or on an executor
+    /// that is not read-only (configured or registered), is `None`.
     async fn target(&mut self, runner: &ProactiveRunner) -> Option<Target> {
         runner
             .target_for(
