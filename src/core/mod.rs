@@ -1,5 +1,6 @@
 //! Pieces every platform and event source shares.
 
+pub mod config;
 pub mod conversation;
 pub mod http;
 pub mod secrets;

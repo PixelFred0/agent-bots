@@ -1,0 +1,323 @@
+//! The TOML config file, parsed and checked once at startup.
+//!
+//! Secrets never live here: the Discord token comes from `DISCORD_TOKEN`, the
+//! Sentry token from `SENTRY_AUTH_TOKEN`.
+
+mod checks;
+mod cookout;
+mod destination;
+mod discord;
+mod locate;
+mod posthog;
+mod sentry;
+mod slack;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use serde::Deserialize;
+
+use crate::executors::claude::config::{ClaudeConfig, PermissionMode};
+use crate::executors::t3::config::T3Config;
+use crate::github::{GithubConfig, MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
+use crate::posthog::PosthogConfig;
+use crate::schedule::Schedule;
+use crate::sentry::SentryConfig;
+
+use self::checks::{check_branch, check_state_path};
+use self::cookout::validate_cookout;
+pub use self::cookout::{CookoutAgent, CookoutConfig};
+pub use self::destination::{Destination, DestinationFields, destination, valid_cookout_channel};
+pub use self::discord::{AutoRegister, ChannelKind, ChannelRoute, DiscordConfig};
+use self::locate::{Locator, toml_error};
+pub(crate) use self::slack::valid_slack_id;
+use self::slack::validate_slack;
+pub use self::slack::{SlackChannel, SlackConfig};
+
+/// Placeholder in `prompt_template` that is replaced by the user's text.
+pub const TASK_PLACEHOLDER: &str = "{task}";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default = "default_state_path")]
+    pub state_path: PathBuf,
+    /// Wrapped around the user's text; must contain `{task}`.
+    pub prompt_template: String,
+    /// Absent means no Discord connection: no gateway, no `DISCORD_TOKEN`.
+    #[serde(default)]
+    pub discord: DiscordConfig,
+    /// Whether the file has a `[discord]` table; set by [`Config::parse`].
+    #[serde(skip)]
+    pub discord_configured: bool,
+    #[serde(default)]
+    pub executors: ExecutorsConfig,
+    /// Check-ins the bot starts by itself.
+    #[serde(default)]
+    pub schedules: Vec<Schedule>,
+    /// GitHub repositories to poll for CI failures and new issues.
+    #[serde(default)]
+    pub github: GithubConfig,
+    /// Sentry projects to poll for new issues.
+    #[serde(default)]
+    pub sentry: SentryConfig,
+    /// PostHog projects to poll for error-tracking issues that became big.
+    #[serde(default)]
+    pub posthog: Option<PosthogConfig>,
+    /// Follow-ups the agent schedules for itself; see `followup.rs`.
+    #[serde(default)]
+    pub follow_ups: crate::followup::FollowUpsConfig,
+    /// Slack over Socket Mode; absent means no Slack connection.
+    #[serde(default)]
+    pub slack: Option<SlackConfig>,
+    /// A cookout board; absent means no cookout connection.
+    #[serde(default)]
+    pub cookout: Option<CookoutConfig>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_state_path() -> PathBuf {
+    "~/Library/Application Support/agent-bots/state.db".into()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationMode {
+    #[default]
+    Continue,
+    Fresh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecutorKind {
+    T3,
+    Claude,
+}
+
+impl std::fmt::Display for ExecutorKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ExecutorKind::T3 => "t3",
+            ExecutorKind::Claude => "claude",
+        })
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutorsConfig {
+    #[serde(default)]
+    pub t3: T3Config,
+    #[serde(default)]
+    pub claude: ClaudeConfig,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading config {}", path.display()))?;
+        Self::parse(&text).with_context(|| format!("in config {}", path.display()))
+    }
+
+    /// Parses and validates. Project paths are expanded and must be existing
+    /// folders. Errors name the table, key and line, never a value.
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        Self::parse_with_env(text, &|var| std::env::var(var).ok())
+    }
+
+    /// [`Config::parse`] with the environment as `env`, which the check of
+    /// each cookout agent's `key_env` reads.
+    pub fn parse_with_env(
+        text: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
+        config.discord_configured =
+            toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key("discord"));
+        let at = Locator::new(text);
+        config.state_path = expand_home(&config.state_path)?;
+        check_state_path(&config.state_path, &at.at("", None, "state_path"))?;
+
+        if !config.prompt_template.contains(TASK_PLACEHOLDER) {
+            bail!(
+                "{} must contain {TASK_PLACEHOLDER}",
+                at.at("", None, "prompt_template")
+            );
+        }
+
+        let mut seen = HashSet::new();
+        for (i, route) in config.discord.channels.iter_mut().enumerate() {
+            let here = |key: &str| at.at("discord.channels", Some(i), key);
+            if !seen.insert(route.channel_id) {
+                bail!("{}: this channel is configured twice", here("channel_id"));
+            }
+            if route.worktree.is_some() && route.executor != ExecutorKind::T3 {
+                bail!(
+                    "{}: `worktree` is only supported by the t3 executor",
+                    here("worktree")
+                );
+            }
+            if let Some(worktree) = &route.worktree {
+                check_branch(worktree, &here("worktree"))?;
+            }
+            route.project = expand_home(&route.project)?;
+            if !route.project.is_dir() {
+                bail!("{}: not a folder", here("project"));
+            }
+        }
+
+        if let Some(auto) = &mut config.discord.auto_register {
+            let here = |key: &str| at.at("discord.auto_register", None, key);
+            if auto.worktree.is_some() && auto.executor != ExecutorKind::T3 {
+                bail!(
+                    "{}: `worktree` is only supported by the t3 executor",
+                    here("worktree")
+                );
+            }
+            if let Some(worktree) = &auto.worktree {
+                check_branch(worktree, &here("worktree"))?;
+            }
+            auto.projects_root = expand_home(&auto.projects_root)?;
+            if !auto.projects_root.is_dir() {
+                bail!("{}: not a folder", here("projects_root"));
+            }
+        }
+
+        if let Some(slack) = &mut config.slack {
+            validate_slack(slack, &at)?;
+        }
+        if let Some(cookout) = &mut config.cookout {
+            validate_cookout(cookout, &at, env)?;
+        }
+
+        let mut names = HashSet::new();
+        for (i, schedule) in config.schedules.iter().enumerate() {
+            let here = |key: &str| at.at("schedules", Some(i), key);
+            if !names.insert(schedule.name.as_str()) {
+                bail!("{}: this name is used twice", here("name"));
+            }
+            config.check_target(&here(""), &schedule.target)?;
+        }
+
+        let t3 = &config.executors.t3;
+        if t3.provider.is_some() && t3.model.is_none() {
+            bail!(
+                "{} needs executors.t3.model",
+                at.at("executors.t3", None, "provider")
+            );
+        }
+        if t3.timeout_secs == 0 {
+            bail!(
+                "{} must be greater than 0",
+                at.at("executors.t3", None, "timeout_secs")
+            );
+        }
+        if config.executors.claude.timeout_secs == 0 {
+            bail!(
+                "{} must be greater than 0",
+                at.at("executors.claude", None, "timeout_secs")
+            );
+        }
+
+        if config.github.command.trim().is_empty() {
+            bail!("{} must not be empty", at.at("github", None, "command"));
+        }
+        let mut repos = HashSet::new();
+        for (i, watch) in config.github.watch.iter().enumerate() {
+            let here = |key: &str| at.at("github.watch", Some(i), key);
+            if validate_repo(&watch.repo).is_err() {
+                bail!(
+                    "{}: not `owner/name` (letters, digits, `_`, `.`, `-`; not starting with `-`)",
+                    here("repo")
+                );
+            }
+            // The repo is the watch's key in the state store.
+            if !repos.insert(watch.repo.as_str()) {
+                bail!(
+                    "{}: this repo is watched twice; merge them into one entry (list all \
+                     branches and events in it)",
+                    here("repo")
+                );
+            }
+            if watch.poll_secs < MIN_POLL_SECS {
+                bail!("{} must be at least {MIN_POLL_SECS}", here("poll_secs"));
+            }
+            if watch.max_runs_per_hour < MIN_MAX_RUNS_PER_HOUR {
+                bail!(
+                    "{} must be at least {MIN_MAX_RUNS_PER_HOUR}",
+                    here("max_runs_per_hour")
+                );
+            }
+            if watch.events.is_empty() {
+                bail!("{} must not be empty", here("events"));
+            }
+            let mut seen_events = HashSet::new();
+            if !watch.events.iter().all(|event| seen_events.insert(*event)) {
+                bail!("{}: an event is listed twice", here("events"));
+            }
+            if let Some(branches) = &watch.branches {
+                if branches.is_empty() {
+                    bail!(
+                        "{} must not be empty (omit it to watch the default branch)",
+                        here("branches")
+                    );
+                }
+                for branch in branches {
+                    check_branch(branch, &here("branches"))?;
+                }
+            }
+            let what = here("");
+            let target = destination(&what, watch.destination_fields())?;
+            config.check_target(&what, &target)?;
+            let Destination::Discord(channel_id) = target else {
+                config.check_events_route(&what, &target)?;
+                continue;
+            };
+            // A registered channel is checked when it is resolved.
+            let Some(route) = config.discord.route(channel_id) else {
+                continue;
+            };
+            if route.executor != ExecutorKind::Claude {
+                bail!(
+                    "{}: that channel must use the `claude` executor with \
+                     `executors.claude.permission_mode = \"plan\"`, because issue text and CI \
+                     logs come from strangers and run unattended",
+                    here("channel_id")
+                );
+            }
+            if config.executors.claude.permission_mode != PermissionMode::Plan {
+                bail!(
+                    "{}: GitHub event runs require `plan`, because issue text and CI logs come \
+                     from strangers and run unattended, and plan mode is the only read-only setting",
+                    at.at("executors.claude", None, "permission_mode")
+                );
+            }
+        }
+
+        config.validate_sentry(&at)?;
+        config.validate_posthog(&at)?;
+
+        Ok(config)
+    }
+
+    pub fn render_prompt(&self, task: &str) -> String {
+        self.prompt_template.replacen(TASK_PLACEHOLDER, task, 1)
+    }
+}
+
+fn expand_home(path: &Path) -> anyhow::Result<PathBuf> {
+    match path.strip_prefix("~") {
+        Ok(rest) => {
+            let home = std::env::var_os("HOME").context("HOME is not set, cannot expand ~")?;
+            Ok(PathBuf::from(home).join(rest))
+        }
+        Err(_) => Ok(path.to_path_buf()),
+    }
+}
