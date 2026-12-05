@@ -3,8 +3,8 @@
 //! mapped project, and the answer is posted in Discord (or Slack).
 
 mod core;
+mod events;
 mod executors;
-mod github;
 mod platforms;
 mod posthog;
 mod schedule;
@@ -12,11 +12,13 @@ mod sentry;
 #[cfg(test)]
 mod test_support;
 
-// Old paths for modules that moved into core/, executors/ and platforms/,
-// so `crate::store::...`, `crate::discord::...` and the like still resolve.
+// Old paths for modules that moved into core/, events/, executors/ and
+// platforms/, so `crate::store::...`, `crate::discord::...` and the like still
+// resolve.
 // The last slice of stage 2 removes these.
 use crate::core::proactive as source;
 use crate::core::{config, conversation, followup, http, poll, store};
+use crate::events::github;
 use crate::executors as executor;
 use crate::platforms::discord::{self, register};
 use crate::platforms::{cookout, slack};

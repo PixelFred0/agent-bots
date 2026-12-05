@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 use crate::executors::claude::config::{ClaudeConfig, PermissionMode};
 use crate::executors::t3::config::T3Config;
-use crate::github::{GithubConfig, MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
+use crate::github::{MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
 use crate::posthog::PosthogConfig;
 use crate::schedule::Schedule;
 use crate::sentry::SentryConfig;
@@ -28,6 +28,7 @@ pub(crate) use self::checks::check_branch;
 use self::checks::check_state_path;
 pub use self::destination::{Destination, DestinationFields, destination, valid_cookout_channel};
 use self::locate::{Locator, toml_error};
+pub use crate::events::github::config::GithubConfig;
 use crate::platforms::cookout::config::validate_cookout;
 pub use crate::platforms::cookout::config::{CookoutAgent, CookoutConfig};
 pub use crate::platforms::discord::config::{
