@@ -1,0 +1,9 @@
+#!/bin/sh
+# Builds the release binary and measures it against the budgets in
+# tools/budgets. Exits non-zero if any budget fails. Runs on loopback only.
+set -eu
+cd "$(dirname "$0")/.."
+cargo build --release --locked --package agent-bots
+cargo build --release --locked --package budgets
+target_dir=${CARGO_TARGET_DIR:-target}
+exec "$target_dir/release/budgets" "$target_dir/release/agent-bots"

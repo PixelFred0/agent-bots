@@ -23,3 +23,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # Builds the release binary and measures it on loopback (tools/budgets).
+      - run: scripts/budgets

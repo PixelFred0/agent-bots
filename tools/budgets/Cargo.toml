@@ -1,0 +1,9 @@
+[package]
+name = "budgets"
+version = "0.0.0"
+edition = "2024"
+description = "Measures agent-bots against its budgets"
+license = "MIT"
+publish = false
+
+[dependencies]
