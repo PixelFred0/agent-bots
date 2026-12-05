@@ -29,8 +29,8 @@ use super::client::{
 };
 use crate::config::{Config, ConversationMode, CookoutAgent, CookoutConfig};
 use crate::conversation::{
-    self, Batches, ConversationLocks, Decision, Notes, Platform, Turn, TurnItem, TurnNotes, clock,
-    decide_message, is_reset_for, project_name,
+    self, Batches, ConversationLocks, Decision, Platform, StatusNotes, Turn, TurnItem, TurnNotes,
+    TurnPolicy, clock, decide_message, is_reset_for, project_name,
 };
 use crate::executor::{Executors, Progress};
 use crate::source::Source;
@@ -114,8 +114,7 @@ impl CookoutSource {
                 client,
                 executors: self.executors.clone(),
                 store: self.store.clone(),
-                locks: self.locks.clone(),
-                batches: Batches::default(),
+                batches: Batches::new(self.locks.clone()),
                 ledger: Mutex::new(Ledger::default()),
             }));
         }
@@ -268,8 +267,8 @@ struct AgentBot {
     client: Client,
     executors: Arc<Executors>,
     store: Arc<Store>,
-    locks: Arc<ConversationLocks>,
-    /// Never filled: cookout runs are unbatched.
+    /// Never filled: cookout runs are unbatched. Holds the conversation
+    /// locks, shared with the other adapters and the follow-up source.
     batches: Batches<TurnItem<At>, ()>,
     ledger: Mutex<Ledger>,
 }
@@ -342,6 +341,12 @@ fn hint(text: &str) -> String {
 }
 
 impl AgentBot {
+    /// The conversation locks, shared with the other adapters and the
+    /// follow-up source.
+    fn locks(&self) -> &Arc<ConversationLocks> {
+        self.batches.locks()
+    }
+
     fn name(&self) -> &str {
         &self.agent.name
     }
@@ -479,7 +484,7 @@ impl AgentBot {
             .await
         {
             Ok(()) => {
-                self.locks.saved(PLATFORM, key);
+                self.locks().saved(PLATFORM, key);
                 true
             }
             Err(err) => {
@@ -492,7 +497,7 @@ impl AgentBot {
     /// Forgets the conversation's run: `Ok(true)` when one was stored.
     async fn clear(&self, key: &str) -> anyhow::Result<bool> {
         if !self.store.is_open() {
-            self.locks.forget(PLATFORM, key);
+            self.locks().forget(PLATFORM, key);
             return Ok(false);
         }
         let id = key.to_string();
@@ -500,10 +505,10 @@ impl AgentBot {
             .store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &id))
             .await;
         match &result {
-            Ok(_) => self.locks.saved(PLATFORM, key),
+            Ok(_) => self.locks().saved(PLATFORM, key),
             Err(err) => {
                 eprintln!("cookout: could not reset conversation {key}: {err:#}");
-                self.locks.forget(PLATFORM, key);
+                self.locks().forget(PLATFORM, key);
             }
         }
         result
@@ -531,13 +536,14 @@ impl AgentBot {
             mentions_bot,
             ..
         }) = conversation::take_turn(
-            &self.locks,
             &self.batches,
             &CookoutNotes(self),
             &key,
             item,
-            false,
-            Some(conversation::QUEUE_FULL_NOTE),
+            TurnPolicy {
+                batching: false,
+                when_full: Some(conversation::QUEUE_FULL_NOTE),
+            },
         )
         .await
         else {
@@ -550,7 +556,7 @@ impl AgentBot {
         let stored = if is_reset_for(&task, mentions_bot)
             || memory_off
             || route.conversation == ConversationMode::Fresh
-            || self.locks.is_forgotten(PLATFORM, &key)
+            || self.locks().is_forgotten(PLATFORM, &key)
         {
             Ok(None)
         } else {
@@ -588,9 +594,9 @@ impl AgentBot {
                     return;
                 }
             };
-        let mut notes = Notes {
+        let mut notes = StatusNotes {
             memory_off,
-            ..Notes::default()
+            ..StatusNotes::default()
         };
         if reset {
             match self.clear(&key).await {
@@ -929,8 +935,7 @@ mod tests {
             client: board.client(),
             executors: Arc::new(executors),
             store: store.clone(),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             ledger: Mutex::new(Ledger::default()),
         });
         Fixture {
@@ -1002,7 +1007,7 @@ mod tests {
                 )
                 .with_cookout(Some(Arc::new(board)))
                 .with_store(self.store.clone())
-                .with_locks(self.bot.locks.clone()),
+                .with_locks(self.bot.locks().clone()),
             )
         }
 
@@ -1712,7 +1717,7 @@ mod tests {
         let f = fixture(State::default(), FakeExecutor::default()).await;
         let lock = f
             .bot
-            .locks
+            .locks()
             .for_conversation(PLATFORM, &conversation_key(AGENT, 10));
         let (running, waiters) = hold_with_waiters(&lock, conversation::MAX_WAITING).await;
         f.mention(item(
@@ -1738,7 +1743,7 @@ mod tests {
         let f = fixture(State::default(), FakeExecutor::default()).await;
         let lock = f
             .bot
-            .locks
+            .locks()
             .for_conversation(PLATFORM, &conversation_key(AGENT, 10));
         let (running, waiters) = hold_with_waiters(&lock, conversation::MAX_WAITING - 1).await;
         f.bot.handle_item(parse(item(

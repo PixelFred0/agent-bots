@@ -34,8 +34,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::config::{Config, ConversationMode, ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, Batches, ConversationLocks, Decision, Notes, Platform, QUEUED_NOTE, Turn, TurnItem,
-    TurnNotes, clock, decide_message, is_reset_for, one_line, project_name,
+    self, Batches, ConversationLocks, Decision, Platform, StatusNotes, Turn, TurnItem, TurnNotes,
+    TurnPolicy, clock, decide_message, is_reset_for, one_line, project_name,
 };
 use crate::executor::{self, Executors, Progress};
 use crate::followup;
@@ -1117,16 +1117,16 @@ pub struct SlackBot {
     pub config: Arc<Config>,
     pub executors: Arc<Executors>,
     pub store: Arc<Store>,
-    pub locks: Arc<ConversationLocks>,
     pub api: Arc<dyn SlackApi>,
-    /// The batches waiting in mention-free channels.
+    /// The batches waiting in mention-free channels, and the conversation
+    /// locks they wait for.
     pub batches: Batches<TurnItem<Mention>, String>,
 }
 
 const PLATFORM: Platform = Platform::Slack;
 
-/// Slack's notes for [`conversation::take_turn`]. Every text is escaped
-/// except the queued note of a mention that queues on its own.
+/// Slack's notes for [`conversation::take_turn`]. Every text is escaped,
+/// the queued note included (through the trait's `say_queued`).
 struct SlackNotes<'a>(&'a SlackBot);
 
 #[async_trait]
@@ -1139,10 +1139,6 @@ impl TurnNotes for SlackNotes<'_> {
         self.0.say(at, &escape(text)).await
     }
 
-    async fn say_queued(&self, at: &Mention) -> Option<String> {
-        self.0.say(at, QUEUED_NOTE).await
-    }
-
     async fn update(&self, at: &Mention, ts: &String, text: &str) {
         self.0.update(at, ts, &escape(text)).await
     }
@@ -1153,6 +1149,12 @@ impl TurnNotes for SlackNotes<'_> {
 }
 
 impl SlackBot {
+    /// The conversation locks, shared with the other adapters and the
+    /// follow-up source.
+    fn locks(&self) -> &Arc<ConversationLocks> {
+        self.batches.locks()
+    }
+
     /// Posts bot-written text (already safe) in the mention's place.
     async fn say(&self, mention: &Mention, text: &str) -> Option<String> {
         let body = message_body(&mention.channel, text, mention.thread_ts.as_deref(), None);
@@ -1190,13 +1192,14 @@ impl SlackBot {
             msg: mention,
         };
         conversation::take_turn(
-            &self.locks,
             &self.batches,
             &SlackNotes(self),
             id,
             item,
-            !route.require_mention,
-            Some(conversation::QUEUE_FULL_NOTE),
+            TurnPolicy {
+                batching: !route.require_mention,
+                when_full: Some(conversation::QUEUE_FULL_NOTE),
+            },
         )
         .await
     }
@@ -1243,7 +1246,7 @@ impl SlackBot {
             .await
         {
             Ok(()) => {
-                self.locks.saved(PLATFORM, id);
+                self.locks().saved(PLATFORM, id);
                 true
             }
             Err(err) => {
@@ -1259,7 +1262,7 @@ impl SlackBot {
         if !self.store.is_open() {
             // Nothing to delete now; the run stored before stays ignored if
             // the store opens later.
-            self.locks.forget(PLATFORM, id);
+            self.locks().forget(PLATFORM, id);
             return Ok(false);
         }
         let key = id.to_string();
@@ -1267,10 +1270,10 @@ impl SlackBot {
             .store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &key))
             .await;
         match &result {
-            Ok(_) => self.locks.saved(PLATFORM, id),
+            Ok(_) => self.locks().saved(PLATFORM, id),
             Err(err) => {
                 eprintln!("slack: could not reset conversation {id}: {err:#}");
-                self.locks.forget(PLATFORM, id);
+                self.locks().forget(PLATFORM, id);
             }
         }
         result
@@ -1306,7 +1309,7 @@ impl MentionHandler for SlackBot {
         let stored = if is_reset_for(&task, mentions_bot)
             || memory_off
             || route.conversation == ConversationMode::Fresh
-            || self.locks.is_forgotten(PLATFORM, &id)
+            || self.locks().is_forgotten(PLATFORM, &id)
         {
             Ok(None)
         } else {
@@ -1347,9 +1350,9 @@ impl MentionHandler for SlackBot {
                     return;
                 }
             };
-        let mut notes = Notes {
+        let mut notes = StatusNotes {
             memory_off,
-            ..Notes::default()
+            ..StatusNotes::default()
         };
         if reset {
             match self.clear(&id).await {
@@ -1601,8 +1604,7 @@ impl Source for SlackSource {
             config: self.config.clone(),
             executors: self.executors,
             store: self.store,
-            locks: self.locks,
-            batches: Batches::default(),
+            batches: Batches::new(self.locks),
             api: self.paced,
         };
         SocketMode {
@@ -1630,7 +1632,7 @@ mod tests {
 
     use super::*;
     use crate::conversation::{
-        FORGOTTEN_NOT_SAVED, MEMORY_OFF_NOTE, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE,
+        FORGOTTEN_NOT_SAVED, MEMORY_OFF_NOTE, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE, QUEUED_NOTE,
     };
     use crate::executor::{Executor, Job, ProgressSender, RunOutput};
 
@@ -2740,8 +2742,7 @@ mod tests {
             config: Arc::new(bot_config(ConversationMode::Continue)),
             executors: Arc::new(executors),
             store: store.clone(),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             api: api.clone(),
         });
         let (listener, _connector, task) = start(api.clone(), bot).await;
@@ -2862,8 +2863,7 @@ mod tests {
             config: Arc::new(bot_config(ConversationMode::Fresh)),
             executors: Arc::new(executors),
             store: Arc::new(Store::open_in_memory().unwrap()),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             api,
         };
         let config = slack_config(Some(TEAM), ConversationMode::Fresh);
@@ -2902,8 +2902,7 @@ mod tests {
             config: Arc::new(bot_config(ConversationMode::Continue)),
             executors: Arc::new(executors),
             store: store.clone(),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             api: api.clone(),
         };
         let config = slack_config(Some(TEAM), ConversationMode::Continue);
@@ -3120,8 +3119,7 @@ mod tests {
             config: Arc::new(bot_config(ConversationMode::Continue)),
             executors: Arc::new(HashMap::from([(ExecutorKind::T3, executor)])),
             store: Arc::new(Store::open_in_memory().unwrap()),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             api,
         }
     }
@@ -3223,6 +3221,20 @@ mod tests {
             .conversation("slack", CHANNEL, std::path::Path::new("/example"))
             .unwrap()
             .map(|c| c.reference)
+    }
+
+    /// The queued note goes through the same escaping as every other note:
+    /// its bytes are posted unchanged, and a note text with Slack's control
+    /// characters is escaped on that path.
+    #[tokio::test]
+    async fn the_queued_note_is_escaped_like_every_other_note() {
+        let api = FakeApi::new(SOCKET_URL);
+        let bot = bot_with(api.clone(), Arc::new(GateExecutor::default()));
+        let notes = SlackNotes(&bot);
+        let mention = at("next", "1.1");
+        notes.say_queued(&mention).await.unwrap();
+        notes.say(&mention, "a & <b> > c").await.unwrap();
+        assert_eq!(texts(&api), [QUEUED_NOTE, "a &amp; &lt;b&gt; &gt; c"]);
     }
 
     #[tokio::test]
@@ -3555,14 +3567,14 @@ mod tests {
             answer.ends_with(" · started a new conversation · ⚠️ could not save this conversation"),
             "{answer}"
         );
-        assert!(bot.locks.is_forgotten(PLATFORM, CHANNEL));
+        assert!(bot.locks().is_forgotten(PLATFORM, CHANNEL));
 
         // The disk has room again: a reset that is saved drops the marker.
         bot.store
             .raw_batch("DROP TRIGGER no_insert; DROP TRIGGER no_update; DROP TRIGGER no_delete;");
         bot.handle(at("new", "1.6")).await;
         assert_eq!(stored_reference(&bot), None);
-        assert!(!bot.locks.is_forgotten(PLATFORM, CHANNEL));
+        assert!(!bot.locks().is_forgotten(PLATFORM, CHANNEL));
     }
 
     /// Waits for `release` before answering.
@@ -3710,8 +3722,7 @@ mod tests {
             config: config.clone(),
             executors: Arc::new(executors),
             store: store.clone(),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             api: api.clone(),
         };
         // The owner's own channel conversation, with a pending follow-up.
@@ -3820,8 +3831,7 @@ mod tests {
             config: config.clone(),
             executors: executors.clone(),
             store: store.clone(),
-            locks: locks.clone(),
-            batches: Batches::default(),
+            batches: Batches::new(locks.clone()),
             api: api.clone(),
         };
         bot.handle(slack_mention("start", Some(thread))).await;
@@ -4060,8 +4070,7 @@ mod tests {
             config: config.clone(),
             executors: executors.clone(),
             store: store.clone(),
-            locks: locks.clone(),
-            batches: Batches::default(),
+            batches: Batches::new(locks.clone()),
             api: api.clone(),
         };
 
@@ -4166,8 +4175,7 @@ mod tests {
             config: config.clone(),
             executors: Arc::new(executors),
             store: store.clone(),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             api: api.clone(),
         };
         bot.handle(slack_mention("start", None)).await;
@@ -4235,8 +4243,7 @@ mod tests {
                 executor.clone() as Arc<dyn Executor>,
             )])),
             store: store.clone(),
-            locks: Arc::new(ConversationLocks::default()),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::new(ConversationLocks::default())),
             api: api.clone(),
         };
 
