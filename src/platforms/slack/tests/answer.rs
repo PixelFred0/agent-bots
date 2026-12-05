@@ -386,20 +386,12 @@ async fn probe_lost_part() {
 
 #[test]
 fn a_lost_part_of_the_answer_is_logged_and_the_rest_still_posted() {
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "platforms::slack::handler::answer_tests::probe_lost_part",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stdout}\n{stderr}");
-    assert!(stdout.contains("1 passed"), "the probe ran: {stdout}");
+    let probe = crate::test_support::probe::run(
+        "platforms::slack::handler::answer_tests::probe_lost_part",
+        &[],
+    );
+    let (stdout, stderr) = (&probe.stdout, &probe.stderr);
+    assert!(probe.passed, "{stdout}\n{stderr}");
     assert!(
         stderr.contains(&format!(
             "slack: part 2 of 3 of the answer in {CHANNEL} was lost"
