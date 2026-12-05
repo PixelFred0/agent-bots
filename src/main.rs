@@ -2,7 +2,6 @@
 //! comes due; a coding agent (T3 Code or Claude Code) works on the task in the
 //! mapped project, and the answer is posted in Discord (or Slack).
 
-mod config;
 mod cookout;
 mod core;
 mod discord;
@@ -21,7 +20,7 @@ mod test_support;
 
 // Old paths for modules that moved into core/, so `crate::store::...` and
 // the like still resolve. The last slice of stage 2 removes these.
-use crate::core::{conversation, http, store};
+use crate::core::{config, conversation, http, store};
 use crate::executors as executor;
 
 use std::path::PathBuf;
