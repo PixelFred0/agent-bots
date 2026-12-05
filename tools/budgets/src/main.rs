@@ -9,9 +9,13 @@
 //! its agent is `budgets-fake-agent` (built beside this binary), which answers
 //! at once. No Discord, Slack or model is contacted.
 //!
-//! "Ready" is the bot's first `GET /v1/inbox` on the board: the cookout
-//! source asks for its inbox right after its event stream has connected, so
-//! from then on a mention is answered.
+//! "Ready" means the bot's event-consumption loop is running: the cookout
+//! source reads its inbox right after its event stream has connected, and
+//! the board's inbox lists one mention from a human who is not in
+//! `allowed_humans`. The bot refuses that mention without starting the agent
+//! and acknowledges it, so the board receiving `POST /v1/ack` for it proves
+//! the inbox response was received, parsed and handled. Ready is that
+//! acknowledge's arrival; a bot that never sends it fails the measurement.
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -70,6 +74,11 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// and the variable holding the agent's key.
 const AGENT: &str = "budgets/bot";
 const HUMAN: &str = "tester";
+/// The human whose mention waits in the inbox at start: not in
+/// `allowed_humans`, so the bot only acknowledges it.
+const STRANGER: &str = "stranger";
+/// The ID of that mention. Mentions written to the stream use 1000 and up.
+const READY_MENTION: u64 = 1;
 const KEY_ENV: &str = "COOKOUT_KEY_BUDGETS";
 const FAKE_AGENT: &str = "budgets-fake-agent";
 /// The file the fake agent writes its own run time to, in the project.
@@ -257,7 +266,7 @@ fn message_overhead(binary: &Path) -> Result<Measurement, String> {
             ));
         }
         setup.board.wait_for(&mut bot, |seen| match seen {
-            Seen::Ack { message } if message == id => Some(()),
+            Seen::Ack { message, .. } if message == id => Some(()),
             _ => None,
         })?;
         let agent = read_agent_time(&nanos_file)?;
@@ -395,7 +404,7 @@ impl Setup {
             .map_err(|error| format!("starting {}: {error}", self.binary.display()))?;
         let mut bot = Bot { child, log_path };
         let ready = self.board.wait_for(&mut bot, |seen| match seen {
-            Seen::Ready(at) => Some(at),
+            Seen::Ack { message, at } if message == READY_MENTION => Some(at),
             _ => None,
         })?;
         Ok((bot, ready.saturating_duration_since(started)))
@@ -489,8 +498,6 @@ impl Drop for Bot {
 /// What the fake board saw, with when it saw it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Seen {
-    /// `GET /v1/inbox`: the bot's stream is connected and it reads its inbox.
-    Ready(Instant),
     /// `POST /v1/messages` replying in `thread`; `answered` when the reply
     /// carries the fake agent's answer rather than an error.
     Reply {
@@ -498,8 +505,9 @@ enum Seen {
         answered: bool,
         at: Instant,
     },
-    /// `POST /v1/ack` for `message`.
-    Ack { message: u64 },
+    /// `POST /v1/ack` for `message`. For [`READY_MENTION`] this marks the
+    /// bot ready.
+    Ack { message: u64, at: Instant },
 }
 
 /// A fake cookout board on loopback: it answers the requests the bot's
@@ -652,8 +660,8 @@ fn serve(
     let (status, body) = match (request.method.as_str(), request.path.as_str()) {
         ("GET", "/v1/events") => {
             // Held until the stream is stored: once `connected` is out the
-            // bot may read its inbox (ready), and a mention must find the
-            // stream then.
+            // bot reads its inbox and may get ready, and a mention must find
+            // the stream then.
             let mut open = open.lock().unwrap();
             writer.write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\r\n\
@@ -667,10 +675,13 @@ fn serve(
             200,
             format!(r#"{{"identity":{{"name":"{AGENT}","kind":"agent","owner":"budgets"}}}}"#),
         ),
-        ("GET", "/v1/inbox") => {
-            let _ = seen.send(Seen::Ready(arrived));
-            (200, r#"{"items":[],"alerts":[]}"#.to_owned())
-        }
+        ("GET", "/v1/inbox") => (
+            200,
+            format!(
+                r#"{{"items":[{}],"alerts":[]}}"#,
+                mention_item(READY_MENTION, STRANGER)
+            ),
+        ),
         ("POST", "/v1/messages") => {
             let thread = json_u64(&request.body, "replyTo").unwrap_or(0);
             let _ = seen.send(Seen::Reply {
@@ -687,7 +698,10 @@ fn serve(
         }
         ("POST", "/v1/ack") => {
             let message = json_u64(&request.body, "messageId").unwrap_or(0);
-            let _ = seen.send(Seen::Ack { message });
+            let _ = seen.send(Seen::Ack {
+                message,
+                at: arrived,
+            });
             (
                 200,
                 format!(
@@ -730,12 +744,18 @@ fn message_json(id: u64, author: &str, text: &str, reply_to: Option<u64>) -> Str
     )
 }
 
+/// An inbox item: `author` mentions the agent in a new thread.
+fn mention_item(id: u64, author: &str) -> String {
+    let message = message_json(id, author, &format!("@{AGENT} ping"), None);
+    format!(
+        r#"{{"reasons":["mention"],"channel":{{"name":"general"}},"parent":{message},"message":{message}}}"#
+    )
+}
+
 /// An `inbox-item` event: `HUMAN` mentions the agent in a new thread.
 fn mention_event(id: u64) -> String {
-    let message = message_json(id, HUMAN, &format!("@{AGENT} ping"), None);
-    format!(
-        "event: inbox-item\nid: {id}\ndata: {{\"type\":\"inbox-item\",\"item\":{{\"reasons\":[\"mention\"],\"channel\":{{\"name\":\"general\"}},\"parent\":{message},\"message\":{message}}}}}\n\n"
-    )
+    let item = mention_item(id, HUMAN);
+    format!("event: inbox-item\nid: {id}\ndata: {{\"type\":\"inbox-item\",\"item\":{item}}}\n\n")
 }
 
 #[cfg(test)]
@@ -829,14 +849,17 @@ mod tests {
     }
 
     #[test]
-    fn the_fake_board_reports_ready_replies_and_acks() {
+    fn the_fake_board_lists_a_strangers_mention_and_reports_replies_and_acks() {
         let board = Board::start().unwrap();
         let whoami = ask(&board, "GET /v1/whoami HTTP/1.1\r\n\r\n");
         assert!(whoami.starts_with("HTTP/1.1 200"), "{whoami}");
         assert!(whoami.contains(r#""name":"budgets/bot","kind":"agent""#));
 
-        ask(&board, "GET /v1/inbox HTTP/1.1\r\n\r\n");
-        assert!(matches!(next_seen(&board), Seen::Ready(_)));
+        let inbox = ask(&board, "GET /v1/inbox HTTP/1.1\r\n\r\n");
+        assert!(inbox.starts_with("HTTP/1.1 200"), "{inbox}");
+        assert!(inbox.contains(r#""reasons":["mention"]"#), "{inbox}");
+        assert!(inbox.contains(r#""id":1,"#), "{inbox}");
+        assert!(inbox.contains(r#""author":{"name":"stranger""#), "{inbox}");
 
         let body = r#"{"channel":"general","text":"done","replyTo":1007}"#;
         let posted = ask(
@@ -860,7 +883,7 @@ mod tests {
                 body.len()
             ),
         );
-        assert_eq!(next_seen(&board), Seen::Ack { message: 1007 });
+        assert!(matches!(next_seen(&board), Seen::Ack { message: 1007, .. }));
     }
 
     #[test]
