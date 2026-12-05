@@ -4,7 +4,6 @@
 //! Sentry token from `SENTRY_AUTH_TOKEN`.
 
 mod checks;
-mod cookout;
 mod destination;
 pub(crate) mod locate;
 mod posthog;
@@ -27,10 +26,10 @@ use crate::sentry::SentryConfig;
 
 pub(crate) use self::checks::check_branch;
 use self::checks::check_state_path;
-use self::cookout::validate_cookout;
-pub use self::cookout::{CookoutAgent, CookoutConfig};
 pub use self::destination::{Destination, DestinationFields, destination, valid_cookout_channel};
 use self::locate::{Locator, toml_error};
+use crate::platforms::cookout::config::validate_cookout;
+pub use crate::platforms::cookout::config::{CookoutAgent, CookoutConfig};
 pub use crate::platforms::discord::config::{
     AutoRegister, ChannelKind, ChannelRoute, DiscordConfig,
 };
