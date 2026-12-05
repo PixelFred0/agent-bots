@@ -2,4 +2,5 @@
 
 pub mod github;
 pub mod posthog;
+pub mod schedule;
 pub mod sentry;
