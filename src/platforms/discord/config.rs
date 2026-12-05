@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use super::{ConversationMode, ExecutorKind, default_true};
+use crate::core::config::{ConversationMode, ExecutorKind, default_true};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

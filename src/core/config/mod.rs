@@ -6,7 +6,6 @@
 mod checks;
 mod cookout;
 mod destination;
-mod discord;
 mod locate;
 mod posthog;
 mod sentry;
@@ -31,11 +30,13 @@ use self::checks::{check_branch, check_state_path};
 use self::cookout::validate_cookout;
 pub use self::cookout::{CookoutAgent, CookoutConfig};
 pub use self::destination::{Destination, DestinationFields, destination, valid_cookout_channel};
-pub use self::discord::{AutoRegister, ChannelKind, ChannelRoute, DiscordConfig};
 use self::locate::{Locator, toml_error};
 pub(crate) use self::slack::valid_slack_id;
 use self::slack::validate_slack;
 pub use self::slack::{SlackChannel, SlackConfig};
+pub use crate::platforms::discord::config::{
+    AutoRegister, ChannelKind, ChannelRoute, DiscordConfig,
+};
 
 /// Placeholder in `prompt_template` that is replaced by the user's text.
 pub const TASK_PLACEHOLDER: &str = "{task}";
@@ -78,7 +79,7 @@ pub struct Config {
     pub cookout: Option<CookoutConfig>,
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
