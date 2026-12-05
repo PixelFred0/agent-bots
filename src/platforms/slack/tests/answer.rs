@@ -24,11 +24,14 @@ use crate::store::Store;
 const STATUS_TS: &str = "1700000000.000001";
 
 /// One scripted run per call: it may report progress (with its reference)
-/// at once, then takes `takes` (tokio time), notes what the store holds for
+/// at once and each of `reports` at its time from the start, then ends
+/// `takes` (tokio time) after the start, notes what the store holds for
 /// the channel at that moment, and ends with the next outcome.
 #[derive(Default)]
 struct Script {
     progress: Option<Progress>,
+    /// Later progress, by time from the start, in order.
+    reports: Vec<(Duration, Progress)>,
     takes: Duration,
     /// Per run, in order: the reply, or the error the run fails with.
     outcomes: Mutex<Vec<Result<String, String>>>,
@@ -67,7 +70,15 @@ impl Executor for Script {
                 ..reported.clone()
             });
         }
-        tokio::time::sleep(self.takes).await;
+        let started = tokio::time::Instant::now();
+        for (at, reported) in &self.reports {
+            tokio::time::sleep_until(started + *at).await;
+            progress.send_replace(Progress {
+                reference: Some(reference.clone()),
+                ..reported.clone()
+            });
+        }
+        tokio::time::sleep_until(started + self.takes).await;
         if let Some(store) = &self.store {
             let stored = store
                 .conversation("slack", CHANNEL, std::path::Path::new("/example"))
@@ -140,7 +151,34 @@ async fn the_status_is_posted_edited_and_deleted_and_the_reference_saved_during_
         ..Script::answering(&[Ok("done")])
     });
     let bot = bot_on(api.clone(), executor.clone(), store.clone());
+    let start = tokio::time::Instant::now();
     bot.handle(mention("task", "1.1")).await;
+
+    // In order: the status, its edit, its deletion when the run ends, and
+    // only then the answer.
+    let log: Vec<(Duration, Call)> = api
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(at, call)| (*at - start, call.clone()))
+        .collect();
+    let calls: Vec<&Call> = log.iter().map(|(_, call)| call).collect();
+    assert!(
+        matches!(
+            calls[..],
+            [
+                Call::Post(_),
+                Call::Update(_),
+                Call::Delete(_),
+                Call::Post(_)
+            ]
+        ),
+        "{log:?}"
+    );
+    assert_eq!(log[0].0, Duration::ZERO, "{log:?}");
+    assert_eq!(log[2].0, Duration::from_secs(13), "{log:?}");
+    assert_eq!(log[3].0, Duration::from_secs(13), "{log:?}");
 
     let posts = api.posts.lock().unwrap().clone();
     assert_eq!(
@@ -171,6 +209,68 @@ async fn the_status_is_posted_edited_and_deleted_and_the_reference_saved_during_
         *executor.stored_before_the_end.lock().unwrap(),
         [Some("ref-1".to_string())],
         "saved while the run was still going"
+    );
+}
+
+/// A run that reports every second has its status edited every six
+/// seconds, with the latest report each time, never sooner.
+#[tokio::test(start_paused = true)]
+async fn status_edits_are_six_seconds_apart_however_often_the_run_reports() {
+    let api = FakeApi::new(SOCKET_URL);
+    // Reports at 0.5s, 1.5s, ... 12.5s, so no report ties with an edit.
+    let reports = (0..13)
+        .map(|n| {
+            let latest = format!("step {n}");
+            let at = Duration::from_millis(500 + 1000 * n);
+            (
+                at,
+                Progress {
+                    latest: Some(latest),
+                    ..Progress::default()
+                },
+            )
+        })
+        .collect();
+    let executor = Arc::new(Script {
+        reports,
+        takes: Duration::from_secs(14),
+        ..Script::answering(&[Ok("done")])
+    });
+    let bot = bot_on(
+        api.clone(),
+        executor,
+        Arc::new(Store::open_in_memory().unwrap()),
+    );
+    let start = tokio::time::Instant::now();
+    bot.handle(mention("task", "1.1")).await;
+
+    let log: Vec<(Duration, Call)> = api
+        .log
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(at, call)| (*at - start, call.clone()))
+        .collect();
+    let status = |latest: &str| {
+        Call::Update(format!(
+            ":hourglass_flowing_sand: `t3` is working in `example` · 0:00\n> {latest}"
+        ))
+    };
+    assert_eq!(
+        log,
+        [
+            (
+                Duration::ZERO,
+                Call::Post(":hourglass_flowing_sand: `t3` is working in `example` · 0:00".into())
+            ),
+            (Duration::from_secs(6), status("step 5")),
+            (Duration::from_secs(12), status("step 11")),
+            (Duration::from_secs(14), Call::Delete(STATUS_TS.into())),
+            (
+                Duration::from_secs(14),
+                Call::Post("done\n\n`t3` · 0:00".into())
+            ),
+        ]
     );
 }
 
