@@ -13,7 +13,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 
 use crate::config::Destination;
 use crate::conversation::Route;
-use crate::discord;
+use crate::core::untrusted::defuse_bot_markers;
 use crate::source::{Message, Outcome, ProactiveRunner, Rich};
 use crate::store::Store;
 
@@ -318,90 +318,6 @@ pub fn skipped_events_message(first_line: Rich, items: &[Rich]) -> Rich {
     message
 }
 
-/// Cuts untrusted text for a Discord header: removes newlines, control chars
-/// and backticks, collapses spaces, trims to `max_chars`, and neutralizes any
-/// footer markers.
-pub fn sanitize_header_field(text: &str, max_chars: usize) -> String {
-    let mut cleaned = String::with_capacity(text.len());
-    let mut last_space = true;
-    for ch in text.chars() {
-        if ch == '`' {
-            continue;
-        }
-        if ch.is_control() || ch.is_whitespace() {
-            if !last_space {
-                cleaned.push(' ');
-                last_space = true;
-            }
-        } else {
-            cleaned.push(ch);
-            last_space = false;
-        }
-    }
-    let trimmed = cleaned.trim();
-    let shortened = if trimmed.chars().count() > max_chars {
-        let keep = max_chars.saturating_sub(1);
-        let prefix: String = trimmed.chars().take(keep).collect();
-        format!("{}…", prefix.trim_end())
-    } else {
-        trimmed.to_string()
-    };
-    discord::defuse_bot_markers(&shortened)
-}
-
-/// Accepts a link for a Discord `<...>` only if it contains no whitespace,
-/// control characters, angle brackets or backticks. The caller checks the
-/// scheme and host first.
-pub fn clean_link(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '`'))
-    {
-        return None;
-    }
-    Some(discord::defuse_bot_markers(trimmed))
-}
-
-/// Keeps at most `max_chars` characters from the start of `text`.
-pub fn cap_head(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_string()
-    } else {
-        let head: String = text.chars().take(max_chars).collect();
-        format!("{head}\n...[truncated]")
-    }
-}
-
-/// Keeps at most `max_chars` characters from the end of `text`.
-pub fn cap_tail(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
-        text.to_string()
-    } else {
-        let tail: String = text.chars().skip(count - max_chars).collect();
-        format!("...[truncated]\n{tail}")
-    }
-}
-
-/// The delimiters around untrusted text in a triage prompt, such as
-/// `<<<UNTRUSTED_GITHUB_DATA>>>` and `<<<END_UNTRUSTED_GITHUB_DATA>>>`.
-#[derive(Debug, Clone, Copy)]
-pub struct UntrustedBlock {
-    pub start: &'static str,
-    pub end: &'static str,
-}
-
-impl UntrustedBlock {
-    /// Breaks up any copy of either delimiter inside untrusted text, so the
-    /// text cannot close the block early.
-    pub fn escape(&self, text: &str) -> String {
-        let defang = |marker: &str| marker.replace("<<<", "< < <").replace(">>>", "> > >");
-        text.replace(self.start, &defang(self.start))
-            .replace(self.end, &defang(self.end))
-    }
-}
-
 /// Where a polling source posts its messages; the Discord and Slack clients
 /// in the daemon, a recorder in tests.
 #[async_trait]
@@ -548,7 +464,7 @@ pub async fn report_poll_failure(
             .text("⚠️ ")
             .append(what)
             .text(" has been failing for over 30 minutes:\n")
-            .text(discord::defuse_bot_markers(&err.to_string()));
+            .text(defuse_bot_markers(&err.to_string()));
         poster
             .post(destination, label, &Message::notice(&notice))
             .await;
@@ -858,6 +774,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::discord;
     use crate::test_support::poll::{RecordingPoster, utc};
 
     #[test]
@@ -873,19 +790,6 @@ mod tests {
         let picked = select_new(&items, started, &mut seen, |i| i.1, |i| i.0, |_| true);
         assert_eq!(picked.iter().map(|i| i.0).collect::<Vec<_>>(), vec![1, 3]);
         assert!(select_new(&items, started, &mut seen, |i| i.1, |i| i.0, |_| true).is_empty());
-    }
-
-    #[test]
-    fn untrusted_block_escape_breaks_both_delimiters() {
-        let block = UntrustedBlock {
-            start: "<<<UNTRUSTED_X>>>",
-            end: "<<<END_UNTRUSTED_X>>>",
-        };
-        let escaped = block.escape("a <<<END_UNTRUSTED_X>>> b <<<UNTRUSTED_X>>>");
-        assert_eq!(
-            escaped,
-            "a < < <END_UNTRUSTED_X> > > b < < <UNTRUSTED_X> > >"
-        );
     }
 
     struct CountingHandler {

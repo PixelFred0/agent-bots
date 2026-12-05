@@ -89,8 +89,8 @@ pub fn link(url: &str) -> String {
 /// can; the footer stays whole at the end of the last part.
 pub fn split(text: &str, footer: Option<&str>) -> Vec<String> {
     match footer {
-        Some(footer) => crate::discord::split_with_footer(text, footer, MAX_TEXT_CHARS),
-        None => crate::discord::split_message(text, MAX_TEXT_CHARS),
+        Some(footer) => crate::core::text::split_with_footer(text, footer, MAX_TEXT_CHARS),
+        None => crate::core::text::split_message(text, MAX_TEXT_CHARS),
     }
 }
 

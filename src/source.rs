@@ -23,6 +23,7 @@ use crate::config::{
 use crate::conversation::{ConversationLocks, Platform, Route, project_name};
 use crate::cookout::board::{Board, conversation_key};
 use crate::cookout::text as cookout_text;
+use crate::core::untrusted;
 use crate::discord::{self, Http};
 use crate::executor::{Executor, Executors, Job, Progress, RunOutput};
 use crate::register;
@@ -58,7 +59,7 @@ pub fn is_silent(reply: &str) -> bool {
 
 /// One piece of bot-written text. `Text`, `Bold` and `Code` may hold outside
 /// text (already cut and cleaned for Discord by the caller); a link holds a
-/// URL the caller checked (`poll::clean_link`).
+/// URL the caller checked (`untrusted::clean_link`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
     Text(String),
@@ -205,7 +206,7 @@ pub fn format_proactive_message(
             // added below may name the run.
             let reply = match out.reply.trim() {
                 "" => "(the agent gave no answer)".to_string(),
-                reply => discord::defuse_bot_markers(reply),
+                reply => untrusted::defuse_bot_markers(reply),
             };
             let footer = out
                 .reference
@@ -216,7 +217,7 @@ pub fn format_proactive_message(
         }
         Err(err) => format!(
             "{failed_header}{link}\n{}",
-            discord::defuse_bot_markers(&err.to_string())
+            untrusted::defuse_bot_markers(&err.to_string())
         ),
     }
 }

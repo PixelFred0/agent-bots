@@ -28,12 +28,10 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, Destination};
 use crate::conversation::Route;
+use crate::core::untrusted::{UntrustedBlock, cap_head, sanitize_header_field};
 use crate::executor::{self, Executor, Job};
 use crate::http;
-use crate::poll::{
-    self, POSTHOG_KEY_PREFIX, PollHealth, StoredKey, UntrustedBlock, WatchState, WatchStore,
-    cap_head, sanitize_header_field,
-};
+use crate::poll::{self, POSTHOG_KEY_PREFIX, PollHealth, StoredKey, WatchState, WatchStore};
 use crate::source::{self, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source};
 use crate::store::Store;
 

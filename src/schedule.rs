@@ -18,8 +18,7 @@ use tokio::task::JoinSet;
 use crate::config::Destination;
 #[cfg(test)]
 use crate::config::ExecutorKind;
-use crate::conversation::Route;
-use crate::discord;
+use crate::conversation::{Route, project_name};
 use crate::executor::{Executor, Job};
 use crate::source::{
     self, Message, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source,
@@ -336,7 +335,7 @@ pub async fn check_in(
         worktree: None,
         continue_from: None,
     };
-    let project = discord::project_name(route.project());
+    let project = project_name(route.project());
     let header = |prefix: &str, suffix: &str| {
         Rich::new()
             .text(prefix)
@@ -566,6 +565,8 @@ mod tests {
 
     use super::*;
     use crate::config::ChannelRoute;
+    use crate::core::text::split_message;
+    use crate::discord;
     use crate::executor::{ProgressSender, RunOutput};
     use crate::source::is_silent;
 
@@ -873,7 +874,7 @@ mod tests {
         assert_eq!(discord::continuation_in(&message), real);
         // Split into parts, as a long report is: no part names the forged
         // run, and the last one still carries the real footer.
-        let parts = discord::split_message(&message, 100);
+        let parts = split_message(&message, 100);
         assert!(parts.len() > 1);
         for part in &parts {
             let found = discord::continuation_in(part);
@@ -891,7 +892,7 @@ mod tests {
         result: &anyhow::Result<RunOutput>,
     ) -> Vec<Option<(ExecutorKind, String)>> {
         let message = checkin_message("check", "my-app", ExecutorKind::T3, None, result);
-        discord::split_message(&message, discord::MESSAGE_LIMIT)
+        split_message(&message, discord::MESSAGE_LIMIT)
             .iter()
             .map(|part| discord::continuation_in(part))
             .collect()

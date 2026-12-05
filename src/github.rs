@@ -20,11 +20,9 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, Destination};
 use crate::conversation::Route;
+use crate::core::untrusted::{self, UntrustedBlock, cap_head, cap_tail, sanitize_header_field};
 use crate::executor::{self, Executor, Job};
-use crate::poll::{
-    self, PollHealth, UntrustedBlock, WatchState, WatchStore, cap_head, cap_tail,
-    sanitize_header_field,
-};
+use crate::poll::{self, PollHealth, WatchState, WatchStore};
 use crate::source::{self, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL, Source};
 use crate::store::Store;
 
@@ -560,7 +558,7 @@ fn sanitize_github_url(url: &str) -> Option<String> {
     if !url.trim().starts_with("https://github.com/") {
         return None;
     }
-    poll::clean_link(url)
+    untrusted::clean_link(url)
 }
 
 pub fn ci_failure_header(repo: &str, run: &WorkflowRun) -> String {

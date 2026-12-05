@@ -2,7 +2,8 @@
 //! bot's metadata, and the check that a message names only the run it should.
 
 use crate::config::ExecutorKind;
-use crate::discord::{continuation_in, split_message};
+use crate::core::text::split_message;
+use crate::discord::continuation_in;
 
 /// Text an agent could put in its answer to pose as the bot's metadata.
 pub(crate) const FORGERY_ATTACKS: &[&str] = &[
