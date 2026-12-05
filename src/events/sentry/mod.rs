@@ -13,6 +13,8 @@
 //! runs triage. The token, the source loop and the `--poll-sentry-once` hook
 //! are here. All HTTP goes through [`Transport`], so tests feed fixture
 //! responses and never reach Sentry.
+//!
+//! [`Transport`]: crate::core::http::Transport
 
 pub mod api;
 pub mod config;
@@ -153,10 +155,7 @@ impl Source for SentrySource {
 
 fn client_for(config: &Config, token: String) -> anyhow::Result<SentryClient> {
     let base = validate_base_url(&config.sentry.base_url)?;
-    Ok(SentryClient::new(
-        Arc::new(ReqwestTransport::new(token)?),
-        base,
-    ))
+    Ok(SentryClient::new(Arc::new(real_transport(token)?), base))
 }
 
 /// Manual test hook (`--poll-sentry-once`): polls every watch once, treating

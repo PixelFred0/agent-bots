@@ -4,13 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Url;
 use serde::Deserialize;
 
+use crate::core::http::{HttpResponse, Redirects, Request, ReqwestTransport, Settings, Transport};
 use crate::core::untrusted::cap_head;
-use crate::http;
 
 use super::config::{SentryWatch, validate_slug};
 use super::handler::{MAX_EXCEPTIONS, MAX_FRAMES, MAX_TAGS};
@@ -311,7 +310,7 @@ pub fn next_cursor(link: &str) -> Option<String> {
 
 /// The headers of a response that the client acts on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HttpResponse {
+pub struct SentryResponse {
     pub status: u16,
     pub link: Option<String>,
     pub rate_limit_remaining: Option<String>,
@@ -320,11 +319,25 @@ pub struct HttpResponse {
     pub body: String,
 }
 
+impl From<HttpResponse> for SentryResponse {
+    fn from(response: HttpResponse) -> Self {
+        let header = |name: &str| response.header(name).map(str::to_string);
+        Self {
+            status: response.status,
+            link: header("link"),
+            rate_limit_remaining: header("x-sentry-rate-limit-remaining"),
+            rate_limit_reset: header("x-sentry-rate-limit-reset"),
+            retry_after: header("retry-after"),
+            body: response.body,
+        }
+    }
+}
+
 /// Until when the client must not send another request after `response`, if
 /// at all: after a 429, or when `X-Sentry-Rate-Limit-Remaining` is 0, until
 /// `X-Sentry-Rate-Limit-Reset` (epoch seconds), else `Retry-After`, else a
 /// minute. Never more than an hour ahead, whatever the headers say.
-pub fn backoff_until(response: &HttpResponse, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+pub fn backoff_until(response: &SentryResponse, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     let exhausted = response.status == 429
         || response
             .rate_limit_remaining
@@ -351,55 +364,17 @@ pub fn backoff_until(response: &HttpResponse, now: DateTime<Utc>) -> Option<Date
     (until > now).then(|| until.min(now + MAX_BACKOFF))
 }
 
-/// Sends one authenticated GET. Errors name the path, never the request.
-#[async_trait]
-pub trait Transport: Send + Sync {
-    async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse>;
-}
+/// Sentry's transport settings: redirects followed only on the configured
+/// host, at most three.
+pub const TRANSPORT: Settings = Settings {
+    timeout: HTTP_TIMEOUT,
+    redirects: Redirects::SameHost,
+    max_body: MAX_RESPONSE_BYTES,
+};
 
-/// The real transport. The token is held here only, sent as a bearer header,
-/// and never printed (no `Debug`).
-pub struct ReqwestTransport {
-    client: reqwest::Client,
-    token: String,
-}
-
-impl ReqwestTransport {
-    pub fn new(token: String) -> anyhow::Result<Self> {
-        let client = http::client(HTTP_TIMEOUT, http::Redirects::SameHost)?;
-        Ok(Self { client, token })
-    }
-}
-
-#[async_trait]
-impl Transport for ReqwestTransport {
-    async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
-        let path = url.path();
-        let response = self
-            .client
-            .get(url.clone())
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(|err| http::describe("GET", path, &err))?;
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string)
-        };
-        let mut out = HttpResponse {
-            status: response.status().as_u16(),
-            link: header("link"),
-            rate_limit_remaining: header("x-sentry-rate-limit-remaining"),
-            rate_limit_reset: header("x-sentry-rate-limit-reset"),
-            retry_after: header("retry-after"),
-            body: String::new(),
-        };
-        out.body = http::read_capped(response, MAX_RESPONSE_BYTES, "GET", path).await?;
-        Ok(out)
-    }
+/// The real transport for Sentry, holding `token`.
+pub fn real_transport(token: String) -> anyhow::Result<ReqwestTransport> {
+    ReqwestTransport::new(token, TRANSPORT)
 }
 
 /// The Sentry API calls the source makes, with rate-limit backoff shared by
@@ -437,14 +412,14 @@ impl SentryClient {
     /// later of the stored and the new one. Any other response leaves it:
     /// requests run concurrently (one loop per watch), and a success that was
     /// already in flight must not clear another request's backoff.
-    pub(super) fn note_backoff(&self, response: &HttpResponse, now: DateTime<Utc>) {
+    pub(super) fn note_backoff(&self, response: &SentryResponse, now: DateTime<Utc>) {
         if let Some(until) = backoff_until(response, now) {
             let mut not_before = self.not_before.lock().expect("not poisoned");
             *not_before = Some(not_before.map_or(until, |stored| stored.max(until)));
         }
     }
 
-    async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
+    async fn get(&self, url: &Url) -> anyhow::Result<SentryResponse> {
         let now = Utc::now();
         if let Some(until) = *self.not_before.lock().expect("not poisoned")
             && now < until
@@ -454,7 +429,7 @@ impl SentryClient {
                 until.to_rfc3339()
             );
         }
-        let response = self.transport.get(url).await?;
+        let response = SentryResponse::from(self.transport.send(Request::get(url)).await?);
         self.note_backoff(&response, Utc::now());
         if response.status != 200 {
             bail!("GET {} returned HTTP {}", url.path(), response.status);

@@ -14,6 +14,7 @@ use super::*;
 use crate::config::ChannelRoute;
 use crate::config::Destination;
 use crate::config::{ConversationMode, ExecutorKind};
+use crate::core::http::{HttpResponse, Request, Transport};
 use crate::discord;
 use crate::executor::{Executor, Job};
 use crate::executor::{ProgressSender, RunOutput};
@@ -142,12 +143,12 @@ fn issue(id: u64, title: &str, permalink: &str) -> SentryIssue {
 
 /// Serves canned responses by path and records each requested URL.
 struct FakeTransport {
-    responses: Mutex<Vec<(String, HttpResponse)>>,
+    responses: Mutex<Vec<(String, SentryResponse)>>,
     requests: Mutex<Vec<Url>>,
 }
 
 impl FakeTransport {
-    fn new(responses: Vec<(&str, HttpResponse)>) -> Arc<Self> {
+    fn new(responses: Vec<(&str, SentryResponse)>) -> Arc<Self> {
         Arc::new(Self {
             responses: Mutex::new(
                 responses
@@ -162,22 +163,48 @@ impl FakeTransport {
 
 #[async_trait]
 impl Transport for FakeTransport {
-    async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
+    async fn send(&self, request: Request<'_>) -> anyhow::Result<HttpResponse> {
+        assert_eq!(request.method, crate::core::http::Method::Get);
+        assert_eq!(request.json, None);
+        let url = request.url;
         self.requests.lock().unwrap().push(url.clone());
         let mut responses = self.responses.lock().unwrap();
         let i = responses
             .iter()
             .position(|(path, _)| path == url.path())
             .unwrap_or_else(|| panic!("unexpected request {url}"));
-        Ok(responses.remove(i).1)
+        Ok(to_http(responses.remove(i).1))
     }
 }
 
-fn ok(body: &str) -> HttpResponse {
+/// The response a server would send for `response`: its parts as headers.
+fn to_http(response: SentryResponse) -> HttpResponse {
+    let mut headers = reqwest::header::HeaderMap::new();
+    for (name, value) in [
+        ("link", response.link),
+        (
+            "x-sentry-rate-limit-remaining",
+            response.rate_limit_remaining,
+        ),
+        ("x-sentry-rate-limit-reset", response.rate_limit_reset),
+        ("retry-after", response.retry_after),
+    ] {
+        if let Some(value) = value {
+            headers.insert(name, value.parse().unwrap());
+        }
+    }
     HttpResponse {
+        status: response.status,
+        headers,
+        body: response.body,
+    }
+}
+
+fn ok(body: &str) -> SentryResponse {
+    SentryResponse {
         status: 200,
         body: body.into(),
-        ..HttpResponse::default()
+        ..SentryResponse::default()
     }
 }
 

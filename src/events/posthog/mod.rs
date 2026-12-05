@@ -15,6 +15,8 @@
 //! after it is smaller. All HTTP goes through [`Transport`], so tests feed
 //! fixture responses and never reach PostHog.
 //!
+//! [`Transport`]: crate::core::http::Transport
+//!
 //! `config` holds the `[posthog]` section and its checks, `api` the parsed
 //! PostHog types, the rate-limit backoff and the HTTP client, `handler`
 //! selects new issues, renders headers, prompts and the skipped notice, and
@@ -171,10 +173,7 @@ fn client_for(config: &Config, token: String) -> anyhow::Result<PosthogClient> {
         .map(|p| p.base_url.as_str())
         .context("[posthog] is not configured")?;
     let base = validate_base_url(base_url)?;
-    Ok(PosthogClient::new(
-        Arc::new(ReqwestTransport::new(token)?),
-        base,
-    ))
+    Ok(PosthogClient::new(Arc::new(real_transport(token)?), base))
 }
 
 #[cfg(test)]

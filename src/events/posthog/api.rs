@@ -5,12 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::http;
+use crate::core::http::{HttpResponse, Redirects, Request, ReqwestTransport, Settings, Transport};
 use crate::poll::{POSTHOG_KEY_PREFIX, StoredKey};
 
 use super::config::PosthogWatch;
@@ -174,15 +173,25 @@ pub fn parse_page(json: &str) -> anyhow::Result<IssuePage> {
 
 /// The parts of a response the client acts on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HttpResponse {
+pub struct PosthogResponse {
     pub status: u16,
     pub retry_after: Option<String>,
     pub body: String,
 }
 
+impl From<HttpResponse> for PosthogResponse {
+    fn from(response: HttpResponse) -> Self {
+        Self {
+            status: response.status,
+            retry_after: response.header("retry-after").map(str::to_string),
+            body: response.body,
+        }
+    }
+}
+
 /// Until when the client must not send another request after `response`:
 /// after a 429, `Retry-After` seconds, else a minute; never more than an hour.
-pub fn backoff_until(response: &HttpResponse, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+pub fn backoff_until(response: &PosthogResponse, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
     if response.status != 429 {
         return None;
     }
@@ -196,63 +205,17 @@ pub fn backoff_until(response: &HttpResponse, now: DateTime<Utc>) -> Option<Date
     Some(now + wait)
 }
 
-/// Sends one authenticated JSON POST. Errors name the path, never the
-/// request.
-#[async_trait]
-pub trait Transport: Send + Sync {
-    async fn post_json(&self, url: &Url, body: &str) -> anyhow::Result<HttpResponse>;
-}
+/// PostHog's transport settings: no redirects at all, so a POST carrying the
+/// key goes to the configured host or nowhere.
+pub const TRANSPORT: Settings = Settings {
+    timeout: HTTP_TIMEOUT,
+    redirects: Redirects::None,
+    max_body: MAX_RESPONSE_BYTES,
+};
 
-/// The real transport. The key is held here only, sent as a bearer header,
-/// and never printed (no `Debug`).
-pub struct ReqwestTransport {
-    client: reqwest::Client,
-    token: String,
-}
-
-impl ReqwestTransport {
-    pub fn new(token: String) -> anyhow::Result<Self> {
-        // No redirects at all: a POST carrying the key goes to the
-        // configured host or nowhere.
-        let client = http::client(HTTP_TIMEOUT, http::Redirects::None)?;
-        Ok(Self { client, token })
-    }
-}
-
-impl ReqwestTransport {
-    /// The request as documented: `Authorization: Bearer <key>` and a JSON
-    /// body.
-    pub(super) fn request(&self, url: &Url, body: &str) -> reqwest::RequestBuilder {
-        self.client
-            .post(url.clone())
-            .bearer_auth(&self.token)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body.to_string())
-    }
-}
-
-#[async_trait]
-impl Transport for ReqwestTransport {
-    async fn post_json(&self, url: &Url, body: &str) -> anyhow::Result<HttpResponse> {
-        let path = url.path();
-        let response = self
-            .request(url, body)
-            .send()
-            .await
-            .map_err(|err| http::describe("POST", path, &err))?;
-        let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let body = http::read_capped(response, MAX_RESPONSE_BYTES, "POST", path).await?;
-        Ok(HttpResponse {
-            status,
-            retry_after,
-            body,
-        })
-    }
+/// The real transport for PostHog, holding `token`.
+pub fn real_transport(token: String) -> anyhow::Result<ReqwestTransport> {
+    ReqwestTransport::new(token, TRANSPORT)
 }
 
 /// Which count a list request orders by.
@@ -341,14 +304,14 @@ impl PosthogClient {
     /// later of the stored and the new one. Any other response leaves it:
     /// requests run concurrently (one loop per watch), and a success that was
     /// already in flight must not clear another request's backoff.
-    pub(super) fn note_backoff(&self, response: &HttpResponse, now: DateTime<Utc>) {
+    pub(super) fn note_backoff(&self, response: &PosthogResponse, now: DateTime<Utc>) {
         if let Some(until) = backoff_until(response, now) {
             let mut not_before = self.not_before.lock().expect("not poisoned");
             *not_before = Some(not_before.map_or(until, |stored| stored.max(until)));
         }
     }
 
-    async fn post(&self, url: &Url, body: &str) -> anyhow::Result<HttpResponse> {
+    async fn post(&self, url: &Url, body: &str) -> anyhow::Result<PosthogResponse> {
         let now = Utc::now();
         if let Some(until) = *self.not_before.lock().expect("not poisoned")
             && now < until
@@ -358,7 +321,8 @@ impl PosthogClient {
                 until.to_rfc3339()
             );
         }
-        let response = self.transport.post_json(url, body).await?;
+        let response =
+            PosthogResponse::from(self.transport.send(Request::post_json(url, body)).await?);
         self.note_backoff(&response, Utc::now());
         if response.status != 200 {
             bail!("POST {} returned HTTP {}", url.path(), response.status);

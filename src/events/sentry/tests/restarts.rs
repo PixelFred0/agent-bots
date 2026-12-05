@@ -104,19 +104,19 @@ async fn an_in_flight_success_does_not_clear_a_rate_limit_backoff() {
     let client = SentryClient::new(FakeTransport::new(Vec::new()), base());
     let now = Utc::now();
     client.note_backoff(
-        &HttpResponse {
+        &SentryResponse {
             status: 429,
             retry_after: Some("600".into()),
-            ..HttpResponse::default()
+            ..SentryResponse::default()
         },
         now,
     );
     // A request sent before the 429 returns 200 with room left.
     client.note_backoff(
-        &HttpResponse {
+        &SentryResponse {
             status: 200,
             rate_limit_remaining: Some("40".into()),
-            ..HttpResponse::default()
+            ..SentryResponse::default()
         },
         now,
     );

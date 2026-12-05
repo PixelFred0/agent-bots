@@ -15,6 +15,7 @@ use reqwest::Url;
 use super::*;
 use crate::config::Destination;
 use crate::config::{ChannelRoute, ConversationMode, ExecutorKind};
+use crate::core::http::{HttpResponse, Request, Transport};
 use crate::discord;
 use crate::executor::{Executor, Job};
 use crate::executor::{ProgressSender, RunOutput};
@@ -118,22 +119,22 @@ fn page_json(issues: &[(&str, u64, u64)], has_more: bool, next: Option<u64>) -> 
     serde_json::json!({"results": rows, "hasMore": has_more, "nextOffset": next}).to_string()
 }
 
-fn ok(body: &str) -> HttpResponse {
-    HttpResponse {
+fn ok(body: &str) -> PosthogResponse {
+    PosthogResponse {
         status: 200,
         body: body.into(),
-        ..HttpResponse::default()
+        ..PosthogResponse::default()
     }
 }
 
 /// Serves canned responses in order and records each request.
 struct FakeTransport {
-    responses: Mutex<Vec<HttpResponse>>,
+    responses: Mutex<Vec<PosthogResponse>>,
     requests: Mutex<Vec<(Url, serde_json::Value)>>,
 }
 
 impl FakeTransport {
-    fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+    fn new(responses: Vec<PosthogResponse>) -> Arc<Self> {
         Arc::new(Self {
             responses: Mutex::new(responses),
             requests: Mutex::new(Vec::new()),
@@ -158,19 +159,34 @@ impl FakeTransport {
 
 #[async_trait]
 impl Transport for FakeTransport {
-    async fn post_json(&self, url: &Url, body: &str) -> anyhow::Result<HttpResponse> {
+    async fn send(&self, request: Request<'_>) -> anyhow::Result<HttpResponse> {
+        assert_eq!(request.method, crate::core::http::Method::Post);
+        let (url, body) = (request.url, request.json.expect("a JSON body"));
         self.requests
             .lock()
             .unwrap()
             .push((url.clone(), serde_json::from_str(body).unwrap()));
         let mut responses = self.responses.lock().unwrap();
         assert!(!responses.is_empty(), "unexpected request {url} {body}");
-        Ok(responses.remove(0))
+        Ok(to_http(responses.remove(0)))
+    }
+}
+
+/// The response a server would send for `response`.
+fn to_http(response: PosthogResponse) -> HttpResponse {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(retry_after) = response.retry_after {
+        headers.insert("retry-after", retry_after.parse().unwrap());
+    }
+    HttpResponse {
+        status: response.status,
+        headers,
+        body: response.body,
     }
 }
 
 /// Two empty pages: the answer to a poll with no big issue.
-fn nothing() -> Vec<HttpResponse> {
+fn nothing() -> Vec<PosthogResponse> {
     vec![
         ok(&page_json(&[], false, None)),
         ok(&page_json(&[], false, None)),
@@ -178,7 +194,7 @@ fn nothing() -> Vec<HttpResponse> {
 }
 
 /// One poll's responses: the same rows for both orderings.
-fn both(rows: &[(&str, u64, u64)]) -> Vec<HttpResponse> {
+fn both(rows: &[(&str, u64, u64)]) -> Vec<PosthogResponse> {
     let mut by_occurrences = rows.to_vec();
     by_occurrences.sort_by_key(|row| std::cmp::Reverse(row.1));
     let mut by_users = rows.to_vec();
@@ -229,7 +245,7 @@ struct Poll {
 
 async fn poll_at(
     state: &mut WatchState<IssueId>,
-    responses: Vec<HttpResponse>,
+    responses: Vec<PosthogResponse>,
     now: DateTime<Utc>,
 ) -> Poll {
     let client = PosthogClient::new(FakeTransport::new(responses), base());
