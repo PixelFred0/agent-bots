@@ -218,28 +218,6 @@ fn stderr_tail(output: &Output) -> String {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
-
-    /// Writes an executable `/bin/sh` script standing in for a real CLI.
-    pub fn fake_command(dir: &Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    /// A task full of shell metacharacters; if it ever reaches a shell, `pwned` appears.
-    pub const HOSTILE_TASK: &str = "hi $(touch pwned) `touch pwned`; touch pwned && echo 'x' \"y\"";
-
-    /// A progress channel nobody reads.
-    pub fn progress() -> super::ProgressSender {
-        tokio::sync::watch::channel(super::Progress::default()).0
-    }
-}
-
-#[cfg(test)]
 mod env_tests {
     use super::*;
 
@@ -255,7 +233,7 @@ mod env_tests {
             assert_eq!(std::env::var(var).as_deref(), Ok("secret-token"), "{var}");
         }
         let dir = tempfile::tempdir().unwrap();
-        let script = test_support::fake_command(
+        let script = crate::test_support::executor::fake_command(
             dir.path(),
             "probe",
             "printf '%s %s %s %s %s %s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\" \"${POSTHOG_API_KEY-unset}\" \"${SLACK_APP_TOKEN-unset}\" \"${SLACK_BOT_TOKEN-unset}\" \"${COOKOUT_KEY_SHOP-unset}\" \"${COOKOUT_URL-unset}\"",
@@ -337,14 +315,14 @@ mod live_tests {
     async fn real_t3_follow_up_continues_the_thread() {
         let executor = T3Executor::new(T3Config::default());
         let first = executor
-            .run(&pong_job(), &test_support::progress())
+            .run(&pong_job(), &crate::test_support::executor::progress())
             .await
             .unwrap();
         let mut follow_up = pong_job();
         follow_up.prompt = "Now reply with the word ping and nothing else.".into();
         follow_up.continue_from = first.reference.clone();
         let second = executor
-            .run(&follow_up, &test_support::progress())
+            .run(&follow_up, &crate::test_support::executor::progress())
             .await
             .unwrap();
         println!("t3 follow-up: {first:?} -> {second:?}");
@@ -363,7 +341,7 @@ mod live_tests {
             ..ClaudeConfig::default()
         };
         let out = ClaudeExecutor::new(config)
-            .run(&pong_job(), &test_support::progress())
+            .run(&pong_job(), &crate::test_support::executor::progress())
             .await
             .unwrap();
         println!("claude result: {out:?}");

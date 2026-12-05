@@ -6,7 +6,5 @@
 
 pub mod board;
 pub mod client;
-#[cfg(test)]
-pub mod fake_board;
 pub mod source;
 pub mod text;

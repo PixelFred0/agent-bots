@@ -18,6 +18,8 @@ mod sentry;
 mod slack;
 mod source;
 mod store;
+#[cfg(test)]
+mod test_support;
 
 use std::path::PathBuf;
 use std::sync::Arc;

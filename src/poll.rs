@@ -854,49 +854,11 @@ impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::sync::Mutex;
 
     use super::*;
-
-    pub fn utc(text: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(text)
-            .unwrap()
-            .with_timezone(&Utc)
-    }
-
-    /// Records every posted message: Discord posts as their text, Slack and
-    /// cookout posts as their parts.
-    #[derive(Default)]
-    pub struct RecordingPoster {
-        pub posts: Mutex<Vec<(u64, String)>>,
-        pub slack_posts: Mutex<Vec<(String, Vec<String>)>>,
-        /// cookout posts as agent, channel and parts.
-        pub cookout_posts: Mutex<Vec<(String, String, Vec<String>)>>,
-    }
-
-    #[async_trait]
-    impl Poster for RecordingPoster {
-        async fn post(&self, destination: &Destination, _label: &str, message: &Message) {
-            match destination {
-                Destination::Discord(id) => self
-                    .posts
-                    .lock()
-                    .unwrap()
-                    .push((*id, message.discord.clone())),
-                Destination::Slack(id) => self
-                    .slack_posts
-                    .lock()
-                    .unwrap()
-                    .push((id.clone(), message.slack.clone())),
-                Destination::Cookout { agent, channel } => self
-                    .cookout_posts
-                    .lock()
-                    .unwrap()
-                    .push((agent.clone(), channel.clone(), message.cookout.clone())),
-            }
-        }
-    }
+    use crate::test_support::poll::{RecordingPoster, utc};
 
     #[test]
     fn select_new_takes_items_after_start_once_oldest_first() {

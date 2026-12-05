@@ -977,7 +977,7 @@ impl EventStream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cookout::fake_board::{FakeBoard, KEY, Reply, assert_shape, refused};
+    use crate::test_support::fake_board::{FakeBoard, KEY, Reply, assert_shape, refused};
 
     // --- SSE parser ------------------------------------------------------
 
