@@ -27,8 +27,8 @@ use crate::config::{
     ChannelKind, ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind,
 };
 use crate::conversation::{
-    self, Batches, Decision, Incoming, Notes, Platform, Turn, TurnItem, TurnNotes, clock,
-    is_reset_for, one_line,
+    self, Batches, Decision, Incoming, Platform, StatusNotes, Turn, TurnItem, TurnNotes,
+    TurnPolicy, clock, is_reset_for, one_line,
 };
 pub use crate::conversation::{ConversationLocks, project_name};
 use crate::executor::{Executors, Job, Progress};
@@ -487,8 +487,7 @@ impl Source for DiscordSource {
             executors: self.executors,
             bot_id: OnceLock::new(),
             store: self.store,
-            conversations: self.locks,
-            batches: Batches::default(),
+            batches: Batches::new(self.locks),
             parents: Mutex::new(HashMap::new()),
         });
         let gateway = Gateway::new(&self.token, intents, http);
@@ -504,8 +503,8 @@ struct Handler {
     executors: Arc<Executors>,
     store: Arc<Store>,
     bot_id: OnceLock<u64>,
-    conversations: Arc<ConversationLocks>,
-    /// The batches waiting under mention-free routes.
+    /// The batches waiting under mention-free routes, and the conversation
+    /// locks they wait for.
     batches: Batches<TurnItem<Message>, Message>,
     parents: Mutex<HashMap<u64, Option<u64>>>,
     /// Channels that registered themselves, loaded from the store at startup
@@ -622,7 +621,8 @@ impl Handler {
         if !self.store.is_open() {
             // Nothing to delete now; the run stored before stays ignored if
             // the store opens later.
-            self.conversations
+            self.batches
+                .locks()
                 .forget(Platform::Discord, &channel.to_string());
             return Ok(false);
         }
@@ -635,11 +635,13 @@ impl Handler {
         .and_then(|cleared| cleared);
         match &result {
             Ok(_) => self
-                .conversations
+                .batches
+                .locks()
                 .saved(Platform::Discord, &channel.to_string()),
             Err(err) => {
                 eprintln!("discord: could not reset conversation {channel}: {err:#}");
-                self.conversations
+                self.batches
+                    .locks()
                     .forget(Platform::Discord, &channel.to_string());
             }
         }
@@ -667,7 +669,8 @@ impl Handler {
         .and_then(|saved| saved);
         match result {
             Ok(()) => {
-                self.conversations
+                self.batches
+                    .locks()
                     .saved(Platform::Discord, &channel.to_string());
                 true
             }
@@ -998,7 +1001,8 @@ impl Handler {
             || follow_up.is_some()
             || route.conversation == ConversationMode::Fresh
             || self
-                .conversations
+                .batches
+                .locks()
                 .is_forgotten(Platform::Discord, &channel.to_string())
         {
             Ok(None)
@@ -1052,9 +1056,9 @@ impl Handler {
                 return;
             }
         };
-        let mut notes = Notes {
+        let mut notes = StatusNotes {
             memory_off,
-            ..Notes::default()
+            ..StatusNotes::default()
         };
         if clear {
             match self.clear(channel).await {
@@ -1275,7 +1279,6 @@ impl Handler {
         // only its runs.
         let channel = msg.channel_id;
         conversation::take_turn(
-            &self.conversations,
             &self.batches,
             &DiscordNotes(&self.http),
             &channel.to_string(),
@@ -1284,8 +1287,7 @@ impl Handler {
                 task,
                 mentions_bot,
             },
-            batches(route),
-            queue_full_reply(route),
+            turn_policy(route),
         )
         .await
     }
@@ -1313,17 +1315,16 @@ impl TurnNotes for DiscordNotes<'_> {
     }
 }
 
-/// Whether messages under this route are batched while a run goes: only
-/// under a mention-free route (mentions there included).
-fn batches(route: Option<&ChannelRoute>) -> bool {
-    // Routes from `route_for` carry the resolved value.
-    route.is_some_and(|route| !route.resolved_needs_mention())
-}
-
-/// What a message that found the queue full is told: nothing in a channel
-/// without a route.
-fn queue_full_reply(route: Option<&ChannelRoute>) -> Option<&'static str> {
-    route.map(|_| conversation::QUEUE_FULL_NOTE)
+/// How messages under this route wait for their turn. They are batched
+/// while a run goes only under a mention-free route (mentions there
+/// included). A message that found the queue full is told so, except in a
+/// channel without a route.
+fn turn_policy(route: Option<&ChannelRoute>) -> TurnPolicy {
+    TurnPolicy {
+        // Routes from `route_for` carry the resolved value.
+        batching: route.is_some_and(|route| !route.resolved_needs_mention()),
+        when_full: route.map(|_| conversation::QUEUE_FULL_NOTE),
+    }
 }
 
 /// Removes a queued note once its run starts.
@@ -2347,8 +2348,11 @@ mod tests {
         let mut config = test_config();
         let route = config.discord.channels[0].clone();
         assert!(route.resolved_needs_mention());
-        assert!(!batches(Some(&route)), "a mention stays its own run");
-        assert!(!batches(None));
+        assert!(
+            !turn_policy(Some(&route)).batching,
+            "a mention stays its own run"
+        );
+        assert!(!turn_policy(None).batching);
         config.discord.channels[0].require_mention = Some(false);
         // A mention in a mention-free channel batches like a plain message.
         let free = route_for(
@@ -2365,9 +2369,9 @@ mod tests {
                 mentions_bot: true,
             },
         );
-        assert!(batches(free.as_ref()));
+        assert!(turn_policy(free.as_ref()).batching);
         assert_eq!(
-            queue_full_reply(Some(&route)),
+            turn_policy(Some(&route)).when_full,
             Some(conversation::QUEUE_FULL_NOTE)
         );
         // A mention in a channel without a route: silent when full.
@@ -2386,7 +2390,7 @@ mod tests {
             },
         );
         assert!(none.is_none());
-        assert_eq!(queue_full_reply(none.as_ref()), None);
+        assert_eq!(turn_policy(none.as_ref()).when_full, None);
     }
 
     #[tokio::test]
@@ -2663,10 +2667,10 @@ mod tests {
         };
         let forum = route(POST, Some(FORUM), false);
         assert_eq!(forum.as_ref().unwrap().require_mention, Some(false));
-        assert!(batches(forum.as_ref()));
+        assert!(turn_policy(forum.as_ref()).batching);
         let text = route(TEXT, None, true);
         assert_eq!(text.as_ref().unwrap().require_mention, Some(true));
-        assert!(!batches(text.as_ref()));
+        assert!(!turn_policy(text.as_ref()).batching);
     }
 
     #[test]
@@ -4044,8 +4048,7 @@ mod turn_tests {
             executors: Arc::new(HashMap::new()),
             store: Arc::new(Store::open_in_memory().unwrap()),
             bot_id: OnceLock::new(),
-            conversations: Arc::default(),
-            batches: Batches::default(),
+            batches: Batches::new(Arc::default()),
             parents: Mutex::new(HashMap::new()),
             registered: Mutex::new(Some(HashMap::new())),
             kinds: Arc::new(KindState {
@@ -4110,7 +4113,8 @@ mod turn_tests {
     /// A run that holds the channel's conversation.
     fn busy(handler: &Handler) -> tokio::sync::OwnedMutexGuard<()> {
         handler
-            .conversations
+            .batches
+            .locks()
             .for_conversation(Platform::Discord, &CHANNEL.to_string())
             .try_lock_owned()
             .unwrap()
@@ -4190,7 +4194,7 @@ mod turn_tests {
     }
 
     /// The batched path takes its reply from the route
-    /// ([`queue_full_reply`]); a batching route is there, so it is exactly
+    /// ([`turn_policy`]); a batching route is there, so it is exactly
     /// the full-queue note.
     #[tokio::test]
     async fn a_full_batch_is_answered_with_exactly_the_full_queue_note() {
