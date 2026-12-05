@@ -133,6 +133,27 @@ memory for this process. The daemon tries to open the store again every five
 minutes and, once it opens, all of these are on again without a restart (the
 watches then save what they see from that point on).
 
+## Budgets
+
+agent-bots is meant to be small and fast. These are limits, checked in CI by
+`scripts/budgets`, not aspirations:
+
+| What | Limit |
+|---|---|
+| Release binary | under 8 MB |
+| Memory when idle | under 14 MB resident |
+| Start to ready | under 50 ms |
+| Overhead per message, on top of the agent | under 20 ms |
+
+MB means 10^6 bytes. Memory, start and per-message overhead are measured on a
+bot with only the cookout board configured, against a fake board and a fake
+agent on loopback, so they are not figures for a Discord or Slack connection.
+Run every check in one command:
+
+```sh
+cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked && scripts/budgets
+```
+
 ## Channels that register themselves
 
 With an optional `[discord.auto_register]` table, a new text channel or forum

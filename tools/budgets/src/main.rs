@@ -29,21 +29,19 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// The budgets. PROVISIONAL: the owner has not set limits yet. These are
-/// generic starting points for the four measures; the first measured build (on
-/// an Apple silicon Mac mini) passes each with headroom. They are replaced by
-/// the limits the owner agrees, which then also go into the README.
+/// The budgets, with the limits from the README's table. A limit changes here
+/// and in the README together, by the owner's decision.
 const BUDGETS: [Budget; 4] = [
     Budget {
         name: "binary size",
         unit: Unit::Bytes,
-        limit: 15_000_000,
+        limit: 8_000_000,
         measure: binary_size,
     },
     Budget {
         name: "idle memory",
         unit: Unit::Bytes,
-        limit: 30_000_000,
+        limit: 14_000_000,
         measure: idle_memory,
     },
     Budget {
