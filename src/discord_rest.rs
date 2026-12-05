@@ -9,9 +9,10 @@
 //! a route whose `X-RateLimit-Remaining` reached 0 waits for
 //! `X-RateLimit-Reset-After` before its next request; a 429 waits for
 //! `retry_after` (the whole client when `global` is set) and is tried again
-//! a few times. A wait longer than [`MAX_RATE_LIMIT_WAIT`] fails the call
-//! instead, and other errors are never retried: invalid requests (401, 403,
-//! 429) count toward Discord's limit on invalid requests per IP address
+//! a few times, however long Discord asks (its own example is 64.57 s), up
+//! to [`MAX_RATE_LIMIT_WAIT`] for an absurd value, which fails the call
+//! instead. Other errors are never retried: invalid requests (401, 403, 429)
+//! count toward Discord's limit on invalid requests per IP address
 //! ("Invalid Request Limit aka Cloudflare bans").
 
 use std::collections::HashMap;
@@ -38,8 +39,12 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest response body read; a message is a few kilobytes.
 const MAX_BODY: usize = 1 << 20;
 
-/// The longest the client waits for a rate limit before failing the call.
-pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
+/// The longest the client waits for a rate limit before failing the call:
+/// only a nonsensical `retry_after` is refused, a real one is waited out.
+pub const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// Rate-limit waits at least this long are logged.
+const LOG_WAITS_FROM: Duration = Duration::from_secs(1);
 
 /// How often one call is sent at most (the first try and retries after 429).
 const MAX_TRIES: u32 = 3;
@@ -97,6 +102,9 @@ pub struct Http {
     /// `None` when the client could not be built; every call then fails.
     client: Option<reqwest::Client>,
     limits: Mutex<Limits>,
+    /// How much of each rate-limit wait is actually slept: 1 except in
+    /// tests, which shrink Discord's seconds to milliseconds.
+    time_scale: f64,
 }
 
 impl std::fmt::Debug for Http {
@@ -154,7 +162,15 @@ impl Http {
             base,
             client,
             limits: Mutex::default(),
+            time_scale: 1.0,
         }
+    }
+
+    /// Sleeps `scale` of every rate-limit wait. Test builds only.
+    #[cfg(test)]
+    fn with_time_scale(mut self, scale: f64) -> Self {
+        self.time_scale = scale;
+        self
     }
 
     pub async fn get_channel(&self, id: u64) -> anyhow::Result<Channel> {
@@ -297,6 +313,13 @@ impl Http {
                 let (wait, global) = retry_after(&headers, &text);
                 self.block(&key, wait, global);
                 if attempt < MAX_TRIES && wait <= MAX_RATE_LIMIT_WAIT {
+                    if wait >= LOG_WAITS_FROM {
+                        eprintln!(
+                            "discord: {key}: rate limited{}, waiting {:.1}s",
+                            if global { " (global)" } else { "" },
+                            wait.as_secs_f64()
+                        );
+                    }
                     continue;
                 }
                 return Err(HttpError {
@@ -318,23 +341,31 @@ impl Http {
     }
 
     /// Waits until the route and the whole client may send again; fails
-    /// when that is further away than [`MAX_RATE_LIMIT_WAIT`].
+    /// when that is further away than [`MAX_RATE_LIMIT_WAIT`]. Both limits
+    /// are read again after every sleep: another call may have hit a
+    /// global limit meanwhile.
     async fn wait_turn(&self, key: &str) -> anyhow::Result<()> {
-        let until = {
-            let limits = self.limits.lock().unwrap();
-            limits
-                .global_until
-                .into_iter()
-                .chain(limits.routes.get(key).copied())
-                .max()
-        };
-        let Some(until) = until else { return Ok(()) };
-        let wait = until.saturating_duration_since(Instant::now());
-        if wait > MAX_RATE_LIMIT_WAIT {
-            anyhow::bail!("{key}: rate limited for {:.0}s", wait.as_secs_f64());
+        loop {
+            let until = {
+                let limits = self.limits.lock().unwrap();
+                limits
+                    .global_until
+                    .into_iter()
+                    .chain(limits.routes.get(key).copied())
+                    .max()
+            };
+            let Some(until) = until.filter(|&until| until > Instant::now()) else {
+                return Ok(());
+            };
+            let wait = until.saturating_duration_since(Instant::now());
+            if wait > MAX_RATE_LIMIT_WAIT.mul_f64(self.time_scale) {
+                anyhow::bail!(
+                    "{key}: rate limited for {:.0}s",
+                    wait.as_secs_f64() / self.time_scale
+                );
+            }
+            tokio::time::sleep_until(until).await;
         }
-        tokio::time::sleep_until(until).await;
-        Ok(())
     }
 
     /// A route whose bucket ran out waits for its reset.
@@ -350,7 +381,7 @@ impl Http {
 
     fn block(&self, key: &str, wait: Duration, global: bool) {
         let now = Instant::now();
-        let until = now + wait;
+        let until = now + wait.mul_f64(self.time_scale);
         let mut limits = self.limits.lock().unwrap();
         if global {
             limits.global_until = Some(limits.global_until.map_or(until, |at| at.max(until)));
@@ -571,6 +602,65 @@ mod tests {
             before.elapsed() >= Duration::from_millis(150),
             "{:?}",
             before.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cooldown_over_a_minute_is_waited_out_and_the_message_sent() {
+        // Discord's own example 429 asks for 64.57 s; the bot waits it out
+        // (on a clock shrunk a thousandfold) and sends, as serenity did.
+        let fake = FakeBoard::start(|_, index| {
+            if index == 0 {
+                Reply::Json(
+                    429,
+                    json!({"message": "You are being rate limited.", "retry_after": 64.57, "global": false}),
+                )
+            } else {
+                Reply::Json(200, sent_reply())
+            }
+        })
+        .await;
+        let http = Http::for_tests(TOKEN, &fake.url).with_time_scale(0.001);
+        let started = std::time::Instant::now();
+        let sent = http.send_message(10, "the answer", None).await.unwrap();
+        assert_eq!(sent.id, 900);
+        assert_eq!(fake.seen().len(), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(64),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_already_waiting_honours_a_global_limit_that_arrives_meanwhile() {
+        let fake = FakeBoard::start(|seen, index| match seen.path.as_str() {
+            "/channels/10/messages" if index == 0 => Reply::Json(
+                429,
+                json!({"message": "limited", "retry_after": 0.4, "global": true}),
+            ),
+            "/channels/10/messages" => Reply::Json(200, sent_reply()),
+            _ => Reply::Json(200, json!({"id": "2", "type": 0, "guild_id": "1"})),
+        })
+        .await;
+        let http = Arc::new(Http::for_tests(TOKEN, &fake.url));
+        // The channel lookup's route is blocked for 100 ms, so it sleeps.
+        http.block("GET /channels/2", Duration::from_millis(100), false);
+        let started = std::time::Instant::now();
+        let waiting = {
+            let http = http.clone();
+            tokio::spawn(async move {
+                http.get_channel(2).await.unwrap();
+                started.elapsed()
+            })
+        };
+        // While it sleeps, another call gets a global 429 for 400 ms.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        http.send_message(10, "hi", None).await.unwrap();
+        let sent_after = waiting.await.unwrap();
+        assert!(
+            sent_after >= Duration::from_millis(380),
+            "the lookup went out during the global cooldown, after {sent_after:?}"
         );
     }
 

@@ -14,8 +14,8 @@
 //! - Resume (op 6) on `resume_gateway_url` with `session_id` and the last
 //!   sequence after: a lost connection, a close code that allows it,
 //!   Reconnect (op 7), or Invalid Session (op 9) with `d: true`. Op 9 with
-//!   `d: false`, close codes 4003, 4007 and 4009, and a resume that
-//!   connects but does not resume start a new session ("Resuming").
+//!   `d: false` and close codes 4003, 4007 and 4009 start a new session
+//!   ("Resuming"); every other outcome of a resume keeps the session.
 //! - Close codes 4004 and 4010-4014 end the run: reconnecting cannot help
 //!   ("Gateway Close Event Codes" in opcodes-and-status-codes). Every other
 //!   loss reconnects with capped exponential backoff and jitter.
@@ -277,15 +277,11 @@ impl Gateway {
         let mut last_identify: Option<Instant> = None;
         loop {
             let (end, working) = match self.connect(&mut state, &mut last_identify).await {
+                // A resume that ends without one is tried again: only an
+                // explicit refusal (op 9 `false`, close codes 4003, 4007,
+                // 4009) ends the session ("Resuming").
                 Ok(Some((ws, resuming))) => {
-                    let (end, hello, working) =
-                        self.connection(ws, &mut state, resuming, on_event).await;
-                    if resuming && hello && !working && state.session.is_some() {
-                        // The resume connected but did not resume: start
-                        // over with a new session ("Handling a Disconnect").
-                        state.session = None;
-                    }
-                    (end, working)
+                    self.connection(ws, &mut state, resuming, on_event).await
                 }
                 Ok(None) => continue,
                 Err(end) => (end, false),
@@ -375,25 +371,28 @@ impl Gateway {
     }
 
     /// Serves one connection: Hello, Identify or Resume, heartbeats and
-    /// events, until it ends. Returns how, whether Hello arrived, and
-    /// whether the session became ready (`READY` or `RESUMED`).
+    /// events, until it ends. Returns how, and whether the session became
+    /// ready (`READY` or `RESUMED`).
     async fn connection(
         &self,
         mut ws: WsStream,
         state: &mut State,
         resuming: bool,
         on_event: &(dyn Fn(Event) + Send + Sync),
-    ) -> (End, bool, bool) {
+    ) -> (End, bool) {
         let reconnect = |why: &str| End::Reconnect {
             why: why.to_string(),
             now: false,
         };
         let interval = match tokio::time::timeout(self.timing.hello_timeout, hello(&mut ws)).await {
             Ok(Ok(interval)) => interval,
-            Ok(Err(end)) => return (end, false, false),
+            Ok(Err(end)) => {
+                close(&mut ws, CLOSE_TO_RESUME).await;
+                return (end, false);
+            }
             Err(_) => {
                 close(&mut ws, CLOSE_TO_RESUME).await;
-                return (reconnect("the gateway sent no Hello"), false, false);
+                return (reconnect("the gateway sent no Hello"), false);
             }
         };
         let opening = match (&state.session, state.seq) {
@@ -418,7 +417,7 @@ impl Gateway {
             }
         };
         if ws.send(WsMessage::Text(opening.to_string())).await.is_err() {
-            return (reconnect("the gateway connection failed"), true, false);
+            return (reconnect("the gateway connection failed"), false);
         }
         let mut working = false;
         let mut acked = true;
@@ -428,10 +427,10 @@ impl Gateway {
                 () = tokio::time::sleep_until(next_beat) => {
                     if !acked {
                         close(&mut ws, CLOSE_TO_RESUME).await;
-                        return (reconnect("no heartbeat ACK from the gateway"), true, working);
+                        return (reconnect("no heartbeat ACK from the gateway"), working);
                     }
                     if send_heartbeat(&mut ws, state.seq).await.is_err() {
-                        return (reconnect("the gateway connection failed"), true, working);
+                        return (reconnect("the gateway connection failed"), working);
                     }
                     acked = false;
                     next_beat = Instant::now() + interval;
@@ -441,11 +440,11 @@ impl Gateway {
                         Some(Ok(WsMessage::Text(text))) => text,
                         Some(Ok(WsMessage::Close(frame))) => {
                             let code = frame.map(|f| u16::from(f.code));
-                            return (after_close(code, state), true, working);
+                            return (after_close(code, state), working);
                         }
                         Some(Ok(_)) => continue,
                         Some(Err(_)) | None => {
-                            return (reconnect("the gateway connection was lost"), true, working);
+                            return (reconnect("the gateway connection was lost"), working);
                         }
                     };
                     let Ok(envelope) = serde_json::from_str::<Envelope<IgnoredAny>>(&text) else {
@@ -474,7 +473,7 @@ impl Gateway {
                                     }
                                     None => {
                                         close(&mut ws, CLOSE_TO_RESUME).await;
-                                        return (End::NewSession("unreadable READY event".into()), true, working);
+                                        return (End::NewSession("unreadable READY event".into()), working);
                                     }
                                 },
                                 Some("RESUMED") => {
@@ -491,16 +490,12 @@ impl Gateway {
                         }
                         1 => {
                             if send_heartbeat(&mut ws, state.seq).await.is_err() {
-                                return (reconnect("the gateway connection failed"), true, working);
+                                return (reconnect("the gateway connection failed"), working);
                             }
                         }
                         7 => {
                             close(&mut ws, CLOSE_TO_RESUME).await;
-                            return (
-                                End::Reconnect { why: "Discord asked for a reconnect".into(), now: true },
-                                true,
-                                working,
-                            );
+                            return (asked_to_reconnect(), working);
                         }
                         9 => {
                             close(&mut ws, CLOSE_TO_RESUME).await;
@@ -510,7 +505,7 @@ impl Gateway {
                             } else {
                                 End::NewSession("Discord invalidated the session".into())
                             };
-                            return (end, true, working);
+                            return (end, working);
                         }
                         11 => acked = true,
                         _ => {}
@@ -521,17 +516,31 @@ impl Gateway {
     }
 }
 
-/// Waits for Hello and returns its heartbeat interval.
+fn asked_to_reconnect() -> End {
+    End::Reconnect {
+        why: "Discord asked for a reconnect".into(),
+        now: true,
+    }
+}
+
+/// Waits for Hello and returns its heartbeat interval. Reconnect (op 7)
+/// may come at any time, before Hello too: it ends the wait at once.
 async fn hello(ws: &mut WsStream) -> Result<Duration, End> {
     loop {
         match ws.next().await {
             Some(Ok(WsMessage::Text(text))) => {
-                let Ok(envelope) = serde_json::from_str::<Envelope<Hello>>(&text) else {
+                let Ok(envelope) = serde_json::from_str::<Envelope<IgnoredAny>>(&text) else {
                     continue;
                 };
-                if let (10, Some(hello)) = (envelope.op, envelope.d) {
-                    // A zero interval would heartbeat in a tight loop.
-                    return Ok(Duration::from_millis(hello.heartbeat_interval.max(10)));
+                match envelope.op {
+                    7 => return Err(asked_to_reconnect()),
+                    10 => {
+                        if let Some(hello) = data::<Hello>(&text) {
+                            // A zero interval would heartbeat in a tight loop.
+                            return Ok(Duration::from_millis(hello.heartbeat_interval.max(10)));
+                        }
+                    }
+                    _ => {}
                 }
             }
             Some(Ok(WsMessage::Close(frame))) => {
@@ -784,6 +793,11 @@ mod tests {
     }
 
     /// Hello, Identify and READY on a new connection; returns the Identify.
+    /// A heartbeat interval far beyond any test's deadline: at most one
+    /// beat goes out, so a missed ACK can never cause the reconnect a test
+    /// expects from something else.
+    const NO_BEATS: u64 = 600_000;
+
     async fn identified(fake: &mut Fake, interval_ms: u64) -> (ServerWs, Value) {
         let mut ws = fake.accept().await;
         send(&mut ws, hello(interval_ms)).await;
@@ -798,7 +812,7 @@ mod tests {
 
     async fn expect_resume(fake: &Fake, seq: u64) -> ServerWs {
         let mut ws = fake.accept().await;
-        send(&mut ws, hello(1000)).await;
+        send(&mut ws, hello(NO_BEATS)).await;
         let resume = receive(&mut ws, 6).await;
         assert_eq!(
             resume["d"],
@@ -888,26 +902,58 @@ mod tests {
     #[tokio::test]
     async fn reconnect_op_7_resumes_at_once() {
         let mut fake = start().await;
-        let (mut ws, _) = identified(&mut fake, 1000).await;
+        let (mut ws, _) = identified(&mut fake, NO_BEATS).await;
         send(&mut ws, json!({"op": 7, "d": null})).await;
         assert_eq!(closed_with(&mut ws).await, Some(CLOSE_TO_RESUME));
         expect_resume(&fake, 1).await;
     }
 
     #[tokio::test]
+    async fn reconnect_op_7_before_hello_resumes_at_once() {
+        let mut fake = start().await;
+        let (mut ws, _) = identified(&mut fake, NO_BEATS).await;
+        send(&mut ws, json!({"op": 7, "d": null})).await;
+        // The next connection gets op 7 before any Hello, and stays open.
+        let mut early = fake.accept().await;
+        let asked = Instant::now();
+        send(&mut early, json!({"op": 7, "d": null})).await;
+        expect_resume(&fake, 1).await;
+        assert!(
+            asked.elapsed() < timing().hello_timeout / 2,
+            "reconnected only after {:?}",
+            asked.elapsed()
+        );
+    }
+
+    #[tokio::test]
     async fn a_resumable_invalid_session_resumes() {
         let mut fake = start().await;
-        let (mut ws, _) = identified(&mut fake, 1000).await;
+        let (mut ws, _) = identified(&mut fake, NO_BEATS).await;
         send(&mut ws, json!({"op": 9, "d": true})).await;
         expect_resume(&fake, 1).await;
     }
 
     #[tokio::test]
+    async fn a_resumable_invalid_session_in_answer_to_resume_keeps_the_session() {
+        let mut fake = start().await;
+        let (mut ws, _) = identified(&mut fake, NO_BEATS).await;
+        send(&mut ws, json!({"op": 7})).await;
+        let mut resuming = fake.accept().await;
+        send(&mut resuming, hello(NO_BEATS)).await;
+        receive(&mut resuming, 6).await;
+        // Refused for now, but resumable: the next connection resumes the
+        // same session, so missed events are still replayed.
+        send(&mut resuming, json!({"op": 9, "d": true})).await;
+        expect_resume(&fake, 1).await;
+        assert_eq!(fake.gateway_bot_calls(), 1, "no new session was started");
+    }
+
+    #[tokio::test]
     async fn an_invalid_session_that_cannot_resume_identifies_again() {
         let mut fake = start().await;
-        let (mut ws, _) = identified(&mut fake, 1000).await;
+        let (mut ws, _) = identified(&mut fake, NO_BEATS).await;
         send(&mut ws, json!({"op": 9, "d": false})).await;
-        let (_, identify) = identified(&mut fake, 1000).await;
+        let (_, identify) = identified(&mut fake, NO_BEATS).await;
         assert_eq!(identify["op"], 2);
         assert_eq!(
             fake.gateway_bot_calls(),
@@ -921,22 +967,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_resume_starts_a_new_session() {
+    async fn a_resume_dropped_before_resumed_is_tried_again() {
         let mut fake = start().await;
-        let (mut ws, _) = identified(&mut fake, 1000).await;
+        let (mut ws, _) = identified(&mut fake, NO_BEATS).await;
         send(&mut ws, json!({"op": 7})).await;
         let mut ws = fake.accept().await;
-        send(&mut ws, hello(1000)).await;
+        send(&mut ws, hello(NO_BEATS)).await;
         receive(&mut ws, 6).await;
+        // Lost without a close code: Discord's rules say resume.
         drop(ws);
-        let (_, identify) = identified(&mut fake, 1000).await;
-        assert_eq!(identify["op"], 2);
+        expect_resume(&fake, 1).await;
+        assert_eq!(fake.gateway_bot_calls(), 1);
     }
 
     #[tokio::test]
     async fn a_non_fatal_close_resumes_and_a_session_close_identifies() {
         let mut fake = start().await;
-        let (mut ws, _) = identified(&mut fake, 1000).await;
+        let (mut ws, _) = identified(&mut fake, NO_BEATS).await;
         ws.close(Some(CloseFrame {
             code: CloseCode::from(4000),
             reason: "".into(),
@@ -950,7 +997,7 @@ mod tests {
         }))
         .await
         .unwrap();
-        let (_, identify) = identified(&mut fake, 1000).await;
+        let (_, identify) = identified(&mut fake, NO_BEATS).await;
         assert_eq!(identify["op"], 2);
     }
 
