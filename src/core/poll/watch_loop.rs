@@ -173,7 +173,7 @@ impl<S: EventSource> Watcher<S> {
             WatchStore::new(store, S::NAME, settings.store_key.clone(), label.clone())
         });
         let max = settings.max_runs_per_hour;
-        let state = WatchState::start_with(store, max, now, !S::BASELINE_FIRST_POLL).await;
+        let state = WatchState::start(store, max, now, !S::BASELINE_FIRST_POLL).await;
         let core = WatchCore {
             settings,
             label,
@@ -288,6 +288,11 @@ impl<S: EventSource> Watcher<S> {
     /// What the watch keeps between polls.
     pub fn state(&mut self) -> &mut WatchState<S::Key> {
         &mut self.state
+    }
+
+    /// The watch, with what its source caches in it.
+    pub fn watch(&mut self) -> &mut S::Watch {
+        &mut self.watch
     }
 }
 

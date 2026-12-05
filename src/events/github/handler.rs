@@ -1,21 +1,19 @@
-//! Selecting new events, the headers, prompts and skipped notice built from
-//! them, and the triage run.
+//! Selecting new events, and the headers, prompts and skipped notice built
+//! from them: GitHub's [`EventSource`].
 
 use std::collections::HashSet;
 
-use anyhow::Context;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::config::Destination;
-use crate::conversation::Route;
 use crate::core::untrusted::{self, UntrustedBlock, cap_head, cap_tail, sanitize_header_field};
-use crate::executor::{Executor, Job};
-use crate::poll::{self, PollHealth, WatchState};
-use crate::source::{self, Outcome, Rich, SILENCE_SENTINEL};
+use crate::events::{EventJob, EventSource, WatchSettings};
+use crate::poll;
+use crate::source::{Rich, SILENCE_SENTINEL};
 
 use super::api::{GH_LIST_LIMIT, GhClient, Issue, WorkflowRun};
 use super::config::{GithubEventKind, GithubWatch};
+use super::{GithubSource, WatchedRepo};
 
 /// A run's id, with the attempt when it is a re-run (`123` or `123 attempt 2`).
 fn run_label(run: &WorkflowRun) -> String {
@@ -365,168 +363,98 @@ pub async fn poll_watch_events(
     Ok(events)
 }
 
-/// Runs the triage agent for one GitHub event and renders its Discord message.
-pub async fn triage_event(
-    gh: &dyn GhClient,
-    repo: &str,
-    event: &GithubEvent,
-    route: &(dyn Route + Sync),
-    executor: &dyn Executor,
-) -> Outcome {
-    let (job, header, failed_header) = match event {
-        GithubEvent::CiFailure(run) => {
-            let log = match gh.failed_run_log(repo, run.database_id, run.attempt).await {
-                Ok(log) => log,
-                Err(err) => {
-                    eprintln!(
-                        "github {repo}: could not fetch failed log for run {}: {err:#}",
-                        run.database_id
-                    );
-                    format!("(failed log unavailable: {err})")
-                }
-            };
-            let job = Job {
-                project: route.project().to_path_buf(),
-                prompt: ci_failure_prompt(repo, run, &log),
-                title: format!("CI failed: {repo} #{}", run_label(run)),
-                worktree: None,
-                continue_from: None,
-            };
-            (
-                job,
-                ci_failure_line("🚨 CI failed", repo, run),
-                ci_failure_line("⚠️ Triage failed for CI failure", repo, run),
-            )
+#[async_trait]
+impl EventSource for GithubSource {
+    const NAME: &'static str = "github";
+    const TITLE: &'static str = "GitHub";
+    type Watch = WatchedRepo;
+    type Event = GithubEvent;
+    type Key = EventKey;
+
+    fn watches(&self) -> Vec<WatchedRepo> {
+        self.watches
+            .iter()
+            .cloned()
+            .map(WatchedRepo::from)
+            .collect()
+    }
+
+    fn settings(&self, watch: &WatchedRepo) -> WatchSettings {
+        let watch = &watch.config;
+        // The repo is validated config, never response text.
+        WatchSettings {
+            name: watch.repo.clone(),
+            store_key: watch.repo.clone(),
+            destination: watch.destination(),
+            poll_secs: watch.poll_secs,
+            max_runs_per_hour: watch.max_runs_per_hour,
+            looks_for: format!("{:?}", watch.events),
         }
-        GithubEvent::IssueOpened(issue) => {
-            let job = Job {
-                project: route.project().to_path_buf(),
+    }
+
+    /// Failed CI attempts by the time they failed, then opened issues by
+    /// the time they were opened, each oldest first.
+    async fn poll(
+        &self,
+        watch: &mut WatchedRepo,
+        since: DateTime<Utc>,
+    ) -> anyhow::Result<Vec<GithubEvent>> {
+        poll_watch_events(
+            self.gh.as_ref(),
+            &watch.config,
+            since,
+            &mut HashSet::new(),
+            &mut watch.default_branch,
+        )
+        .await
+    }
+
+    fn key(event: &GithubEvent) -> EventKey {
+        event.key()
+    }
+
+    fn describe(event: &GithubEvent) -> String {
+        format!("{:?}", event.key())
+    }
+
+    /// Fetches a failed attempt's log for the prompt; without it the prompt
+    /// says so.
+    async fn job(&self, watch: &WatchedRepo, event: &GithubEvent) -> EventJob {
+        let repo = &watch.config.repo;
+        match event {
+            GithubEvent::CiFailure(run) => {
+                let log = match self
+                    .gh
+                    .failed_run_log(repo, run.database_id, run.attempt)
+                    .await
+                {
+                    Ok(log) => log,
+                    Err(err) => {
+                        eprintln!(
+                            "github {repo}: could not fetch failed log for run {}: {err:#}",
+                            run.database_id
+                        );
+                        format!("(failed log unavailable: {err})")
+                    }
+                };
+                EventJob {
+                    prompt: ci_failure_prompt(repo, run, &log),
+                    title: format!("CI failed: {repo} #{}", run_label(run)),
+                    header: ci_failure_line("🚨 CI failed", repo, run),
+                    failed_header: ci_failure_line("⚠️ Triage failed for CI failure", repo, run),
+                }
+            }
+            GithubEvent::IssueOpened(issue) => EventJob {
                 prompt: issue_opened_prompt(repo, issue),
                 title: format!("Issue #{}: {repo}", issue.number),
-                worktree: None,
-                continue_from: None,
-            };
-            (
-                job,
-                issue_line("📝 New issue", repo, issue),
-                issue_line("⚠️ Triage failed for issue", repo, issue),
-            )
-        }
-    };
-
-    source::run_proactive_job(&job, route.executor(), executor, &header, &failed_header).await
-}
-
-struct GithubHandler<'a> {
-    gh: &'a dyn GhClient,
-    watch: &'a GithubWatch,
-    route: &'a (dyn Route + Sync),
-    recheck: Option<&'a dyn poll::Recheck>,
-    executor: &'a dyn Executor,
-}
-
-#[async_trait]
-impl poll::EventHandler<GithubEvent> for GithubHandler<'_> {
-    fn describe(&self, event: &GithubEvent) -> String {
-        format!("{:?} in {}", event.key(), self.route.project().display())
-    }
-
-    async fn triage(&self, event: &GithubEvent) -> Outcome {
-        triage_event(self.gh, &self.watch.repo, event, self.route, self.executor).await
-    }
-
-    fn skipped_notice(&self, skipped: &[GithubEvent]) -> Rich {
-        skipped_events_rich(&self.watch.repo, self.watch.max_runs_per_hour, skipped)
-    }
-
-    async fn ready(&self) -> bool {
-        match self.recheck {
-            Some(recheck) => recheck.still_valid(self.route).await,
-            None => true,
+                header: issue_line("📝 New issue", repo, issue),
+                failed_header: issue_line("⚠️ Triage failed for issue", repo, issue),
+            },
         }
     }
-}
 
-/// One poll of one watch at the clock's time: selects the new events, stores
-/// them as seen with the cutoff, and starts their runs under the cap. A
-/// failed poll is reported through `health`; only a missing route or
-/// executor (`resolve`) is an error.
-#[allow(clippy::too_many_arguments)]
-pub async fn poll_and_act<'a>(
-    gh: &dyn GhClient,
-    watch: &GithubWatch,
-    state: &mut WatchState<EventKey>,
-    health: &mut PollHealth,
-    cached_default_branch: &mut Option<String>,
-    now: &(dyn Fn() -> DateTime<Utc> + Sync),
-    resolve: impl FnOnce() -> anyhow::Result<(&'a (dyn Route + Sync), &'a dyn Executor)>,
-    poster: &dyn poll::Poster,
-    destination: &Destination,
-    recheck: Option<&dyn poll::Recheck>,
-) -> anyhow::Result<()> {
-    let label = format!("github {}", watch.repo);
-    let polled_at = now();
-    let since = state.since(polled_at);
-    match poll_watch_events(
-        gh,
-        watch,
-        since,
-        state.seen.keys_mut(),
-        cached_default_branch,
-    )
-    .await
-    {
-        Ok(events) => {
-            health.on_success();
-            let keys: Vec<EventKey> = events.iter().map(GithubEvent::key).collect();
-            state.after_poll(&keys, polled_at).await;
-            if events.is_empty() {
-                state.finish_poll(polled_at).await;
-                return Ok(());
-            }
-            let (route, executor) =
-                resolve().with_context(|| format!("github watch for {}", watch.repo))?;
-            let handler = GithubHandler {
-                gh,
-                watch,
-                route,
-                recheck,
-                executor,
-            };
-            let store = state.store().cloned();
-            let unrun = poll::act_on_events_at(
-                events,
-                &mut state.budget,
-                store.as_ref(),
-                &|event: &GithubEvent| poll::StoredKey::to_stored(&event.key()),
-                now,
-                watch.max_runs_per_hour,
-                &handler,
-                poster,
-                destination,
-                &label,
-            )
-            .await;
-            if unrun.is_empty() {
-                state.finish_poll(polled_at).await;
-            } else {
-                // Picked up again once the target resolves (within the
-                // catch-up window); the cutoff stays where it was.
-                let keys: Vec<_> = unrun.iter().map(GithubEvent::key).collect();
-                state.seen.forget(&keys);
-            }
-        }
-        Err(err) => {
-            poll::report_poll_failure(
-                health,
-                poster,
-                destination,
-                &label,
-                Rich::new().text("GitHub polling for ").code(&watch.repo),
-                &err,
-            )
-            .await;
-        }
+    fn skipped_notice(&self, watch: &WatchedRepo, skipped: &[GithubEvent]) -> Rich {
+        let watch = &watch.config;
+        skipped_events_rich(&watch.repo, watch.max_runs_per_hour, skipped)
     }
-    Ok(())
 }

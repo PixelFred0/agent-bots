@@ -207,7 +207,8 @@ async fn main() -> anyhow::Result<()> {
         sources.push(Box::new(ScheduleSource::new(proactive.clone())));
     }
     if !config.github.watch.is_empty() {
-        sources.push(Box::new(GithubSource::new(
+        sources.push(Box::new(poll::WatchLoop::new(
+            GithubSource::new(&config),
             proactive.clone(),
             store.clone(),
         )));

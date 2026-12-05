@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::poll::WatchStore;
 use crate::test_support::poll::RecordingPoster;
 
 /// `gh issue list` JSON for issues `(number, created at)`.
@@ -30,32 +31,20 @@ fn issue_watch(cap: usize) -> GithubWatch {
     }
 }
 
-fn issue_route() -> ChannelRoute {
-    ChannelRoute {
-        require_mention: Some(true),
-        channel_id: 1002,
-        conversation: crate::config::ConversationMode::Continue,
-        project: PathBuf::from("/code/my-app"),
-        executor: ExecutorKind::Claude,
-        worktree: None,
-    }
-}
-
 /// Starts a watch the way the daemon does after a restart: a new `Store`
 /// on the same file and new in-memory state.
 async fn start_watch(
     dir: &tempfile::TempDir,
     cap: usize,
     now: DateTime<Utc>,
-) -> WatchState<EventKey> {
+) -> Watcher<GithubSource> {
     let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-    let store = WatchStore::new(store, "github", "owner/name".into(), "test".into());
-    WatchState::start(Some(store), cap, now).await
+    watcher(&issue_watch(cap), Some(store), now).await
 }
 
 /// One poll at `now` of issues `issues`; returns the issue numbers run.
 async fn poll_issues_at(
-    state: &mut WatchState<EventKey>,
+    state: &mut Watcher<GithubSource>,
     cap: usize,
     issues: &[(u64, DateTime<Utc>)],
     now: DateTime<Utc>,
@@ -67,33 +56,15 @@ async fn poll_issues_at(
         issues_json: issues_json(issues),
         failed_log: "",
     };
-    let executor = RecordingExecutor {
+    let executor = Arc::new(RecordingExecutor {
         reply: "Looked at it.".into(),
         reference: None,
         jobs: Mutex::new(Vec::new()),
-    };
-    let route = issue_route();
-    poll_and_act(
-        &gh,
-        &issue_watch(cap),
-        state,
-        &mut PollHealth::default(),
-        &mut None,
-        &|| now,
-        || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
-        poster,
-        &Destination::Discord(1002),
-        None,
-    )
-    .await
-    .unwrap();
-    executor
-        .jobs
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|job| job.title)
-        .collect()
+    });
+    *state.watch() = issue_watch(cap).into();
+    tick(state, gh, executor.clone(), poster, now).await;
+    let jobs = executor.jobs.lock().unwrap();
+    jobs.iter().map(|job| job.title.clone()).collect()
 }
 
 #[tokio::test]
@@ -107,32 +78,25 @@ async fn a_watch_posts_to_a_cookout_channel_as_its_agent_and_mentions_nobody() {
         issues_json: Box::leak(issues.into_boxed_str()),
         failed_log: "",
     };
-    let executor = RecordingExecutor {
+    let executor = Arc::new(RecordingExecutor {
         reply: "Ask @bob, see the log.".into(),
         reference: None,
         jobs: Mutex::new(Vec::new()),
-    };
-    let route = issue_route();
+    });
     let poster = RecordingPoster::default();
-    let destination = Destination::Cookout {
-        agent: "owner/shop".into(),
-        channel: "ops".into(),
-    };
-    let mut state = WatchState::start(None, 6, t0).await;
-    poll_and_act(
-        &gh,
-        &issue_watch(6),
+    let mut watch = issue_watch(6);
+    watch.channel_id = None;
+    watch.cookout_agent = Some("owner/shop".into());
+    watch.cookout_channel = Some("ops".into());
+    let mut state = watcher(&watch, None, t0).await;
+    tick(
         &mut state,
-        &mut PollHealth::default(),
-        &mut None,
-        &|| t0 + TimeDelta::minutes(5),
-        || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
+        gh,
+        executor.clone(),
         &poster,
-        &destination,
-        None,
+        t0 + TimeDelta::minutes(5),
     )
-    .await
-    .unwrap();
+    .await;
 
     let posts = poster.cookout_posts.lock().unwrap().clone();
     assert_eq!(posts.len(), 1);
@@ -153,7 +117,7 @@ async fn a_watch_posts_to_a_cookout_channel_as_its_agent_and_mentions_nobody() {
     );
     // The untrusted-data block and the run budget are the same as for
     // any destination.
-    let jobs = executor.jobs.into_inner().unwrap();
+    let jobs = executor.jobs.lock().unwrap();
     assert!(jobs[0].prompt.contains("<<<UNTRUSTED_GITHUB_DATA>>>"));
     assert!(poster.posts.lock().unwrap().is_empty());
     assert!(poster.slack_posts.lock().unwrap().is_empty());
@@ -299,25 +263,9 @@ async fn a_crash_during_a_run_leaves_the_unstarted_events_for_the_next_start() {
         failed_log: "",
     };
     let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
-    let executor = HangingExecutor { started: tx };
-    let route = issue_route();
+    let executor = Arc::new(HangingExecutor { started: tx });
     let poster = RecordingPoster::default();
-    let watch = issue_watch(5);
-    let mut health = PollHealth::default();
-    let mut branch = None;
-    let clock = || at(5);
-    let poll = poll_and_act(
-        &gh,
-        &watch,
-        &mut state,
-        &mut health,
-        &mut branch,
-        &clock,
-        || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
-        &poster,
-        &Destination::Discord(1002),
-        None,
-    );
+    let poll = tick(&mut state, gh, executor, &poster, at(5));
     // The daemon dies while the first run is in progress.
     tokio::select! {
         _ = poll => panic!("the run never finishes"),
@@ -358,7 +306,7 @@ async fn a_restart_picks_up_issues_listed_late_around_the_cutoff() {
 
 /// One poll of failed runs on main at `now`; returns how many ran.
 async fn poll_runs_at(
-    state: &mut WatchState<EventKey>,
+    state: &mut Watcher<GithubSource>,
     runs: &'static str,
     now: DateTime<Utc>,
 ) -> usize {
@@ -371,27 +319,21 @@ async fn poll_runs_at(
     let mut watch = issue_watch(5);
     watch.events = vec![GithubEventKind::CiFailure];
     watch.branches = Some(vec!["main".into()]);
-    let executor = RecordingExecutor {
+    let executor = Arc::new(RecordingExecutor {
         reply: "Looked at it.".into(),
         reference: None,
         jobs: Mutex::new(Vec::new()),
-    };
-    let route = issue_route();
-    poll_and_act(
-        &gh,
-        &watch,
+    });
+    *state.watch() = watch.into();
+    tick(
         state,
-        &mut PollHealth::default(),
-        &mut None,
-        &|| now,
-        || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
+        gh,
+        executor.clone(),
         &RecordingPoster::default(),
-        &Destination::Discord(1002),
-        None,
+        now,
     )
-    .await
-    .unwrap();
-    executor.jobs.into_inner().unwrap().len()
+    .await;
+    executor.jobs.lock().unwrap().len()
 }
 
 #[tokio::test]
@@ -443,7 +385,13 @@ async fn each_failed_attempt_is_reported_once_whenever_it_happens() {
             poll_runs_at(&mut state, stale, later + TimeDelta::minutes(1)).await,
             0
         );
-        assert!(state.seen.keys_mut().contains(&EventKey::CiFailure(7, 2)));
+        assert!(
+            state
+                .state()
+                .seen
+                .keys_mut()
+                .contains(&EventKey::CiFailure(7, 2))
+        );
     }
     // A third attempt that fails now is new.
     let later = at(65 + 20 * 24 * 60);
@@ -468,7 +416,13 @@ async fn a_run_id_stored_by_an_older_build_counts_as_its_first_attempt() {
         watch.set_cutoff(at(5)).await;
     }
     let mut state = start_watch(&dir, 5, at(10)).await;
-    assert!(state.seen.keys_mut().contains(&EventKey::CiFailure(7, 1)));
+    assert!(
+        state
+            .state()
+            .seen
+            .keys_mut()
+            .contains(&EventKey::CiFailure(7, 1))
+    );
     // The failure it reported is not reported again after the upgrade.
     let first = attempt_json(1, at(1), at(4));
     assert_eq!(poll_runs_at(&mut state, first, at(11)).await, 0);
@@ -501,10 +455,9 @@ async fn without_a_store_a_watch_keeps_its_state_in_memory() {
     let blocker = dir.path().join("state");
     std::fs::write(&blocker, "not a folder").unwrap();
     let store = Arc::new(Store::open_or_unavailable(&blocker.join("state.db")));
-    let watch = WatchStore::new(store, "github", "owner/name".into(), "test".into());
     let t0 = utc("2026-12-01T10:00:00Z");
     let at = |minutes| t0 + TimeDelta::minutes(minutes);
-    let mut state = WatchState::start(Some(watch), 5, t0).await;
+    let mut state = watcher(&issue_watch(5), Some(store), t0).await;
     let failed = attempt_json(1, at(1), at(4));
     assert_eq!(poll_runs_at(&mut state, failed, at(5)).await, 1);
     assert_eq!(poll_runs_at(&mut state, failed, at(6)).await, 0, "once");
@@ -532,7 +485,7 @@ async fn issue_rows_are_still_cleaned_up_after_25_hours() {
             .await;
     }
     let mut state = start_watch(&dir, 5, t0 + TimeDelta::hours(26)).await;
-    let seen = state.seen.keys_mut();
+    let seen = state.state().seen.keys_mut();
     assert!(!seen.contains(&EventKey::IssueOpened(4)));
     assert!(seen.contains(&EventKey::CiFailure(7, 1)));
 }

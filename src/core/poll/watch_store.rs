@@ -316,17 +316,13 @@ pub struct WatchState<K> {
 
 impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
     /// Loads the watch's stored state (after deleting old rows) or, without
-    /// a store or when it cannot be read, starts empty from `now`.
-    pub async fn start(store: Option<WatchStore>, max_per_hour: usize, now: DateTime<Utc>) -> Self {
-        Self::start_with(store, max_per_hour, now, true).await
-    }
-
-    /// [`Self::start`] when `first_cutoff`. Without it, for a watch that must
-    /// know whether it has ever completed a poll ([`Self::has_polled`]), a
-    /// new watch stores no cutoff until its first poll is done
-    /// ([`Self::finish_first_poll`]), so a restart before that still counts
-    /// as never polled.
-    pub async fn start_with(
+    /// a store or when it cannot be read, starts empty from `now`. With
+    /// `first_cutoff`, a new watch stores `now` as its cutoff. Without it,
+    /// for a watch that must know whether it has ever completed a poll
+    /// ([`Self::has_polled`]), a new watch stores no cutoff until its first
+    /// poll is done ([`Self::finish_first_poll`]), so a restart before that
+    /// still counts as never polled.
+    pub async fn start(
         store: Option<WatchStore>,
         max_per_hour: usize,
         now: DateTime<Utc>,
