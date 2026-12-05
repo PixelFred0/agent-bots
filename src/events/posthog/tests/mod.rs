@@ -5,22 +5,24 @@ mod config;
 mod dry_run;
 mod handler;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Url;
 
 use super::*;
-use crate::config::Destination;
 use crate::config::{ChannelRoute, ConversationMode, ExecutorKind};
 use crate::core::http::{HttpResponse, Request, Transport};
 use crate::discord;
 use crate::executor::{Executor, Job};
 use crate::executor::{ProgressSender, RunOutput};
-use crate::poll::{self, StoredKey};
-use crate::source::{Outcome, SILENCE_SENTINEL};
+use crate::executors::claude::config::PermissionMode;
+use crate::poll::{self, StoredKey, Watcher};
+use crate::source::{ProactiveRunner, SILENCE_SENTINEL};
+use crate::store::Store;
 use crate::test_support::poll::{RecordingPoster, utc};
 
 const ID_A: &str = "01890000-0000-7000-8000-00000000000a";
@@ -232,10 +234,29 @@ fn route() -> ChannelRoute {
     }
 }
 
-async fn start_watch(dir: &tempfile::TempDir, now: DateTime<Utc>) -> WatchState<IssueId> {
+/// A runner whose config sends Discord channel 1002 to [`route`] (claude in
+/// plan mode), with `executor` as its claude.
+fn runner(executor: Arc<RecordingExecutor>) -> ProactiveRunner {
+    let mut config: Config =
+        toml::from_str("prompt_template = \"{task}\"\n[discord]\nallowed_user_ids = [1]").unwrap();
+    config.discord.channels = vec![route()];
+    config.executors.claude.permission_mode = PermissionMode::Plan;
+    let executor: Arc<dyn Executor> = executor;
+    let executors = HashMap::from([(ExecutorKind::Claude, executor)]);
+    ProactiveRunner::new("unused", Arc::new(config), Arc::new(executors))
+}
+
+fn source(responses: Vec<PosthogResponse>) -> PosthogSource {
+    PosthogSource::with_client(
+        PosthogClient::new(FakeTransport::new(responses), base()),
+        vec![watch()],
+    )
+}
+
+/// A watcher for [`watch`] whose state lives in `dir`'s store.
+async fn start_watch(dir: &tempfile::TempDir, now: DateTime<Utc>) -> Watcher<PosthogSource> {
     let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
-    let store = WatchStore::new(store, "posthog", watch_key(&watch()), "test".into());
-    WatchState::start_lazy(Some(store), DEFAULT_MAX_RUNS_PER_HOUR, now).await
+    Watcher::start(&source(Vec::new()), watch(), Some(store), now).await
 }
 
 struct Poll {
@@ -243,33 +264,45 @@ struct Poll {
     posts: Vec<String>,
 }
 
+/// One poll through core's watch loop at `now`, with `responses` serving
+/// PostHog.
 async fn poll_at(
-    state: &mut WatchState<IssueId>,
+    state: &mut Watcher<PosthogSource>,
     responses: Vec<PosthogResponse>,
     now: DateTime<Utc>,
 ) -> Poll {
-    let client = PosthogClient::new(FakeTransport::new(responses), base());
-    let executor = RecordingExecutor {
-        reply: "`getUser` reads `user.id` before the null check.".into(),
-        jobs: Mutex::new(Vec::new()),
-    };
-    let route = route();
-    let poster = RecordingPoster::default();
-    poll_and_act(
-        &client,
-        &watch(),
+    poll_with(
         state,
-        &mut PollHealth::default(),
-        &|| now,
-        || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
-        &poster,
-        &Destination::Discord(1002),
-        None,
+        responses,
+        now,
+        "`getUser` reads `user.id` before the null check.",
     )
     .await
-    .unwrap();
+}
+
+/// [`poll_at`] with the agent answering `reply`.
+async fn poll_with(
+    state: &mut Watcher<PosthogSource>,
+    responses: Vec<PosthogResponse>,
+    now: DateTime<Utc>,
+    reply: &str,
+) -> Poll {
+    let executor = Arc::new(RecordingExecutor {
+        reply: reply.into(),
+        jobs: Mutex::new(Vec::new()),
+    });
+    let poster = RecordingPoster::default();
+    state
+        .tick(
+            &source(responses),
+            &runner(executor.clone()),
+            &poster,
+            &|| now,
+        )
+        .await
+        .unwrap();
     Poll {
-        jobs: executor.jobs.into_inner().unwrap(),
+        jobs: std::mem::take(&mut *executor.jobs.lock().unwrap()),
         posts: poster
             .posts
             .into_inner()

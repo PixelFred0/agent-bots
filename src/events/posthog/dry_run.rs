@@ -13,7 +13,7 @@ use crate::poll::{self, StoredKey};
 use super::api::{IssueId, PosthogClient, PosthogIssue};
 use super::client_for;
 use super::config::PosthogWatch;
-use super::handler::{issue_header, watch_key};
+use super::{issue_header, watch_key};
 
 /// What a running watch would do with a big issue on its next poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +139,7 @@ pub(super) fn ms(at: DateTime<Utc>) -> i64 {
     at.timestamp_millis()
 }
 
-/// One watch's stored state, as [`WatchState::start_lazy`] would load it,
+/// One watch's stored state, as the watch loop would load it at start,
 /// through the read-only connection.
 pub(super) fn read_state(
     connection: &rusqlite::Connection,

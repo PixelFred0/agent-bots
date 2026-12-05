@@ -321,19 +321,11 @@ impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
         Self::start_with(store, max_per_hour, now, true).await
     }
 
-    /// [`Self::start`] for a watch that must know whether it has ever
-    /// completed a poll ([`Self::has_polled`]): a new watch stores no cutoff
-    /// until its first poll is done ([`Self::finish_first_poll`]), so a
-    /// restart before that still counts as never polled.
-    pub async fn start_lazy(
-        store: Option<WatchStore>,
-        max_per_hour: usize,
-        now: DateTime<Utc>,
-    ) -> Self {
-        Self::start_with(store, max_per_hour, now, false).await
-    }
-
-    /// [`Self::start`] when `first_cutoff`, else [`Self::start_lazy`].
+    /// [`Self::start`] when `first_cutoff`. Without it, for a watch that must
+    /// know whether it has ever completed a poll ([`Self::has_polled`]), a
+    /// new watch stores no cutoff until its first poll is done
+    /// ([`Self::finish_first_poll`]), so a restart before that still counts
+    /// as never polled.
     pub async fn start_with(
         store: Option<WatchStore>,
         max_per_hour: usize,
@@ -408,7 +400,7 @@ impl<K: StoredKey + Hash + Eq + Clone + Send + 'static> WatchState<K> {
     }
 
     /// Whether the watch has completed a poll before, here or before a
-    /// restart (only meaningful after [`Self::start_lazy`]).
+    /// restart (only meaningful when started without `first_cutoff`).
     pub fn has_polled(&self) -> bool {
         self.polled
     }

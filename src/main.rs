@@ -220,11 +220,11 @@ async fn main() -> anyhow::Result<()> {
         )));
     }
     if let Some(posthog_token) = posthog_token {
-        sources.push(Box::new(PosthogSource::new(
+        sources.push(Box::new(poll::WatchLoop::new(
+            PosthogSource::new(&config, posthog_token)?,
             proactive.clone(),
-            posthog_token,
             store.clone(),
-        )?));
+        )));
     }
     if config.follow_ups.enabled {
         sources.push(Box::new(followup::FollowUpSource::new(

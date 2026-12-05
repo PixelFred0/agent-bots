@@ -33,7 +33,8 @@ pub trait EventSource: Send + Sync + 'static {
 
     /// One watch from the source's config section.
     type Watch: Send + Sync + 'static;
-    type Event: Send + Sync + 'static;
+    /// Cloned only for the skipped-events notice.
+    type Event: Clone + Send + Sync + 'static;
     /// What makes an event the same one in a later poll or after a restart.
     type Key: StoredKey + Hash + Eq + Clone + Send + Sync + 'static;
 

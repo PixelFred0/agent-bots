@@ -117,15 +117,15 @@ async fn the_first_poll_records_big_issues_without_a_run() {
     let t0 = utc("2026-12-01T10:00:00Z");
     let at = |minutes| t0 + TimeDelta::minutes(minutes);
     let mut state = start_watch(&dir, t0).await;
-    assert!(!state.has_polled());
+    assert!(!state.state().has_polled());
     let first = poll_at(&mut state, both(&[(ID_A, 500, 50)]), at(5)).await;
     assert!(first.jobs.is_empty() && first.posts.is_empty());
-    assert!(state.has_polled());
+    assert!(state.state().has_polled());
     // After a restart: still known, still polled before; only a new big
     // issue runs.
     drop(state);
     let mut state = start_watch(&dir, at(30)).await;
-    assert!(state.has_polled());
+    assert!(state.state().has_polled());
     let next = poll_at(&mut state, both(&[(ID_A, 600, 60), (ID_B, 30, 1)]), at(35)).await;
     assert_eq!(next.jobs.len(), 1);
     assert!(next.jobs[0].title.contains(ID_B), "{}", next.jobs[0].title);
@@ -137,7 +137,7 @@ async fn a_restart_before_the_first_poll_still_takes_a_baseline() {
     let t0 = utc("2026-12-01T10:00:00Z");
     drop(start_watch(&dir, t0).await);
     let mut state = start_watch(&dir, t0 + TimeDelta::minutes(1)).await;
-    assert!(!state.has_polled());
+    assert!(!state.state().has_polled());
     let first = poll_at(
         &mut state,
         both(&[(ID_A, 500, 50)]),
@@ -217,12 +217,19 @@ async fn the_cap_runs_the_biggest_and_lists_the_rest_once() {
 
 #[tokio::test]
 async fn nothing_to_report_suppresses_the_message() {
-    let executor = RecordingExecutor {
-        reply: "NOTHING_TO_REPORT".into(),
-        jobs: Mutex::new(Vec::new()),
-    };
-    let outcome = triage_issue(&base(), &watch(), &issue(ID_A, 100, 1), &route(), &executor).await;
-    assert_eq!(outcome, Outcome::Silent);
+    let dir = tempfile::tempdir().unwrap();
+    let t0 = utc("2026-12-01T10:00:00Z");
+    let mut state = start_watch(&dir, t0).await;
+    poll_at(&mut state, nothing(), t0).await;
+    let polled = poll_with(
+        &mut state,
+        both(&[(ID_A, 100, 1)]),
+        t0 + TimeDelta::minutes(5),
+        "NOTHING_TO_REPORT",
+    )
+    .await;
+    assert_eq!(polled.jobs.len(), 1);
+    assert!(polled.posts.is_empty(), "{:?}", polled.posts);
 }
 
 #[tokio::test]
