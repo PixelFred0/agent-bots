@@ -6,6 +6,10 @@ description = "Proactive agent bots: chat mentions start coding-agent runs"
 license = "MIT"
 publish = false
 
+[workspace]
+members = [".", "tools/budgets"]
+default-members = [".", "tools/budgets"]
+
 [dependencies]
 anyhow = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -24,3 +28,15 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 tempfile = "3"
 # The cookout client tests run a small fake board on loopback.
 tokio = { version = "1", features = ["net"] }
+
+# Small and fast; see scripts/budgets for what is measured.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# Not "abort": the bot relies on unwinding. A panic in one message's task
+# ends that task and the bot keeps answering, a panicked `spawn_blocking`
+# store call comes back as an error, and the answer is still posted when
+# the follow-up parser panics.
+panic = "unwind"
+strip = true
