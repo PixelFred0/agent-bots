@@ -3,14 +3,12 @@
 //! mapped project, and the answer is posted in Discord (or Slack).
 
 mod config;
-mod conversation;
 mod cookout;
 mod core;
 mod discord;
 mod executor;
 mod followup;
 mod github;
-mod http;
 mod poll;
 mod posthog;
 mod register;
@@ -18,9 +16,12 @@ mod schedule;
 mod sentry;
 mod slack;
 mod source;
-mod store;
 #[cfg(test)]
 mod test_support;
+
+// Old paths for modules that moved into core/, so `crate::store::...` and
+// the like still resolve. The last slice of stage 2 removes these.
+use crate::core::{conversation, http, store};
 
 use std::path::PathBuf;
 use std::sync::Arc;
