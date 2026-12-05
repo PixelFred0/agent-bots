@@ -5,11 +5,12 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::executors::claude::config::{ClaudeConfig, PermissionMode};
+use crate::executors::t3::config::T3Config;
 use crate::github::{
     GithubConfig, MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_branch, validate_repo,
 };
@@ -385,108 +386,6 @@ pub struct ExecutorsConfig {
     pub t3: T3Config,
     #[serde(default)]
     pub claude: ClaudeConfig,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct T3Config {
-    #[serde(default = "default_t3_command")]
-    pub command: String,
-    /// Provider instance id; needs `model`.
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-}
-
-impl Default for T3Config {
-    fn default() -> Self {
-        Self {
-            command: default_t3_command(),
-            provider: None,
-            model: None,
-            timeout_secs: default_timeout_secs(),
-        }
-    }
-}
-
-impl T3Config {
-    pub fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout_secs)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClaudeConfig {
-    #[serde(default = "default_claude_command")]
-    pub command: String,
-    /// Passed as `--permission-mode`. This is the real limit on what a run can do.
-    #[serde(default)]
-    pub permission_mode: PermissionMode,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default = "default_timeout_secs")]
-    pub timeout_secs: u64,
-}
-
-impl Default for ClaudeConfig {
-    fn default() -> Self {
-        Self {
-            command: default_claude_command(),
-            permission_mode: PermissionMode::default(),
-            model: None,
-            timeout_secs: default_timeout_secs(),
-        }
-    }
-}
-
-impl ClaudeConfig {
-    pub fn timeout(&self) -> Duration {
-        Duration::from_secs(self.timeout_secs)
-    }
-}
-
-/// The values `claude --permission-mode` accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PermissionMode {
-    /// Edit files in the project; anything that would prompt (shell commands
-    /// not pre-allowed, for example) is denied.
-    #[default]
-    AcceptEdits,
-    Auto,
-    BypassPermissions,
-    Manual,
-    DontAsk,
-    Plan,
-}
-
-impl PermissionMode {
-    pub fn as_cli_arg(self) -> &'static str {
-        match self {
-            PermissionMode::AcceptEdits => "acceptEdits",
-            PermissionMode::Auto => "auto",
-            PermissionMode::BypassPermissions => "bypassPermissions",
-            PermissionMode::Manual => "manual",
-            PermissionMode::DontAsk => "dontAsk",
-            PermissionMode::Plan => "plan",
-        }
-    }
-}
-
-fn default_t3_command() -> String {
-    "t3".into()
-}
-
-fn default_claude_command() -> String {
-    "claude".into()
-}
-
-fn default_timeout_secs() -> u64 {
-    60 * 60
 }
 
 /// Where something sits in the config file, for error messages that must
