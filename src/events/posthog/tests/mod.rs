@@ -1,0 +1,265 @@
+//! The PostHog tests, by topic; the fixtures they share are here.
+
+mod api;
+mod config;
+mod dry_run;
+mod handler;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use reqwest::Url;
+
+use super::*;
+use crate::config::Destination;
+use crate::config::{ChannelRoute, ConversationMode, ExecutorKind};
+use crate::discord;
+use crate::executor::{Executor, Job};
+use crate::executor::{ProgressSender, RunOutput};
+use crate::poll::{self, StoredKey};
+use crate::source::{Outcome, SILENCE_SENTINEL};
+use crate::test_support::poll::{RecordingPoster, utc};
+
+const ID_A: &str = "01890000-0000-7000-8000-00000000000a";
+const ID_B: &str = "01890000-0000-7000-8000-00000000000b";
+const ISSUES_PATH: &str = "/api/projects/12345/error_tracking/query/issues/";
+
+/// Shape of the documented 200 response of "List all error tracking
+/// query issues" (Error tracking API reference), with example values.
+const PAGE_FIXTURE: &str = r#"{
+        "results": [
+            {
+                "id": "01890000-0000-7000-8000-00000000000A",
+                "name": "TypeError",
+                "description": "Cannot read properties of undefined (reading 'id')",
+                "status": "active",
+                "severity": "low",
+                "first_seen": "2026-11-30T08:00:00Z",
+                "last_seen": "2026-12-01T09:55:00Z",
+                "library": "web",
+                "source": "app/handlers/user.ts",
+                "assignee": {"id": "1", "type": "user"},
+                "aggregations": {
+                    "occurrences": 140.0,
+                    "users": 2,
+                    "sessions": 9,
+                    "volumeRange": [0.1],
+                    "volume_buckets": [{"label": "x", "value": 0}]
+                }
+            },
+            {
+                "id": "../../etc/passwd",
+                "name": "hostile id",
+                "aggregations": {"occurrences": 999, "users": 999, "sessions": 1}
+            },
+            {
+                "id": "01890000-0000-7000-8000-00000000000b",
+                "name": "RangeError",
+                "description": "small",
+                "status": "active",
+                "first_seen": "not a date",
+                "aggregations": {"occurrences": 3, "users": -4, "sessions": "x"}
+            }
+        ],
+        "hasMore": false,
+        "limit": 50,
+        "offset": 0,
+        "nextOffset": null
+    }"#;
+
+fn base() -> Url {
+    validate_base_url("https://eu.posthog.com").unwrap()
+}
+
+fn watch() -> PosthogWatch {
+    PosthogWatch {
+        project_id: 12345,
+        channel_id: Some(1002),
+        slack_channel_id: None,
+        cookout_agent: None,
+        cookout_channel: None,
+        min_occurrences: DEFAULT_MIN_OCCURRENCES,
+        min_users: DEFAULT_MIN_USERS,
+        window_hours: DEFAULT_WINDOW_HOURS,
+        poll_secs: DEFAULT_POLL_SECS,
+        max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
+    }
+}
+
+fn issue(id: &str, occurrences: u64, users: u64) -> PosthogIssue {
+    PosthogIssue {
+        id: IssueId::parse(id).unwrap(),
+        name: format!("Error {id}"),
+        description: "boom".into(),
+        status: "active".into(),
+        library: "web".into(),
+        first_seen: Some(utc("2026-11-30T08:00:00Z")),
+        last_seen: Some(utc("2026-12-01T09:55:00Z")),
+        occurrences,
+        users,
+        sessions: 1,
+    }
+}
+
+fn page_json(issues: &[(&str, u64, u64)], has_more: bool, next: Option<u64>) -> String {
+    let rows: Vec<serde_json::Value> = issues
+        .iter()
+        .map(|(id, occurrences, users)| {
+            serde_json::json!({
+                "id": id, "name": format!("Error {id}"), "description": "boom",
+                "status": "active", "library": "web",
+                "first_seen": "2026-11-30T08:00:00Z", "last_seen": "2026-12-01T09:55:00Z",
+                "aggregations": {"occurrences": occurrences, "users": users, "sessions": 1}
+            })
+        })
+        .collect();
+    serde_json::json!({"results": rows, "hasMore": has_more, "nextOffset": next}).to_string()
+}
+
+fn ok(body: &str) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        body: body.into(),
+        ..HttpResponse::default()
+    }
+}
+
+/// Serves canned responses in order and records each request.
+struct FakeTransport {
+    responses: Mutex<Vec<HttpResponse>>,
+    requests: Mutex<Vec<(Url, serde_json::Value)>>,
+}
+
+impl FakeTransport {
+    fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(responses),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The (orderBy, offset) of each request.
+    fn asked(&self) -> Vec<(String, u64)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| {
+                (
+                    body["orderBy"].as_str().unwrap().to_string(),
+                    body["offset"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[async_trait]
+impl Transport for FakeTransport {
+    async fn post_json(&self, url: &Url, body: &str) -> anyhow::Result<HttpResponse> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push((url.clone(), serde_json::from_str(body).unwrap()));
+        let mut responses = self.responses.lock().unwrap();
+        assert!(!responses.is_empty(), "unexpected request {url} {body}");
+        Ok(responses.remove(0))
+    }
+}
+
+/// Two empty pages: the answer to a poll with no big issue.
+fn nothing() -> Vec<HttpResponse> {
+    vec![
+        ok(&page_json(&[], false, None)),
+        ok(&page_json(&[], false, None)),
+    ]
+}
+
+/// One poll's responses: the same rows for both orderings.
+fn both(rows: &[(&str, u64, u64)]) -> Vec<HttpResponse> {
+    let mut by_occurrences = rows.to_vec();
+    by_occurrences.sort_by_key(|row| std::cmp::Reverse(row.1));
+    let mut by_users = rows.to_vec();
+    by_users.sort_by_key(|row| std::cmp::Reverse(row.2));
+    vec![
+        ok(&page_json(&by_occurrences, false, None)),
+        ok(&page_json(&by_users, false, None)),
+    ]
+}
+
+struct RecordingExecutor {
+    reply: String,
+    jobs: Mutex<Vec<Job>>,
+}
+
+#[async_trait]
+impl Executor for RecordingExecutor {
+    async fn run(&self, job: &Job, _progress: &ProgressSender) -> anyhow::Result<RunOutput> {
+        self.jobs.lock().unwrap().push(job.clone());
+        Ok(RunOutput {
+            reply: self.reply.clone(),
+            reference: Some("session-abc-123".into()),
+        })
+    }
+}
+
+fn route() -> ChannelRoute {
+    ChannelRoute {
+        require_mention: Some(true),
+        channel_id: 1002,
+        conversation: ConversationMode::Continue,
+        project: PathBuf::from("/code/example-project"),
+        executor: ExecutorKind::Claude,
+        worktree: None,
+    }
+}
+
+async fn start_watch(dir: &tempfile::TempDir, now: DateTime<Utc>) -> WatchState<IssueId> {
+    let store = Arc::new(Store::open(&dir.path().join("state.db")).unwrap());
+    let store = WatchStore::new(store, "posthog", watch_key(&watch()), "test".into());
+    WatchState::start_lazy(Some(store), DEFAULT_MAX_RUNS_PER_HOUR, now).await
+}
+
+struct Poll {
+    jobs: Vec<Job>,
+    posts: Vec<String>,
+}
+
+async fn poll_at(
+    state: &mut WatchState<IssueId>,
+    responses: Vec<HttpResponse>,
+    now: DateTime<Utc>,
+) -> Poll {
+    let client = PosthogClient::new(FakeTransport::new(responses), base());
+    let executor = RecordingExecutor {
+        reply: "`getUser` reads `user.id` before the null check.".into(),
+        jobs: Mutex::new(Vec::new()),
+    };
+    let route = route();
+    let poster = RecordingPoster::default();
+    poll_and_act(
+        &client,
+        &watch(),
+        state,
+        &mut PollHealth::default(),
+        &|| now,
+        || Ok((&route as &(dyn Route + Sync), &executor as &dyn Executor)),
+        &poster,
+        &Destination::Discord(1002),
+        None,
+    )
+    .await
+    .unwrap();
+    Poll {
+        jobs: executor.jobs.into_inner().unwrap(),
+        posts: poster
+            .posts
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect(),
+    }
+}

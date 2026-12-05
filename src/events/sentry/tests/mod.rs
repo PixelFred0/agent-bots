@@ -1,0 +1,209 @@
+//! The Sentry tests, by topic; the fixtures they share are here.
+
+mod api;
+mod handler;
+mod restarts;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use reqwest::Url;
+
+use super::*;
+use crate::config::ChannelRoute;
+use crate::config::Destination;
+use crate::config::{ConversationMode, ExecutorKind};
+use crate::discord;
+use crate::executor::{Executor, Job};
+use crate::executor::{ProgressSender, RunOutput};
+use crate::source::{Outcome, SILENCE_SENTINEL};
+use crate::test_support::poll::utc;
+
+/// Shape from Sentry's "List an Organization's Issues" example response,
+/// trimmed to the fields the source reads plus a few it ignores.
+const ISSUES_FIXTURE: &str = r#"[
+        {
+            "id": "4507",
+            "shortId": "EXAMPLE-PROJECT-2",
+            "title": "TypeError: Cannot read properties of undefined (reading 'id')",
+            "culprit": "app/handlers/user.ts in getUser",
+            "level": "error",
+            "count": "150",
+            "userCount": 12,
+            "firstSeen": "2026-12-01T00:20:00.123456Z",
+            "lastSeen": "2026-12-01T00:25:00Z",
+            "permalink": "https://example-org.sentry.io/issues/4507/",
+            "status": "unresolved",
+            "project": {"id": "2", "name": "example-project", "slug": "example-project", "platform": "node"},
+            "stats": {"24h": [[1764547200, 3]]}
+        },
+        {
+            "id": "4506",
+            "shortId": "EXAMPLE-PROJECT-1",
+            "title": "Deprecated call",
+            "culprit": "app/legacy.ts",
+            "level": "warning",
+            "count": "3",
+            "userCount": 1,
+            "firstSeen": "2026-12-01T00:10:00Z",
+            "permalink": "https://example-org.sentry.io/issues/4506/"
+        },
+        {
+            "id": "4500",
+            "title": "Old crash",
+            "level": "fatal",
+            "count": "999",
+            "userCount": 50,
+            "firstSeen": "2026-11-20T00:00:00Z",
+            "permalink": "https://example-org.sentry.io/issues/4500/"
+        },
+        {
+            "id": "../../etc",
+            "title": "hostile id",
+            "level": "error",
+            "firstSeen": "2026-12-01T00:30:00Z"
+        }
+    ]"#;
+
+/// Shape from Sentry's "Retrieve an Issue Event" example response.
+const EVENT_FIXTURE: &str = r#"{
+        "eventID": "9fac2ceed9344f2bbfdd1fdacb0ed9b1",
+        "groupID": "4507",
+        "title": "TypeError: Cannot read properties of undefined (reading 'id')",
+        "message": "",
+        "platform": "node",
+        "tags": [
+            {"key": "environment", "value": "production"},
+            {"key": "level", "value": "error"},
+            {"key": "handled", "value": "no"}
+        ],
+        "entries": [
+            {
+                "type": "exception",
+                "data": {
+                    "values": [
+                        {
+                            "type": "TypeError",
+                            "value": "Cannot read properties of undefined (reading 'id')",
+                            "stacktrace": {
+                                "frames": [
+                                    {"filename": "node:internal/process", "function": "processTicks", "lineNo": 95, "inApp": false},
+                                    {"filename": "app/routes.ts", "function": "handle", "lineNo": 40, "inApp": true},
+                                    {"filename": "app/handlers/user.ts", "function": "getUser", "lineNo": 12, "inApp": true}
+                                ],
+                                "framesOmitted": null,
+                                "hasSystemFrames": true
+                            },
+                            "mechanism": {"type": "onunhandledrejection", "handled": false}
+                        }
+                    ],
+                    "hasSystemFrames": true
+                }
+            },
+            {"type": "breadcrumbs", "data": {"values": []}}
+        ]
+    }"#;
+
+const ORG_ISSUES_PATH: &str = "/api/0/organizations/example-org/issues/";
+
+fn base() -> Url {
+    validate_base_url(DEFAULT_BASE_URL).unwrap()
+}
+
+fn watch() -> SentryWatch {
+    SentryWatch {
+        org: "example-org".into(),
+        project: "example-project".into(),
+        channel_id: Some(1002),
+        slack_channel_id: None,
+        cookout_agent: None,
+        cookout_channel: None,
+        environment: None,
+        min_level: SentryLevel::Error,
+        poll_secs: 120,
+        max_runs_per_hour: DEFAULT_MAX_RUNS_PER_HOUR,
+    }
+}
+
+fn issue(id: u64, title: &str, permalink: &str) -> SentryIssue {
+    SentryIssue {
+        id,
+        short_id: format!("EXAMPLE-PROJECT-{id}"),
+        title: title.into(),
+        culprit: "app/x.ts".into(),
+        level: "error".into(),
+        count: "1".into(),
+        user_count: 1,
+        first_seen: utc("2026-12-01T00:10:00Z"),
+        permalink: permalink.into(),
+    }
+}
+
+/// Serves canned responses by path and records each requested URL.
+struct FakeTransport {
+    responses: Mutex<Vec<(String, HttpResponse)>>,
+    requests: Mutex<Vec<Url>>,
+}
+
+impl FakeTransport {
+    fn new(responses: Vec<(&str, HttpResponse)>) -> Arc<Self> {
+        Arc::new(Self {
+            responses: Mutex::new(
+                responses
+                    .into_iter()
+                    .map(|(p, r)| (p.to_string(), r))
+                    .collect(),
+            ),
+            requests: Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl Transport for FakeTransport {
+    async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
+        self.requests.lock().unwrap().push(url.clone());
+        let mut responses = self.responses.lock().unwrap();
+        let i = responses
+            .iter()
+            .position(|(path, _)| path == url.path())
+            .unwrap_or_else(|| panic!("unexpected request {url}"));
+        Ok(responses.remove(i).1)
+    }
+}
+
+fn ok(body: &str) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        body: body.into(),
+        ..HttpResponse::default()
+    }
+}
+
+struct RecordingExecutor {
+    reply: String,
+    jobs: Mutex<Vec<Job>>,
+}
+
+#[async_trait]
+impl Executor for RecordingExecutor {
+    async fn run(&self, job: &Job, _progress: &ProgressSender) -> anyhow::Result<RunOutput> {
+        self.jobs.lock().unwrap().push(job.clone());
+        Ok(RunOutput {
+            reply: self.reply.clone(),
+            reference: Some("session-abc-123".into()),
+        })
+    }
+}
+
+fn route() -> ChannelRoute {
+    ChannelRoute {
+        require_mention: Some(true),
+        channel_id: 1002,
+        conversation: ConversationMode::Continue,
+        project: PathBuf::from("/code/example-project"),
+        executor: ExecutorKind::Claude,
+        worktree: None,
+    }
+}
