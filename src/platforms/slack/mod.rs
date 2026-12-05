@@ -12,8 +12,9 @@
 //! `<` and `>`).
 //!
 //! `connection` holds the Socket Mode loop, `api` the Web API client and
-//! its pacing, `handler` turns a mention into a run, and `render` writes the
-//! text the bot posts.
+//! its pacing, `handler` picks the mentions and is Slack's side of the
+//! shared answer flow ([`crate::conversation::ChatPlatform`]), and `render`
+//! writes the text the bot posts.
 
 pub mod api;
 pub mod config;
@@ -34,7 +35,7 @@ use crate::source::Source;
 use crate::store::Store;
 use api::{Paced, TokioClock, WebApi};
 use connection::{SocketMode, TlsConnector};
-use handler::{SeenEvents, SlackBot};
+use handler::{SeenEvents, Slack, SlackBot};
 
 pub use api::SlackApi;
 pub use connection::backoff;
@@ -136,7 +137,7 @@ impl Source for SlackSource {
             executors: self.executors,
             store: self.store,
             batches: Batches::new(self.locks),
-            api: self.paced,
+            platform: Slack { api: self.paced },
         };
         SocketMode {
             api: self.api,

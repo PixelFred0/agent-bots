@@ -6,15 +6,17 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::config::ExecutorKind;
+use crate::config::{Config, ConversationMode, ExecutorKind};
 use crate::conversation::{
-    FORGOTTEN_NOT_SAVED, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE, QUEUED_NOTE,
+    Batches, ConversationLocks, FORGOTTEN_NOT_SAVED, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE,
+    QUEUED_NOTE, is_reset_for,
 };
-use crate::executor::{Executor, Job, ProgressSender, RunOutput};
+use crate::executor::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
 use crate::platforms::slack::api::tests::*;
 use crate::platforms::slack::connection::tests::*;
 use crate::platforms::slack::connection::{SocketMessage, ack, parse_socket_message};
 use crate::platforms::slack::render::tests::*;
+use crate::store::{Conversation, Store};
 
 pub(in crate::platforms::slack) const BOT: &str = "U0EXAMPLEBOT";
 pub(in crate::platforms::slack) const USER: &str = "U0EXAMPLE01";
@@ -592,7 +594,7 @@ async fn mentions_start_then_continue_the_channel_run_and_threads_are_their_own(
         executors: Arc::new(executors),
         store: store.clone(),
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        api: api.clone(),
+        platform: Slack { api: api.clone() },
     });
     let (listener, _connector, task) = start(api.clone(), bot).await;
     let mut ws = accept(&listener).await;
@@ -713,7 +715,7 @@ async fn fresh_channels_start_a_new_run_for_every_mention() {
         executors: Arc::new(executors),
         store: Arc::new(Store::open_in_memory().unwrap()),
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        api,
+        platform: Slack { api },
     };
     let config = slack_config(Some(TEAM), ConversationMode::Fresh);
     for (i, ts) in ["1.1", "1.2"].iter().enumerate() {
@@ -752,7 +754,7 @@ async fn a_stored_run_from_another_project_or_invalid_is_not_continued() {
         executors: Arc::new(executors),
         store: store.clone(),
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        api: api.clone(),
+        platform: Slack { api: api.clone() },
     };
     let config = slack_config(Some(TEAM), ConversationMode::Continue);
     let mention = |ts: &str, text: &str| {
@@ -788,7 +790,7 @@ pub(in crate::platforms::slack) fn bot_with(
         executors: Arc::new(HashMap::from([(ExecutorKind::T3, executor)])),
         store: Arc::new(Store::open_in_memory().unwrap()),
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        api,
+        platform: Slack { api },
     }
 }
 
@@ -898,7 +900,7 @@ pub(in crate::platforms::slack) fn stored_reference(bot: &SlackBot) -> Option<St
 async fn the_queued_note_is_escaped_like_every_other_note() {
     let api = FakeApi::new(SOCKET_URL);
     let bot = bot_with(api.clone(), Arc::new(GateExecutor::default()));
-    let notes = SlackNotes(&bot);
+    let notes = &bot.platform;
     let mention = at("next", "1.1");
     notes.say_queued(&mention).await.unwrap();
     notes.say(&mention, "a & <b> > c").await.unwrap();

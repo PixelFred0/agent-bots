@@ -1,33 +1,25 @@
-//! Events: which ones become a [`Mention`], and [`SlackBot`], which turns a
-//! mention into a run and posts what happens.
+//! Events: which ones become a [`Mention`], and [`Slack`], Slack's side of
+//! the shared answer flow ([`SlackBot`] runs it for each mention).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
 
 use super::api::SlackApi;
 use super::connection::MentionHandler;
 use super::render::{
     MESSAGE_LIMIT, answer_messages, escape, message_body, render_footer, render_status,
 };
-use crate::config::{Config, ConversationMode, SlackChannel, SlackConfig};
+use crate::config::{ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, Batches, ConversationLocks, Decision, Platform, StatusNotes, Turn, TurnItem, TurnNotes,
-    TurnPolicy, decide_message, is_reset_for, project_name,
+    self, Conversations, FooterView, Platform, StatusView, TurnItem, TurnNotes, TurnPolicy,
 };
-use crate::executor::{Executors, Progress};
-use crate::followup;
-use crate::store::{Conversation, Store, valid_reference};
-
-/// How often the status message may be edited. `chat.update` is a Tier 3
-/// method (about 50 calls a minute); this keeps one run near 10.
-const STATUS_EDIT_EVERY: Duration = Duration::from_secs(6);
+use crate::executor::Job;
+use crate::platforms::ChatPlatform;
 
 /// How many event ids are remembered to drop Slack's redeliveries.
 const SEEN_EVENTS: usize = 2_000;
@@ -369,51 +361,21 @@ impl SeenEvents {
     }
 }
 
-/// Turns a mention into a run and posts what happens.
-pub struct SlackBot {
-    pub config: Arc<Config>,
-    pub executors: Arc<Executors>,
-    pub store: Arc<Store>,
+/// Slack's side of a conversation: its Web API, and how the bot's messages
+/// are written there. Every text is escaped: notes here, the status and
+/// the answer in [`render`](super::render).
+pub struct Slack {
     pub api: Arc<dyn SlackApi>,
-    /// The batches waiting in mention-free channels, and the conversation
-    /// locks they wait for.
-    pub batches: Batches<TurnItem<Mention>, String>,
 }
+
+/// Turns a mention into a run and posts what happens.
+pub type SlackBot = Conversations<Slack>;
 
 const PLATFORM: Platform = Platform::Slack;
 
-/// Slack's notes for [`conversation::take_turn`]. Every text is escaped,
-/// the queued note included (through the trait's `say_queued`).
-struct SlackNotes<'a>(&'a SlackBot);
-
-#[async_trait]
-impl TurnNotes for SlackNotes<'_> {
-    const PLATFORM: Platform = PLATFORM;
-    type Message = Mention;
-    type Note = String;
-
-    async fn say(&self, at: &Mention, text: &str) -> Option<String> {
-        self.0.say(at, &escape(text)).await
-    }
-
-    async fn update(&self, at: &Mention, ts: &String, text: &str) {
-        self.0.update(at, ts, &escape(text)).await
-    }
-
-    async fn remove(&self, at: &Mention, ts: &String) {
-        self.0.remove_note(at, ts).await
-    }
-}
-
-impl SlackBot {
-    /// The conversation locks, shared with the other adapters and the
-    /// follow-up source.
-    fn locks(&self) -> &Arc<ConversationLocks> {
-        self.batches.locks()
-    }
-
-    /// Posts bot-written text (already safe) in the mention's place.
-    async fn say(&self, mention: &Mention, text: &str) -> Option<String> {
+impl Slack {
+    /// Posts text that is already safe in the mention's place.
+    async fn post(&self, mention: &Mention, text: &str) -> Option<String> {
         let body = message_body(&mention.channel, text, mention.thread_ts.as_deref(), None);
         match self.api.post(body).await {
             Ok(ts) => Some(ts),
@@ -424,7 +386,8 @@ impl SlackBot {
         }
     }
 
-    async fn update(&self, mention: &Mention, ts: &str, text: &str) {
+    /// Replaces a posted message's text with text that is already safe.
+    async fn edit(&self, mention: &Mention, ts: &str, text: &str) {
         let body = message_body(&mention.channel, text, None, Some(ts));
         if let Err(err) = self.api.update(body).await {
             eprintln!(
@@ -433,112 +396,119 @@ impl SlackBot {
             );
         }
     }
+}
 
-    /// Waits for the conversation's turn (see [`conversation::take_turn`]):
-    /// a mention-free channel batches, elsewhere each mention queues on its
-    /// own. `None` when there is nothing more to do for this message.
-    async fn take_turn(
-        &self,
-        route: &SlackChannel,
-        id: &str,
-        mention: Mention,
-    ) -> Option<Turn<Mention>> {
-        let item = TurnItem {
-            task: mention.task.clone(),
-            mentions_bot: mention.mentions_bot,
-            msg: mention,
-        };
-        conversation::take_turn(
-            &self.batches,
-            &SlackNotes(self),
-            id,
-            item,
-            TurnPolicy {
-                batching: !route.require_mention,
-                when_full: Some(conversation::QUEUE_FULL_NOTE),
-            },
-        )
-        .await
+/// Slack's notes. Every text is escaped, the queued note included (through
+/// the trait's `say_queued`).
+#[async_trait]
+impl TurnNotes for Slack {
+    const PLATFORM: Platform = PLATFORM;
+    type Message = Mention;
+    type Note = String;
+
+    async fn say(&self, at: &Mention, text: &str) -> Option<String> {
+        self.post(at, &escape(text)).await
+    }
+
+    async fn update(&self, at: &Mention, ts: &String, text: &str) {
+        self.edit(at, ts, &escape(text)).await
     }
 
     /// Removes a queued note once its run starts (see
     /// [`conversation::remove_queued_note`]).
-    async fn remove_note(&self, mention: &Mention, ts: &str) {
-        conversation::remove_queued_note(
-            PLATFORM,
-            self.api.delete(&mention.channel, ts),
-            || async {
-                let body = message_body(
-                    &mention.channel,
-                    conversation::QUEUED_NOTE_STARTED,
-                    None,
-                    Some(ts),
-                );
-                self.api.update(body).await
-            },
-        )
+    async fn remove(&self, at: &Mention, ts: &String) {
+        conversation::remove_queued_note(PLATFORM, self.api.delete(&at.channel, ts), || async {
+            let body = message_body(
+                &at.channel,
+                conversation::QUEUED_NOTE_STARTED,
+                None,
+                Some(ts),
+            );
+            self.api.update(body).await
+        })
         .await;
     }
+}
 
-    async fn store_call<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Store) -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || f(&store)).await?
+#[async_trait]
+impl ChatPlatform for Slack {
+    type Route = SlackChannel;
+
+    /// `chat.update` is a Tier 3 method (about 50 calls a minute); this
+    /// keeps one run near 10.
+    const STATUS_EDIT_EVERY: Duration = Duration::from_secs(6);
+
+    fn log_run(&self, at: &Mention, executor: ExecutorKind, job: &Job) {
+        eprintln!(
+            "slack: user {} in channel {}: running {executor} in {}{}",
+            at.user,
+            at.channel,
+            job.project.display(),
+            if job.continue_from.is_some() {
+                " (continuing)"
+            } else {
+                ""
+            }
+        );
     }
 
-    /// Saves the conversation's run; returns whether it was saved. A failure
-    /// is logged and does not stop the run (the answer says it was not saved).
-    async fn remember(&self, id: &str, run: Conversation, route: &SlackChannel) -> bool {
-        if !self.store.is_open() {
-            // The answer already says conversation memory is unavailable.
-            return true;
-        }
-        let (key, project) = (id.to_string(), route.project.clone());
-        match self
-            .store_call(move |store| {
-                store.set_conversation(PLATFORM.store_name(), &key, &run, &project)
-            })
-            .await
-        {
-            Ok(()) => {
-                self.locks().saved(PLATFORM, id);
-                true
-            }
+    fn status(&self, view: &StatusView<'_>) -> String {
+        render_status(
+            view.executor,
+            view.project,
+            view.elapsed,
+            view.progress,
+            view.outcome,
+        )
+    }
+
+    async fn post_status(&self, at: &Mention, status: &str) -> Option<String> {
+        self.post(at, status).await
+    }
+
+    async fn edit_status(&self, at: &Mention, ts: &String, status: &str) {
+        self.edit(at, ts, status).await
+    }
+
+    async fn delete_status(&self, at: &Mention, ts: &String) -> bool {
+        match self.api.delete(&at.channel, ts).await {
+            Ok(()) => true,
             Err(err) => {
-                eprintln!("slack: could not save conversation {id}: {err:#}");
+                eprintln!("slack: could not delete status: {err:#}");
                 false
             }
         }
     }
 
-    /// Forgets the conversation's run: `Ok(true)` when one was stored. When
-    /// the store fails, the run is ignored for this process's lifetime.
-    async fn clear(&self, id: &str) -> anyhow::Result<bool> {
-        if !self.store.is_open() {
-            // Nothing to delete now; the run stored before stays ignored if
-            // the store opens later.
-            self.locks().forget(PLATFORM, id);
-            return Ok(false);
+    fn answer_parts(&self, answer: &str, footer: &FooterView<'_>) -> Vec<String> {
+        let mut line = render_footer(footer.executor, footer.elapsed, footer.progress)
+            + &footer.notes.suffix();
+        if let Some(part) = footer.follow_up {
+            line.push_str(&format!(" · {}", escape(part)));
         }
-        let key = id.to_string();
-        let result = self
-            .store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &key))
-            .await;
-        match &result {
-            Ok(_) => self.locks().saved(PLATFORM, id),
-            Err(err) => {
-                eprintln!("slack: could not reset conversation {id}: {err:#}");
-                self.locks().forget(PLATFORM, id);
+        answer_messages(answer, &line, MESSAGE_LIMIT)
+    }
+
+    async fn post_answer(&self, at: &Mention, parts: Vec<String>) {
+        let count = parts.len();
+        for (i, part) in parts.iter().enumerate() {
+            if self.post(at, part).await.is_none() {
+                // The rest is still tried: a lost middle part beats a lost end.
+                eprintln!(
+                    "slack: part {} of {count} of the answer in {} was lost",
+                    i + 1,
+                    at.channel
+                );
             }
         }
-        result
     }
 }
 
 #[async_trait]
 impl MentionHandler for SlackBot {
+    /// Answers a mention in its channel's conversation (see
+    /// [`Conversations::answer`]): a mention-free channel batches the
+    /// messages that arrive during a run, elsewhere each queues on its own.
     async fn handle(&self, mention: Mention) {
         let Some(route) = self
             .config
@@ -550,249 +520,17 @@ impl MentionHandler for SlackBot {
             return;
         };
         let id = mention.conversation_id();
-        let Some(Turn {
-            guard: _guard,
+        let item = TurnItem {
+            task: mention.task.clone(),
+            mentions_bot: mention.mentions_bot,
             msg: mention,
-            task,
-            mentions_bot,
-            ..
-        }) = self.take_turn(&route, &id, mention).await
-        else {
-            return;
         };
-
-        // Reset must work even when the stored row is invalid.
-        let memory_off = !self.store.is_open();
-        let stored = if is_reset_for(&task, mentions_bot)
-            || memory_off
-            || route.conversation == ConversationMode::Fresh
-            || self.locks().is_forgotten(PLATFORM, &id)
-        {
-            Ok(None)
-        } else {
-            let (id, project) = (id.clone(), route.project.clone());
-            self.store_call(move |store| store.conversation(PLATFORM.store_name(), &id, &project))
-                .await
+        let policy = TurnPolicy {
+            batching: !route.require_mention,
+            when_full: Some(conversation::QUEUE_FULL_NOTE),
         };
-        let stored = match stored {
-            Ok(stored) => stored,
-            Err(err) => {
-                let text = format!(
-                    "Cannot read conversation: {}. Send @bot new <task>.",
-                    escape(&err.to_string())
-                );
-                self.say(&mention, &escape_bot_hint(&text)).await;
-                return;
-            }
-        };
-        let (task, continuation, reset) =
-            match decide_message(&route, &task, mentions_bot, None, stored.as_ref()) {
-                Decision::Run {
-                    task,
-                    continuation,
-                    reset,
-                } => (task, continuation, reset),
-                Decision::Reset => {
-                    let text = match self.clear(&id).await {
-                        Ok(_) => {
-                            "Conversation forgotten. Mention me with a task to start a new run."
-                        }
-                        Err(_) => conversation::FORGOTTEN_NOT_SAVED,
-                    };
-                    self.say(&mention, &escape(text)).await;
-                    return;
-                }
-                Decision::Refuse(reason) => {
-                    self.say(&mention, &escape(reason)).await;
-                    return;
-                }
-            };
-        let mut notes = StatusNotes {
-            memory_off,
-            ..StatusNotes::default()
-        };
-        if reset {
-            match self.clear(&id).await {
-                Ok(existed) => notes.new_conversation = existed,
-                Err(_) => {
-                    notes.new_conversation = true;
-                    notes.not_saved = true;
-                }
-            }
-        }
-        let kind = route.executor;
-        let Some(executor) = self.executors.get(&kind).cloned() else {
-            self.say(&mention, &format!("No `{kind}` executor is available."))
-                .await;
-            return;
-        };
-        // The reference the store holds for this conversation; a write is
-        // needed only when a run changes it.
-        let mut saved = stored
-            .filter(|stored| continuation.as_ref() == Some(stored))
-            .map(|stored| stored.reference);
-        let mut job = conversation::job_for(&self.config, &route, &task, continuation, PLATFORM);
-        // Follow-ups work in Slack conversations too: a new run learns the
-        // directive (unless the shared code already added the paragraph).
-        if job.continue_from.is_none()
-            && self.config.follow_ups.enabled
-            && !PLATFORM.supports_follow_ups()
-        {
-            job.prompt = format!(
-                "{}\n\n{}",
-                job.prompt,
-                followup::prompt_paragraph(&self.config.follow_ups)
-            );
-        }
-        eprintln!(
-            "slack: user {} in channel {}: running {kind} in {}{}",
-            mention.user,
-            mention.channel,
-            job.project.display(),
-            if job.continue_from.is_some() {
-                " (continuing)"
-            } else {
-                ""
-            }
-        );
-
-        let project = project_name(&job.project);
-        let started = Instant::now();
-        let status_text = |progress: &Progress, outcome| {
-            render_status(kind, &project, started.elapsed(), progress, outcome)
-        };
-        let mut shown = status_text(&Progress::default(), None);
-        let status = self.say(&mention, &shown).await;
-        let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
-        let run = executor.run(&job, &progress_tx);
-        tokio::pin!(run);
-        let mut tick = tokio::time::interval(STATUS_EDIT_EVERY);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let result = loop {
-            tokio::select! {
-                result = &mut run => break result,
-                Ok(()) = progress_rx.changed() => {
-                    // Saved as soon as the executor knows it, so a restart
-                    // during the run does not lose the conversation.
-                    let reference = progress_rx.borrow().reference.clone();
-                    if let Some(reference) = reference.filter(|r| valid_reference(r))
-                        && saved.as_deref() != Some(reference.as_str())
-                    {
-                        let run = Conversation { executor: kind, reference: reference.clone() };
-                        if self.remember(&id, run, &route).await {
-                            saved = Some(reference);
-                        } else {
-                            notes.not_saved = true;
-                        }
-                    }
-                }
-                _ = tick.tick() => {
-                    let text = status_text(&progress_rx.borrow(), None);
-                    if text != shown && let Some(ts) = &status {
-                        self.update(&mention, ts, &text).await;
-                        shown = text;
-                    }
-                }
-            }
-        };
-        let progress = progress_rx.borrow().clone();
-        let elapsed = started.elapsed();
-        if let Some(ts) = &status
-            && let Err(err) = self.api.delete(&mention.channel, ts).await
-        {
-            eprintln!("slack: could not delete status: {err:#}");
-            let text = render_status(kind, &project, elapsed, &progress, Some(result.is_ok()));
-            self.update(&mention, ts, &text).await;
-        }
-
-        let mut reference = job.continue_from.clone();
-        let mut part: Option<String> = None;
-        let answer = match result {
-            Ok(out) => {
-                if let Some(new) = out.reference.filter(|r| valid_reference(r)) {
-                    reference = Some(new.clone());
-                }
-                if let Some(new) = reference.clone()
-                    && saved.as_deref() != Some(new.as_str())
-                {
-                    let run = Conversation {
-                        executor: kind,
-                        reference: new,
-                    };
-                    if !self.remember(&id, run, &route).await {
-                        notes.not_saved = true;
-                    }
-                }
-                // A directive on the last line is stripped and stored, and
-                // the small last line says so.
-                let origin = followup::Origin {
-                    conversation_id: id.clone(),
-                    channel_id: 0,
-                    route_channel_id: 0,
-                    executor: kind,
-                    reference,
-                    project: route.project.clone(),
-                };
-                let settings = self.config.follow_ups.clone();
-                let reply = out.reply;
-                let now = chrono::Utc::now().timestamp();
-                let handled = self
-                    .store_call(move |store| {
-                        Ok(followup::after_answer_on(
-                            PLATFORM, &settings, store, &origin, &reply, now,
-                        ))
-                    })
-                    .await;
-                let reply = match handled {
-                    Ok(handled) => {
-                        part = handled.part;
-                        handled.body
-                    }
-                    Err(err) => {
-                        eprintln!("slack: follow-up handling failed: {err:#}");
-                        String::new()
-                    }
-                };
-                if reply.trim().is_empty() {
-                    "(the agent gave no answer)".to_string()
-                } else {
-                    reply
-                }
-            }
-            Err(err) => {
-                eprintln!("slack: run failed: {err:#}");
-                format!(
-                    "The run failed: {err}{}",
-                    if job.continue_from.is_some() {
-                        ". Send @bot new <task> to start a fresh run."
-                    } else {
-                        ""
-                    }
-                )
-            }
-        };
-        let mut footer = render_footer(kind, elapsed, &progress) + &notes.suffix();
-        if let Some(part) = part {
-            footer.push_str(&format!(" · {}", escape(&part)));
-        }
-        let messages = answer_messages(&answer, &footer, MESSAGE_LIMIT);
-        let count = messages.len();
-        for (i, message) in messages.iter().enumerate() {
-            if self.say(&mention, message).await.is_none() {
-                // The rest is still tried: a lost middle part beats a lost end.
-                eprintln!(
-                    "slack: part {} of {count} of the answer in {} was lost",
-                    i + 1,
-                    mention.channel
-                );
-            }
-        }
+        self.answer(&id, item, &route, policy).await;
     }
-}
-
-/// Bot-written hints mention `<task>`; escaping keeps them literal.
-fn escape_bot_hint(text: &str) -> String {
-    text.replace("<task>", "&lt;task&gt;")
 }
 
 #[cfg(test)]

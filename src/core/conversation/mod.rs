@@ -6,11 +6,15 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex, Weak};
 
+mod answer;
 mod intake;
 mod notes;
+mod platform;
 
+pub use answer::*;
 pub use intake::*;
 pub use notes::*;
+pub use platform::*;
 
 /// The chat platform a conversation runs on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,10 +42,10 @@ impl Platform {
         }
     }
 
-    /// Follow-ups (`FOLLOW_UP_IN`) are delivered on Discord only (Slack adds
-    /// its own paragraph; cookout has none yet).
+    /// Whether a new run learns `FOLLOW_UP_IN` and a directive in its
+    /// answer is stored: on Discord and Slack (cookout has none yet).
     pub fn supports_follow_ups(self) -> bool {
-        self == Platform::Discord
+        matches!(self, Platform::Discord | Platform::Slack)
     }
 }
 

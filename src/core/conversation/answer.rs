@@ -1,0 +1,347 @@
+//! The answer flow every chat platform shares: from a message's turn to the
+//! posted answer, through the stored run, the decision, the status message
+//! and the run.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use tokio::sync::watch;
+use tokio::time::MissedTickBehavior;
+
+use super::{
+    Batches, ChatPlatform, ConversationLocks, Decision, FORGOTTEN_NOT_SAVED, FooterView, Route,
+    StatusNotes, StatusView, Turn, TurnItem, TurnPolicy, decide_message, is_reset_for, job_for,
+    project_name, take_turn,
+};
+use crate::config::{Config, ConversationMode};
+use crate::executor::{Executors, Progress};
+use crate::followup;
+use crate::store::{Conversation, Store, valid_reference};
+
+/// The conversations on one chat platform: what every platform's answer
+/// flow shares, and the platform.
+pub struct Conversations<P: ChatPlatform> {
+    pub config: Arc<Config>,
+    pub executors: Arc<Executors>,
+    pub store: Arc<Store>,
+    /// The batches waiting in mention-free routes, and the conversation
+    /// locks they wait for (shared with every platform and the follow-up
+    /// source).
+    pub batches: Batches<TurnItem<P::Message>, P::Note>,
+    pub platform: P,
+}
+
+impl<P: ChatPlatform> Conversations<P> {
+    /// The conversation locks, shared with the other platforms and the
+    /// follow-up source.
+    pub fn locks(&self) -> &Arc<ConversationLocks> {
+        self.batches.locks()
+    }
+
+    /// Waits for the message's turn in conversation `id` (see
+    /// [`take_turn`]), then answers it under `route`: starts, continues or
+    /// resets the conversation's run, or says why not, and posts the status
+    /// while the run goes and the answer after.
+    pub async fn answer(
+        &self,
+        id: &str,
+        item: TurnItem<P::Message>,
+        route: &P::Route,
+        policy: TurnPolicy,
+    ) {
+        let Some(Turn {
+            guard: _guard,
+            msg,
+            task,
+            mentions_bot,
+            ..
+        }) = take_turn(&self.batches, &self.platform, id, item, policy).await
+        else {
+            return;
+        };
+        let platform = &self.platform;
+        let name = P::PLATFORM.store_name();
+
+        // Reset must work even when the stored row is invalid.
+        let memory_off = !self.store.is_open();
+        let stored = if is_reset_for(&task, mentions_bot)
+            || memory_off
+            || route.conversation() == ConversationMode::Fresh
+            || self.locks().is_forgotten(P::PLATFORM, id)
+        {
+            Ok(None)
+        } else {
+            let (id, project) = (id.to_string(), route.project().to_path_buf());
+            self.store_call(move |store| {
+                store.conversation(P::PLATFORM.store_name(), &id, &project)
+            })
+            .await
+        };
+        let stored = match stored {
+            Ok(stored) => stored,
+            Err(err) => {
+                let text = format!("Cannot read conversation: {err}. Send @bot new <task>.");
+                platform.say(&msg, &text).await;
+                return;
+            }
+        };
+        let (task, continuation, reset) =
+            match decide_message(route, &task, mentions_bot, None, stored.as_ref()) {
+                Decision::Run {
+                    task,
+                    continuation,
+                    reset,
+                } => (task, continuation, reset),
+                Decision::Reset => {
+                    let text = match self.clear(id).await {
+                        Ok(_) => {
+                            "Conversation forgotten. Mention me with a task to start a new run."
+                        }
+                        Err(_) => FORGOTTEN_NOT_SAVED,
+                    };
+                    platform.say(&msg, text).await;
+                    return;
+                }
+                Decision::Refuse(reason) => {
+                    platform.say(&msg, reason).await;
+                    return;
+                }
+            };
+        let mut notes = StatusNotes {
+            memory_off,
+            ..StatusNotes::default()
+        };
+        if reset {
+            match self.clear(id).await {
+                Ok(existed) => notes.new_conversation = existed,
+                Err(_) => {
+                    notes.new_conversation = true;
+                    notes.not_saved = true;
+                }
+            }
+        }
+        let kind = route.executor();
+        let Some(executor) = self.executors.get(&kind).cloned() else {
+            platform
+                .say(&msg, &format!("No `{kind}` executor is available."))
+                .await;
+            return;
+        };
+        // The reference the store holds for this conversation; a write is
+        // needed only when a run changes it.
+        let mut saved = stored
+            .filter(|stored| continuation.as_ref() == Some(stored))
+            .map(|stored| stored.reference);
+        let job = job_for(&self.config, route, &task, continuation, P::PLATFORM);
+        platform.log_run(&msg, kind, &job);
+
+        let project = project_name(&job.project);
+        let started = Instant::now();
+        let status_text = |progress: &Progress, outcome| {
+            platform.status(&StatusView {
+                executor: kind,
+                project: &project,
+                elapsed: started.elapsed(),
+                progress,
+                outcome,
+            })
+        };
+        let mut shown = status_text(&Progress::default(), None);
+        let status = platform.post_status(&msg, &shown).await;
+        let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
+        let run = executor.run(&job, &progress_tx);
+        tokio::pin!(run);
+        let mut tick = tokio::time::interval(P::STATUS_EDIT_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let result = loop {
+            tokio::select! {
+                result = &mut run => break result,
+                Ok(()) = progress_rx.changed() => {
+                    // Saved as soon as the executor knows it, so a restart
+                    // during the run does not lose the conversation.
+                    let reference = progress_rx.borrow().reference.clone();
+                    if let Some(reference) = reference.filter(|r| valid_reference(r))
+                        && saved.as_deref() != Some(reference.as_str())
+                    {
+                        let run = Conversation { executor: kind, reference: reference.clone() };
+                        if self.remember(id, run, route).await {
+                            saved = Some(reference);
+                        } else {
+                            notes.not_saved = true;
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    let text = status_text(&progress_rx.borrow(), None);
+                    if text != shown && let Some(note) = &status {
+                        platform.edit_status(&msg, note, &text).await;
+                        shown = text;
+                    }
+                }
+            }
+        };
+        let progress = progress_rx.borrow().clone();
+        let elapsed = started.elapsed();
+        if let Some(note) = &status
+            && !platform.delete_status(&msg, note).await
+        {
+            let text = platform.status(&StatusView {
+                executor: kind,
+                project: &project,
+                elapsed,
+                progress: &progress,
+                outcome: Some(result.is_ok()),
+            });
+            platform.edit_status(&msg, note, &text).await;
+        }
+
+        let mut reference = job.continue_from.clone();
+        let mut part: Option<String> = None;
+        let answer = match result {
+            Ok(out) => {
+                if let Some(new) = out.reference.filter(|r| valid_reference(r)) {
+                    reference = Some(new.clone());
+                }
+                if let Some(new) = reference.clone()
+                    && saved.as_deref() != Some(new.as_str())
+                {
+                    let run = Conversation {
+                        executor: kind,
+                        reference: new,
+                    };
+                    if !self.remember(id, run, route).await {
+                        notes.not_saved = true;
+                    }
+                }
+                let reply = if P::PLATFORM.supports_follow_ups() {
+                    // A directive on the last line is stripped and stored,
+                    // and the footer says so.
+                    let origin = followup::Origin {
+                        conversation_id: id.to_string(),
+                        channel_id: 0,
+                        route_channel_id: 0,
+                        executor: kind,
+                        reference,
+                        project: route.project().to_path_buf(),
+                    };
+                    let settings = self.config.follow_ups.clone();
+                    let reply = out.reply;
+                    let now = chrono::Utc::now().timestamp();
+                    let handled = self
+                        .store_call(move |store| {
+                            Ok(followup::after_answer_on(
+                                P::PLATFORM,
+                                &settings,
+                                store,
+                                &origin,
+                                &reply,
+                                now,
+                            ))
+                        })
+                        .await;
+                    match handled {
+                        Ok(handled) => {
+                            part = handled.part;
+                            handled.body
+                        }
+                        Err(err) => {
+                            eprintln!("{name}: follow-up handling failed: {err:#}");
+                            String::new()
+                        }
+                    }
+                } else {
+                    out.reply
+                };
+                if reply.trim().is_empty() {
+                    "(the agent gave no answer)".to_string()
+                } else {
+                    reply
+                }
+            }
+            Err(err) => {
+                eprintln!("{name}: run failed: {err:#}");
+                format!(
+                    "The run failed: {err}{}",
+                    if job.continue_from.is_some() {
+                        ". Send @bot new <task> to start a fresh run."
+                    } else {
+                        ""
+                    }
+                )
+            }
+        };
+        let parts = platform.answer_parts(
+            &answer,
+            &FooterView {
+                executor: kind,
+                elapsed,
+                progress: &progress,
+                notes,
+                follow_up: part.as_deref(),
+            },
+        );
+        platform.post_answer(&msg, parts).await;
+    }
+
+    /// Runs `f` on the blocking pool. A closure names the platform as
+    /// `P::PLATFORM` instead of capturing its name: it then has the same
+    /// layout on every platform and the linker folds the tasks the
+    /// platforms spawn (16 KB of release binary when this was measured).
+    async fn store_call<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || f(&store)).await?
+    }
+
+    /// Saves the conversation's run; returns whether it was saved. A failure
+    /// is logged and does not stop the run (the answer says it was not saved).
+    async fn remember(&self, id: &str, run: Conversation, route: &P::Route) -> bool {
+        if !self.store.is_open() {
+            // The answer already says conversation memory is unavailable.
+            return true;
+        }
+        let name = P::PLATFORM.store_name();
+        let (key, project) = (id.to_string(), route.project().to_path_buf());
+        match self
+            .store_call(move |store| {
+                store.set_conversation(P::PLATFORM.store_name(), &key, &run, &project)
+            })
+            .await
+        {
+            Ok(()) => {
+                self.locks().saved(P::PLATFORM, id);
+                true
+            }
+            Err(err) => {
+                eprintln!("{name}: could not save conversation {id}: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// Forgets the conversation's run: `Ok(true)` when one was stored. When
+    /// the store fails, the run is ignored for this process's lifetime.
+    async fn clear(&self, id: &str) -> anyhow::Result<bool> {
+        if !self.store.is_open() {
+            // Nothing to delete now; the run stored before stays ignored if
+            // the store opens later.
+            self.locks().forget(P::PLATFORM, id);
+            return Ok(false);
+        }
+        let name = P::PLATFORM.store_name();
+        let key = id.to_string();
+        let result = self
+            .store_call(move |store| store.clear_conversation(P::PLATFORM.store_name(), &key))
+            .await;
+        match &result {
+            Ok(_) => self.locks().saved(P::PLATFORM, id),
+            Err(err) => {
+                eprintln!("{name}: could not reset conversation {id}: {err:#}");
+                self.locks().forget(P::PLATFORM, id);
+            }
+        }
+        result
+    }
+}

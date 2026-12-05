@@ -13,9 +13,12 @@ use serde_json::{Value, json};
 
 use super::tests::*;
 use super::*;
-use crate::executor::{Executor, Job, ProgressSender, RunOutput};
+use crate::config::ConversationMode;
+use crate::executor::{Executor, Job, Progress, ProgressSender, RunOutput};
+use crate::followup;
 use crate::platforms::slack::api::tests::*;
 use crate::platforms::slack::render::tests::*;
+use crate::store::Store;
 
 /// The ts the fake Web API gives the first post: the status message.
 const STATUS_TS: &str = "1700000000.000001";
