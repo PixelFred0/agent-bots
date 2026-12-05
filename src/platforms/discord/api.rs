@@ -14,19 +14,27 @@
 //! instead. Other errors are never retried: invalid requests (401, 403, 429)
 //! count toward Discord's limit on invalid requests per IP address
 //! ("Invalid Request Limit aka Cloudflare bans").
+//!
+//! Beside the client: [`DiscordRest`], the seam the channel-kind lookups
+//! and proactive posts go through, and the helpers that send and edit
+//! replies with every ping disabled.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Context;
+use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::model::{Channel, Message};
+use super::model::{Channel, ChannelType, Message};
+use crate::config::{ChannelKind, DiscordConfig};
+use crate::conversation::{self, Platform, one_line};
+use crate::core::text::split_message;
 use crate::http;
 
 /// Discord's API, version 10 (the current one,
@@ -455,281 +463,386 @@ impl Drop for Typing {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_support::fake_board::{FakeBoard, Reply};
+/// Discord rejects messages longer than this many characters.
+pub const MESSAGE_LIMIT: usize = 2000;
 
-    const TOKEN: &str = "test-token-not-real";
+/// The configured channels whose kind matters: those with an unset
+/// `require_mention`.
+pub(super) fn kind_dependent(config: &DiscordConfig) -> Vec<u64> {
+    config
+        .channels
+        .iter()
+        .filter(|route| route.require_mention.is_none())
+        .map(|route| route.channel_id)
+        .collect()
+}
 
-    fn message(value: Value) -> Message {
-        serde_json::from_value(value).unwrap()
-    }
+/// How long one channel lookup may take, and all of them together, before
+/// the gateway connects, on top of the REST client's own timeout.
+pub(super) const KIND_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const KIND_LOOKUPS_TIMEOUT: Duration = Duration::from_secs(30);
 
-    fn sent_reply() -> Value {
-        json!({"id": "900", "channel_id": "10", "author": {"id": "5", "bot": true}, "type": 19, "content": "ok"})
-    }
+/// How often a channel whose kind is still unknown is looked up again.
+pub(super) const KIND_RETRY_EVERY: Duration = Duration::from_secs(5 * 60);
 
-    #[tokio::test]
-    async fn a_reply_disables_every_ping_and_names_the_message_it_answers() {
-        let fake = FakeBoard::start(|_, _| Reply::Json(200, sent_reply())).await;
-        let http = Http::for_tests(TOKEN, &fake.url);
-        let asked = message(json!({
-            "id": "800", "channel_id": "10", "guild_id": "20",
-            "author": {"id": "1"}, "type": 0, "content": "@everyone hi",
-        }));
-        let sent = http
-            .send_message(10, "@everyone <@1> <@&2> done", Some(&asked))
-            .await
-            .unwrap();
-        assert_eq!(sent.id, 900);
-        let seen = fake.seen();
-        assert_eq!(seen.len(), 1);
-        assert_eq!(
-            (seen[0].method.as_str(), seen[0].path.as_str()),
-            ("POST", "/channels/10/messages")
-        );
-        assert_eq!(
-            seen[0].header("authorization"),
-            Some("Bot test-token-not-real")
-        );
-        assert!(
-            seen[0]
-                .header("user-agent")
-                .unwrap()
-                .starts_with("DiscordBot (")
-        );
-        let body: Value = serde_json::from_str(&seen[0].body).unwrap();
-        assert_eq!(
-            body,
-            json!({
-                "content": "@everyone <@1> <@&2> done",
-                "allowed_mentions": {"parse": [], "users": [], "roles": []},
-                "message_reference": {"type": 0, "message_id": "800", "channel_id": "10", "guild_id": "20"},
-            })
-        );
-    }
+/// What Discord answers about one guild channel: its kind and parent (a
+/// thread's channel, a channel's category).
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelInfo {
+    pub kind: ChannelType,
+    pub parent: Option<u64>,
+}
 
-    #[tokio::test]
-    async fn edits_posts_and_plain_sends_disable_pings_too() {
-        let fake = FakeBoard::start(|seen, _| match seen.path.as_str() {
-            "/channels/30/threads" => Reply::Json(
-                201,
-                json!({"id": "31", "type": 11, "guild_id": "20", "parent_id": "30"}),
-            ),
-            _ => Reply::Json(200, sent_reply()),
+/// The Discord REST calls made outside the gateway: the kind lookup before
+/// connecting and proactive posts. A seam, so tests need no Discord.
+#[async_trait]
+pub trait DiscordRest: Send + Sync {
+    /// One guild channel; an error for anything else.
+    async fn channel(&self, id: u64) -> anyhow::Result<ChannelInfo>;
+    /// One message (within the length limit), with every ping disabled.
+    async fn send(&self, channel: u64, text: String) -> anyhow::Result<()>;
+    /// Opens a post in a forum with `text` as its first message (pings
+    /// disabled); returns the post's id.
+    async fn start_forum_post(
+        &self,
+        forum: u64,
+        title: String,
+        text: String,
+    ) -> anyhow::Result<u64>;
+}
+
+#[async_trait]
+impl DiscordRest for Http {
+    async fn channel(&self, id: u64) -> anyhow::Result<ChannelInfo> {
+        let channel = self
+            .get_channel(id)
+            .await?
+            .guild()
+            .ok_or_else(|| anyhow::anyhow!("not a guild channel"))?;
+        Ok(ChannelInfo {
+            kind: channel.kind,
+            parent: channel.parent_id,
         })
-        .await;
-        let http = Http::for_tests(TOKEN, &fake.url);
-        http.send_message(10, "plain", None).await.unwrap();
-        http.edit_message(10, 900, "edited").await.unwrap();
-        let post = http.create_forum_post(30, "Title", "first").await.unwrap();
-        assert_eq!(post.id, 31);
-        let none = json!({"parse": [], "users": [], "roles": []});
-        let seen = fake.seen();
-        let bodies: Vec<Value> = seen
-            .iter()
-            .map(|s| serde_json::from_str(&s.body).unwrap())
-            .collect();
-        assert_eq!(
-            bodies[0],
-            json!({"content": "plain", "allowed_mentions": none})
-        );
-        assert_eq!(
-            (seen[1].method.as_str(), seen[1].path.as_str()),
-            ("PATCH", "/channels/10/messages/900")
-        );
-        assert_eq!(
-            bodies[1],
-            json!({"content": "edited", "allowed_mentions": none})
-        );
-        assert_eq!(
-            bodies[2],
-            json!({"name": "Title", "message": {"content": "first", "allowed_mentions": none}})
-        );
     }
 
-    #[tokio::test]
-    async fn a_429_waits_for_retry_after_then_succeeds() {
-        let fake = FakeBoard::start(|_, index| {
-            if index == 0 {
-                Reply::Json(429, json!({"message": "You are being rate limited.", "retry_after": 0.3, "global": false}))
-            } else {
-                Reply::Json(200, sent_reply())
-            }
-        })
-        .await;
-        let http = Http::for_tests(TOKEN, &fake.url);
-        let started = std::time::Instant::now();
-        http.send_message(10, "hi", None).await.unwrap();
-        assert!(
-            started.elapsed() >= Duration::from_millis(300),
-            "{:?}",
-            started.elapsed()
-        );
-        assert_eq!(fake.seen().len(), 2);
+    async fn send(&self, channel: u64, text: String) -> anyhow::Result<()> {
+        self.send_message(channel, &text, None).await?;
+        Ok(())
     }
 
-    #[tokio::test]
-    async fn a_global_429_holds_every_route_and_repeated_429s_give_up() {
-        let fake = FakeBoard::start(|seen, _| {
-            if seen.path == "/channels/10/messages" {
-                Reply::Json(
-                    429,
-                    json!({"message": "limited", "retry_after": 0.2, "global": true}),
-                )
-            } else {
-                Reply::Json(200, json!({"id": "11", "type": 0, "guild_id": "1"}))
-            }
-        })
-        .await;
-        let http = Arc::new(Http::for_tests(TOKEN, &fake.url));
-        let started = std::time::Instant::now();
-        let err = http.send_message(10, "hi", None).await.unwrap_err();
-        // Tried MAX_TRIES times, waiting each time, then gave up.
-        assert_eq!(fake.seen().len(), MAX_TRIES as usize);
-        assert!(started.elapsed() >= Duration::from_millis(400));
-        let err = err.downcast::<HttpError>().unwrap();
-        assert_eq!(err.status, 429);
-        assert_eq!(
-            err.to_string(),
-            "POST /channels/10/messages: rate limited for 0.2s"
-        );
-        // The global limit set by the last 429 holds another route too.
-        let before = std::time::Instant::now();
-        http.get_channel(11).await.unwrap();
-        assert!(
-            before.elapsed() >= Duration::from_millis(150),
-            "{:?}",
-            before.elapsed()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_cooldown_over_a_minute_is_waited_out_and_the_message_sent() {
-        // Discord's own example 429 asks for 64.57 s; the bot waits it out
-        // (on a clock shrunk a thousandfold) and sends, as serenity did.
-        let fake = FakeBoard::start(|_, index| {
-            if index == 0 {
-                Reply::Json(
-                    429,
-                    json!({"message": "You are being rate limited.", "retry_after": 64.57, "global": false}),
-                )
-            } else {
-                Reply::Json(200, sent_reply())
-            }
-        })
-        .await;
-        let http = Http::for_tests(TOKEN, &fake.url).with_time_scale(0.001);
-        let started = std::time::Instant::now();
-        let sent = http.send_message(10, "the answer", None).await.unwrap();
-        assert_eq!(sent.id, 900);
-        assert_eq!(fake.seen().len(), 2);
-        assert!(
-            started.elapsed() >= Duration::from_millis(64),
-            "{:?}",
-            started.elapsed()
-        );
-    }
-
-    #[tokio::test]
-    async fn a_call_already_waiting_honours_a_global_limit_that_arrives_meanwhile() {
-        let fake = FakeBoard::start(|seen, index| match seen.path.as_str() {
-            "/channels/10/messages" if index == 0 => Reply::Json(
-                429,
-                json!({"message": "limited", "retry_after": 0.4, "global": true}),
-            ),
-            "/channels/10/messages" => Reply::Json(200, sent_reply()),
-            _ => Reply::Json(200, json!({"id": "2", "type": 0, "guild_id": "1"})),
-        })
-        .await;
-        let http = Arc::new(Http::for_tests(TOKEN, &fake.url));
-        // The channel lookup's route is blocked for 100 ms, so it sleeps.
-        http.block("GET /channels/2", Duration::from_millis(100), false);
-        let started = std::time::Instant::now();
-        let waiting = {
-            let http = http.clone();
-            tokio::spawn(async move {
-                http.get_channel(2).await.unwrap();
-                started.elapsed()
-            })
-        };
-        // While it sleeps, another call gets a global 429 for 400 ms.
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        http.send_message(10, "hi", None).await.unwrap();
-        let sent_after = waiting.await.unwrap();
-        assert!(
-            sent_after >= Duration::from_millis(380),
-            "the lookup went out during the global cooldown, after {sent_after:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_long_rate_limit_fails_the_call_at_once() {
-        let fake = FakeBoard::start(|_, _| {
-            Reply::Json(
-                429,
-                json!({"message": "limited", "retry_after": 3600.0, "global": false}),
-            )
-        })
-        .await;
-        let http = Http::for_tests(TOKEN, &fake.url);
-        let started = std::time::Instant::now();
-        assert!(http.delete_message(10, 900).await.is_err());
-        assert_eq!(fake.seen().len(), 1);
-        // The route stays blocked: the next call fails without a request.
-        assert!(http.delete_message(10, 901).await.is_err());
-        assert_eq!(fake.seen().len(), 1);
-        assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    #[tokio::test]
-    async fn errors_name_the_route_and_discords_reason_but_not_the_token_or_host() {
-        let fake = FakeBoard::start(|_, _| {
-            Reply::Json(
-                403,
-                json!({"message": "Missing Permissions", "code": 50013}),
-            )
-        })
-        .await;
-        let http = Http::for_tests(TOKEN, &fake.url);
-        let err = http.get_message(10, 900).await.unwrap_err();
-        let text = format!("{err:#}");
-        assert_eq!(
-            text,
-            "GET /channels/10/messages/:id: HTTP 403 (Missing Permissions)"
-        );
-        assert!(!text.contains(TOKEN) && !text.contains("127.0.0.1"));
-        assert_eq!(fake.seen().len(), 1, "a refused call is not retried");
-        assert!(!format!("{http:?}").contains(TOKEN));
-        // A connection failure does not name the host either.
-        let closed = Http::for_tests(TOKEN, "http://127.0.0.1:9");
-        let text = format!("{:#}", closed.get_channel(1).await.unwrap_err());
-        assert!(
-            !text.contains("127.0.0.1") && !text.contains(TOKEN),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn the_real_client_talks_only_to_discord_over_https() {
-        let http = Http::new(TOKEN);
-        assert_eq!(http.base, "https://discord.com/api/v10");
-        assert!(http.client.is_some());
-    }
-
-    #[test]
-    fn retry_after_falls_back_to_the_header_and_clamps_nonsense() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert("retry-after", "2".parse().unwrap());
-        assert_eq!(
-            retry_after(&headers, "not json"),
-            (Duration::from_secs(2), false)
-        );
-        headers.insert("x-ratelimit-global", "true".parse().unwrap());
-        assert!(retry_after(&headers, "").1);
-        assert_eq!(seconds(-1.0), Duration::from_secs(86_400));
-        assert_eq!(seconds(f64::NAN), Duration::from_secs(86_400));
-        assert_eq!(seconds(0.25), Duration::from_millis(250));
+    async fn start_forum_post(
+        &self,
+        forum: u64,
+        title: String,
+        text: String,
+    ) -> anyhow::Result<u64> {
+        let post = self.create_forum_post(forum, &title, &text).await?;
+        Ok(post.id)
     }
 }
+
+pub(super) fn is_thread(kind: ChannelType) -> bool {
+    matches!(
+        kind,
+        ChannelType::PublicThread | ChannelType::PrivateThread | ChannelType::NewsThread
+    )
+}
+
+/// The kind of one channel for routing: a forum, and a post in a forum (a
+/// thread whose parent is a forum), count as a forum; anything else as a
+/// text channel. `Err` names why Discord gave no answer by `deadline`.
+async fn kind_of(
+    rest: &dyn DiscordRest,
+    id: u64,
+    per_call: Duration,
+    deadline: tokio::time::Instant,
+) -> Result<ChannelKind, String> {
+    let ask = |id: u64| async move {
+        let until = deadline.min(tokio::time::Instant::now() + per_call);
+        match tokio::time::timeout_at(until, rest.channel(id)).await {
+            Ok(Ok(info)) => Ok(info),
+            Ok(Err(err)) => Err(format!("{err:#}")),
+            Err(_) => Err("Discord did not answer in time".to_string()),
+        }
+    };
+    let info = ask(id).await?;
+    let forum = match (info.kind, info.parent) {
+        (ChannelType::Forum, _) => true,
+        (kind, Some(parent)) if is_thread(kind) => ask(parent).await?.kind == ChannelType::Forum,
+        _ => false,
+    };
+    Ok(if forum {
+        ChannelKind::Forum
+    } else {
+        ChannelKind::Text
+    })
+}
+
+/// What a round of kind lookups found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Kinds {
+    pub known: HashMap<u64, ChannelKind>,
+    /// Channels Discord did not answer for (an error or a timeout): they
+    /// count as text channels until a later lookup succeeds.
+    pub unknown: Vec<u64>,
+}
+
+/// Asks Discord for the kind of each channel in `ids`, each call bounded by
+/// `per_call` and all of them by `total`. A failure leaves the channel
+/// unknown (a text channel, mention needed) and is logged when `log` is set.
+pub(super) async fn fetch_kinds(
+    rest: &dyn DiscordRest,
+    ids: &[u64],
+    per_call: Duration,
+    total: Duration,
+    log: bool,
+) -> Kinds {
+    let deadline = tokio::time::Instant::now() + total;
+    let mut kinds = Kinds::default();
+    for &id in ids {
+        match kind_of(rest, id, per_call, deadline).await {
+            Ok(kind) => {
+                kinds.known.insert(id, kind);
+            }
+            Err(reason) => {
+                if log {
+                    eprintln!(
+                        "discord: could not look up channel {id} (treated as a text channel, mention needed, until a later lookup succeeds): {reason}"
+                    );
+                }
+                kinds.unknown.push(id);
+            }
+        }
+    }
+    kinds
+}
+
+/// Logged when a configured channel turns out to be a forum after the bot
+/// connected without the Message Content intent.
+pub fn forum_needs_restart(channel_id: u64) -> String {
+    format!(
+        "discord: channel {channel_id} is a forum: its posts take messages without a mention after the next restart of agent-bots; until then, mention the bot there."
+    )
+}
+
+/// The configured forums, and the channels whose kind is still unknown,
+/// shared with the task that looks those up again.
+#[derive(Debug, Default)]
+pub(super) struct KindState {
+    pub(super) forums: Mutex<HashSet<u64>>,
+    pub(super) unknown: Mutex<Vec<u64>>,
+}
+
+impl KindState {
+    pub(super) fn forums(&self) -> HashSet<u64> {
+        self.forums.lock().unwrap().clone()
+    }
+
+    pub(super) fn unknown(&self) -> Vec<u64> {
+        self.unknown.lock().unwrap().clone()
+    }
+
+    /// Takes in a later round of lookups; returns the lines to log.
+    fn apply(&self, found: &Kinds, mention_free: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        self.unknown
+            .lock()
+            .unwrap()
+            .retain(|id| !found.known.contains_key(id));
+        for (&id, &kind) in &found.known {
+            if kind == ChannelKind::Forum && self.forums.lock().unwrap().insert(id) {
+                lines.push(if mention_free {
+                    format!("discord: channel {id} is a forum: its posts need no mention")
+                } else {
+                    forum_needs_restart(id)
+                });
+            }
+        }
+        lines
+    }
+}
+
+/// Looks up the channels whose kind is unknown again, every `every`, until
+/// all are known. The Message Content intent cannot change without
+/// reconnecting, so a forum found here without it asks for a restart.
+pub(super) async fn retry_kinds(
+    rest: &dyn DiscordRest,
+    state: &KindState,
+    mention_free: bool,
+    every: Duration,
+) {
+    loop {
+        let ids = state.unknown();
+        if ids.is_empty() {
+            return;
+        }
+        let found = fetch_kinds(rest, &ids, KIND_LOOKUP_TIMEOUT, KIND_LOOKUPS_TIMEOUT, false).await;
+        for line in state.apply(&found, mention_free) {
+            eprintln!("{line}");
+        }
+        if state.unknown().is_empty() {
+            return;
+        }
+        tokio::time::sleep(every).await;
+    }
+}
+
+/// Removes a queued note once its run starts.
+pub(super) async fn remove_note(http: &Http, note: &Message) {
+    conversation::remove_queued_note(
+        Platform::Discord,
+        http.delete_message(note.channel_id, note.id),
+        || http.edit_message(note.channel_id, note.id, conversation::QUEUED_NOTE_STARTED),
+    )
+    .await;
+}
+
+/// Sends one reply (cut to the length limit) and returns it, for later edits.
+pub(super) async fn send_one(http: &Http, msg: &Message, text: &str) -> Option<Message> {
+    let text: String = text.chars().take(MESSAGE_LIMIT).collect();
+    match http.send_message(msg.channel_id, &text, Some(msg)).await {
+        Ok(sent) => Some(sent),
+        Err(err) => {
+            eprintln!("discord: could not send reply in {}: {err}", msg.channel_id);
+            None
+        }
+    }
+}
+
+/// Replaces the content of a message the bot sent. Failures are logged, not fatal.
+pub(super) async fn edit(http: &Http, sent: Option<&Message>, text: &str) {
+    let Some(sent) = sent else { return };
+    let text: String = text.chars().take(MESSAGE_LIMIT).collect();
+    if let Err(err) = http.edit_message(sent.channel_id, sent.id, &text).await {
+        eprintln!(
+            "discord: could not update status in {}: {err}",
+            sent.channel_id
+        );
+    }
+}
+
+/// Posts `text` as replies to `msg`. Failures are logged, not fatal.
+pub(super) async fn reply(http: &Http, msg: &Message, text: &str) {
+    if let Err(err) = send_split(http, msg.channel_id, Some(msg), text).await {
+        eprintln!(
+            "discord: could not send reply in {}: {err:#}",
+            msg.channel_id
+        );
+    }
+}
+
+/// Posts `text` in a channel without a message to answer: how a source that
+/// starts the conversation itself (a scheduled check-in) reaches the owner.
+/// It needs only the REST client, not the gateway connection. A forum takes
+/// no messages, only posts: there the first part opens a new post titled
+/// after `source` (say, the schedule's label) and the rest follow in it.
+/// Returns where the text went (the new post in a forum), so further parts
+/// of the same message can follow there.
+pub async fn post(http: &Http, channel_id: u64, source: &str, text: &str) -> anyhow::Result<u64> {
+    post_with(http, channel_id, source, text).await
+}
+
+/// Posts several already rendered messages, in order, as one
+/// conversation: when the first opens a post in a forum, the rest follow in
+/// that post. Returns each failure; the rest are still tried.
+pub async fn post_texts(
+    http: &Http,
+    channel_id: u64,
+    source: &str,
+    texts: &[String],
+) -> Vec<anyhow::Error> {
+    post_texts_with(http, channel_id, source, texts).await
+}
+
+async fn post_texts_with(
+    rest: &dyn DiscordRest,
+    channel_id: u64,
+    source: &str,
+    texts: &[String],
+) -> Vec<anyhow::Error> {
+    let mut target = channel_id;
+    let mut errors = Vec::new();
+    for text in texts {
+        match post_with(rest, target, source, text).await {
+            Ok(went) => target = went,
+            Err(err) => errors.push(err),
+        }
+    }
+    errors
+}
+
+/// Discord's limit on a thread's name.
+const POST_TITLE_LIMIT: usize = 100;
+
+/// The title of a forum post opened by [`post`]: the source's label, cut to
+/// Discord's limit, or "agent-bots" when empty.
+pub fn post_title(source: &str) -> String {
+    let title: String = one_line(source).chars().take(POST_TITLE_LIMIT).collect();
+    let title = title.trim();
+    if title.is_empty() {
+        "agent-bots".to_string()
+    } else {
+        title.to_string()
+    }
+}
+
+async fn post_with(
+    rest: &dyn DiscordRest,
+    channel_id: u64,
+    source: &str,
+    text: &str,
+) -> anyhow::Result<u64> {
+    post_with_timeout(rest, channel_id, source, text, KIND_LOOKUP_TIMEOUT).await
+}
+
+async fn post_with_timeout(
+    rest: &dyn DiscordRest,
+    channel_id: u64,
+    source: &str,
+    text: &str,
+    lookup_timeout: Duration,
+) -> anyhow::Result<u64> {
+    let mut chunks = split_message(text, MESSAGE_LIMIT).into_iter();
+    // A failed or stalled lookup posts as before: the send then says what
+    // is wrong.
+    let forum = tokio::time::timeout(lookup_timeout, rest.channel(channel_id))
+        .await
+        .is_ok_and(|info| info.is_ok_and(|info| info.kind == ChannelType::Forum));
+    let target = match chunks.next() {
+        Some(first) if forum => {
+            rest.start_forum_post(channel_id, post_title(source), first)
+                .await?
+        }
+        Some(first) => {
+            rest.send(channel_id, first).await?;
+            channel_id
+        }
+        None => return Ok(channel_id),
+    };
+    for chunk in chunks {
+        rest.send(target, chunk).await?;
+    }
+    Ok(target)
+}
+
+/// Sends `text` split to Discord's length limit, with all pings disabled so
+/// agent output cannot mention @everyone or users.
+async fn send_split(
+    http: &Http,
+    channel_id: u64,
+    in_reply_to: Option<&Message>,
+    text: &str,
+) -> anyhow::Result<()> {
+    for chunk in split_message(text, MESSAGE_LIMIT) {
+        http.send_message(channel_id, &chunk, in_reply_to).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "tests/api.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "tests/posts.rs"]
+mod rest_tests;
