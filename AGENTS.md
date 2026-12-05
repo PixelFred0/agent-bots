@@ -19,7 +19,9 @@ read its Security section before changing how events become runs.
 - **This repository is public.** No personal ids (Discord, Slack or otherwise),
   API keys, hostnames, home-directory paths or private project names in code,
   tests, docs, commits or PR text. Examples use placeholders.
-- **Tests never reach a host other than loopback** and never call a paid model
-  API. They run against fakes.
+- **The default checks and CI never leave loopback** and never call a paid
+  model API; they run against fakes. Live tests that reach a real service or
+  model are `#[ignore]`d, run only on request (`cargo test -- --ignored`) and
+  need their own credentials. A new live test follows that pattern.
 - **Checks:** run them in one command before a PR:
   `cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked && scripts/budgets`
