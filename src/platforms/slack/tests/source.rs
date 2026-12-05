@@ -135,7 +135,7 @@ async fn a_slack_schedule_posts_once_and_a_mention_in_its_thread_continues_it() 
         executors: Arc::new(executors),
         store: store.clone(),
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        api: api.clone(),
+        platform: Slack { api: api.clone() },
     };
     // The owner's own channel conversation, with a pending follow-up.
     bot.handle(slack_mention("my task", None)).await;
@@ -244,7 +244,7 @@ async fn a_slack_thread_follow_up_that_cannot_be_posted_is_logged_once_and_clear
         executors: executors.clone(),
         store: store.clone(),
         batches: Batches::new(locks.clone()),
-        api: api.clone(),
+        platform: Slack { api: api.clone() },
     };
     bot.handle(slack_mention("start", Some(thread))).await;
     let row = store.follow_up("slack", &key).unwrap().unwrap();
@@ -481,7 +481,7 @@ async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
         executors: executors.clone(),
         store: store.clone(),
         batches: Batches::new(locks.clone()),
-        api: api.clone(),
+        platform: Slack { api: api.clone() },
     };
 
     // 1. A mention in a thread: the new run learns the directive; the
@@ -585,7 +585,7 @@ async fn a_slack_follow_up_is_dropped_when_its_key_or_run_does_not_match_and_new
         executors: Arc::new(executors),
         store: store.clone(),
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        api: api.clone(),
+        platform: Slack { api: api.clone() },
     };
     bot.handle(slack_mention("start", None)).await;
     let row = store.follow_up("slack", CHANNEL).unwrap().unwrap();
@@ -653,7 +653,7 @@ async fn a_store_that_cannot_be_opened_keeps_check_ins_and_comes_back_without_a_
         )])),
         store: store.clone(),
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        api: api.clone(),
+        platform: Slack { api: api.clone() },
     };
 
     // The scheduled check-in still runs and posts.
