@@ -1317,7 +1317,7 @@ mod tests {
     use crate::config::{ChannelRoute, ConversationMode, ExecutorKind};
     use crate::discord;
     use crate::executor::{ProgressSender, RunOutput};
-    use crate::poll::tests::{RecordingPoster, utc};
+    use crate::test_support::poll::{RecordingPoster, utc};
 
     const ID_A: &str = "01890000-0000-7000-8000-00000000000a";
     const ID_B: &str = "01890000-0000-7000-8000-00000000000b";

@@ -740,8 +740,8 @@ mod tests {
 
     use super::*;
     use crate::config::ExecutorKind;
-    use crate::cookout::fake_board::{FakeBoard, KEY, Reply, Seen, refused};
     use crate::executor::{Executor, Job, ProgressSender, RunOutput};
+    use crate::test_support::fake_board::{FakeBoard, KEY, Reply, Seen, refused};
 
     const AGENT: &str = "owner/shop";
     const HUMAN: &str = "alice";

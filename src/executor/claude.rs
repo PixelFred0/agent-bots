@@ -94,7 +94,7 @@ fn interpret(output: &Output) -> anyhow::Result<RunOutput> {
 mod tests {
     use super::*;
     use crate::config::PermissionMode;
-    use crate::executor::test_support::{HOSTILE_TASK, fake_command, progress};
+    use crate::test_support::executor::{HOSTILE_TASK, fake_command, progress};
 
     fn job(dir: &std::path::Path) -> Job {
         Job {

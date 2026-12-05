@@ -603,7 +603,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::cookout::fake_board::{FakeBoard, Reply};
+    use crate::test_support::fake_board::{FakeBoard, Reply};
 
     const TOKEN: &str = "test-token-not-real";
     const RESUME_URL: &str = "wss://gateway-resume.discord.gg";

@@ -1355,7 +1355,7 @@ mod tests {
     use crate::config::{ConversationMode, ExecutorKind};
     use crate::discord;
     use crate::executor::{ProgressSender, RunOutput};
-    use crate::poll::tests::utc;
+    use crate::test_support::poll::utc;
 
     /// Shape from Sentry's "List an Organization's Issues" example response,
     /// trimmed to the fields the source reads plus a few it ignores.
@@ -2049,7 +2049,7 @@ mod tests {
             issue_failed_header(&watch(), &hostile, &base()),
         )];
         for (header, failed_header) in headers {
-            for answer in discord::hostile_answers() {
+            for answer in crate::test_support::forgery::hostile_answers() {
                 let cases = [
                     (
                         ExecutorKind::T3,
@@ -2084,7 +2084,7 @@ mod tests {
                         link,
                         &result,
                     );
-                    discord::assert_names_only(&message, expected);
+                    crate::test_support::forgery::assert_names_only(&message, expected);
                 }
             }
         }
@@ -2323,7 +2323,7 @@ mod tests {
             jobs: Mutex::new(Vec::new()),
         };
         let route = route();
-        let poster = crate::poll::tests::RecordingPoster::default();
+        let poster = crate::test_support::poll::RecordingPoster::default();
         poll_and_act(
             &client,
             &watch(),

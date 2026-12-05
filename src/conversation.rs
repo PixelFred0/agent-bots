@@ -1345,6 +1345,23 @@ mod tests {
     const TWO_DROPPED: &str = "2 earlier messages were dropped: `new` came after them.";
     const FULL: &str = "Not queued: 10 messages are already waiting in this conversation. Send it again once the current run has finished.";
 
+    /// The trait's `say_queued` posts the queued text through `say`, at the
+    /// same message, and returns the note `say` gave back; so a platform that
+    /// keeps the default gets whatever its `say` does (Slack: escaping).
+    #[tokio::test]
+    async fn the_default_say_queued_goes_through_say() {
+        let notes = FakeNotes::default();
+        assert_eq!(notes.say(&"first", "hello").await, Some(1));
+        assert_eq!(notes.say_queued(&"second").await, Some(2));
+        assert_eq!(
+            *notes.log.lock().unwrap(),
+            [
+                "say first: hello".to_string(),
+                format!("say second: {QUEUED}")
+            ]
+        );
+    }
+
     struct TurnWorld {
         batches: Arc<Batches<TurnItem<&'static str>, usize>>,
         notes: Arc<FakeNotes>,

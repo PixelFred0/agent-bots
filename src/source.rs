@@ -1012,7 +1012,8 @@ permission_mode = "{mode}"
 
     #[tokio::test]
     async fn a_registration_removed_during_a_run_stops_the_rest_of_the_batch_unseen() {
-        use crate::poll::{RunBudget, WatchStore, act_on_events_at, tests::RecordingPoster};
+        use crate::poll::{RunBudget, WatchStore, act_on_events_at};
+        use crate::test_support::poll::RecordingPoster;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let store = Arc::new(Store::open_in_memory().unwrap());

@@ -340,7 +340,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::executor::test_support::{HOSTILE_TASK, fake_command, progress};
+    use crate::test_support::executor::{HOSTILE_TASK, fake_command, progress};
 
     const STARTED: &str = r#"{"threadId":"mcp:abc","projectId":"p","runId":"run:1"}"#;
     const SENT: &str = r#"{"threadId":"mcp:abc","link":"https://app.t3.codes/threads/x/mcp%3Aabc","runId":"run:2","status":"starting","delivery":"started"}"#;

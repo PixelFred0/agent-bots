@@ -1402,7 +1402,7 @@ mod tests {
             ),
         ];
         for (header, failed_header) in headers {
-            for answer in discord::hostile_answers() {
+            for answer in crate::test_support::forgery::hostile_answers() {
                 let cases = [
                     (
                         ExecutorKind::T3,
@@ -1437,7 +1437,7 @@ mod tests {
                         link,
                         &result,
                     );
-                    discord::assert_names_only(&message, expected);
+                    crate::test_support::forgery::assert_names_only(&message, expected);
                 }
             }
         }
@@ -1670,7 +1670,7 @@ mod tests {
             Ok("secret-token")
         );
         let dir = tempfile::tempdir().unwrap();
-        let script = executor::test_support::fake_command(
+        let script = crate::test_support::executor::fake_command(
             dir.path(),
             "fake-gh",
             "printf '%s' \"${DISCORD_TOKEN-unset}\"",
@@ -1725,7 +1725,7 @@ mod tests {
     #[tokio::test]
     async fn unwatched_branch_failures_do_not_crowd_out_watched_branch() {
         let dir = tempfile::tempdir().unwrap();
-        let script = executor::test_support::fake_command(
+        let script = crate::test_support::executor::fake_command(
             dir.path(),
             "fake-gh",
             r#"
@@ -1881,7 +1881,7 @@ exit 1
 
     // --- State across restarts -------------------------------------------
 
-    use crate::poll::tests::RecordingPoster;
+    use crate::test_support::poll::RecordingPoster;
 
     /// `gh issue list` JSON for issues `(number, created at)`.
     fn issues_json(issues: &[(u64, DateTime<Utc>)]) -> &'static str {

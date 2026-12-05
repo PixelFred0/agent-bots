@@ -458,7 +458,7 @@ impl Drop for Typing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cookout::fake_board::{FakeBoard, Reply};
+    use crate::test_support::fake_board::{FakeBoard, Reply};
 
     const TOKEN: &str = "test-token-not-real";
 
