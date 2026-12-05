@@ -279,8 +279,9 @@ its executor, and the result is posted there (Discord shown; see
   next runs fail too, they are only logged until one works again.
 - **Try it by hand:** `agent-bots agent-bots.toml --run-schedule morning-check`
   runs that check-in once, now, whatever its clock and quiet hours say, posts
-  the result (or nothing) and exits. It needs `DISCORD_TOKEN` like the bot
-  itself, and it works while the bot is running.
+  the result (or nothing) and exits. Like the bot itself, it needs
+  `DISCORD_TOKEN` when the config has a `[discord]` table, and it works while
+  the bot is running.
 
 A check-in runs in the project folder itself, even where the channel gives
 mentions a fresh `worktree`. With the `t3` executor every check-in, silent or
@@ -1338,11 +1339,17 @@ keys are errors. A schedule needs a unique name, a configured channel, exactly
 one of `at` and `every_minutes`, and at least one time that is not inside its
 quiet hours. Times are local time.
 
+`[discord]` is optional. Without it the bot opens no Discord connection and
+needs no `DISCORD_TOKEN`; it runs only what else the config has (`[slack]`,
+`[cookout]`, schedules, watches). A schedule or watch that posts to a
+`channel_id` still needs that channel under `[discord]`, and a config with
+nothing to run is refused at startup.
+
 ### 4. Run it
 
 ```sh
 cargo build --release
-export DISCORD_TOKEN='...'
+export DISCORD_TOKEN='...'   # only with a [discord] table
 ./target/release/agent-bots agent-bots.toml
 ```
 
