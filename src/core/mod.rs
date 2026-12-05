@@ -3,6 +3,7 @@
 pub mod config;
 pub mod conversation;
 pub mod http;
+pub mod poll;
 pub mod proactive;
 pub mod secrets;
 pub mod store;
