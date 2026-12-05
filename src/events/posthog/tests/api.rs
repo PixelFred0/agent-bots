@@ -52,10 +52,11 @@ async fn builds_the_documented_request_for_each_ordering() {
 
 #[test]
 fn the_real_request_carries_a_bearer_key_and_a_json_body() {
-    let transport = ReqwestTransport::new("phx_test-secret".into()).unwrap();
+    let transport = real_transport("phx_test-secret".into()).unwrap();
     let url = Url::parse(&format!("https://eu.posthog.com{ISSUES_PATH}")).unwrap();
+    let body = list_body(&watch(), OrderBy::Users, 0);
     let request = transport
-        .request(&url, &list_body(&watch(), OrderBy::Users, 0))
+        .request(Request::post_json(&url, &body))
         .build()
         .unwrap();
     assert_eq!(request.method(), reqwest::Method::POST);
@@ -100,7 +101,7 @@ async fn reads_pages_only_while_rows_reach_the_threshold() {
 #[tokio::test]
 async fn stops_after_max_pages_with_a_warning_and_survives_a_bad_next_offset() {
     let full = |id| page_json(&[(id, 100, 100)], true, Some(0));
-    let mut responses: Vec<HttpResponse> = (0..MAX_PAGES).map(|_| ok(&full(ID_A))).collect();
+    let mut responses: Vec<PosthogResponse> = (0..MAX_PAGES).map(|_| ok(&full(ID_A))).collect();
     responses.extend((0..MAX_PAGES).map(|_| ok(&full(ID_B))));
     let transport = FakeTransport::new(responses);
     let client = PosthogClient::new(transport.clone(), base());
@@ -116,7 +117,7 @@ async fn stops_after_max_pages_with_a_warning_and_survives_a_bad_next_offset() {
 #[test]
 fn backs_off_on_429_for_retry_after_capped_at_an_hour() {
     let now = utc("2026-12-01T10:00:00Z");
-    let response = |status, retry: Option<&str>| HttpResponse {
+    let response = |status, retry: Option<&str>| PosthogResponse {
         status,
         retry_after: retry.map(str::to_string),
         body: String::new(),
@@ -138,7 +139,7 @@ fn backs_off_on_429_for_retry_after_capped_at_an_hour() {
 
 #[tokio::test]
 async fn client_waits_out_a_rate_limit_without_sending_requests() {
-    let transport = FakeTransport::new(vec![HttpResponse {
+    let transport = FakeTransport::new(vec![PosthogResponse {
         status: 429,
         retry_after: Some("600".into()),
         body: "{\"code\": \"api_queries_budget_exceeded\"}".into(),
@@ -156,10 +157,10 @@ async fn client_waits_out_a_rate_limit_without_sending_requests() {
 
 #[tokio::test]
 async fn http_errors_name_status_and_path_but_never_the_key() {
-    let transport = FakeTransport::new(vec![HttpResponse {
+    let transport = FakeTransport::new(vec![PosthogResponse {
         status: 401,
         body: "{\"detail\": \"Invalid personal API key.\"}".into(),
-        ..HttpResponse::default()
+        ..PosthogResponse::default()
     }]);
     let client = PosthogClient::new(transport, base());
     let err = client.list_big_issues(&watch()).await.unwrap_err();
@@ -171,10 +172,10 @@ async fn http_errors_name_status_and_path_but_never_the_key() {
     // The real transport against a closed local port: no PostHog host is
     // contacted, and the error carries neither the key nor the body.
     let key = "phx_test-secret-key".to_string();
-    let real = ReqwestTransport::new(key.clone()).unwrap();
+    let real = real_transport(key.clone()).unwrap();
     let url = Url::parse(&format!("https://127.0.0.1:9{ISSUES_PATH}")).unwrap();
     let err = real
-        .post_json(&url, "{\"orderBy\":\"users\"}")
+        .send(Request::post_json(&url, "{\"orderBy\":\"users\"}"))
         .await
         .unwrap_err();
     let text = format!("{err:#} {err:?}");

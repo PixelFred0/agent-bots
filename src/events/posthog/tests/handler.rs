@@ -229,7 +229,7 @@ async fn nothing_to_report_suppresses_the_message() {
 async fn an_in_flight_success_does_not_clear_a_rate_limit_backoff() {
     let client = PosthogClient::new(FakeTransport::new(Vec::new()), base());
     let now = Utc::now();
-    let limited = HttpResponse {
+    let limited = PosthogResponse {
         status: 429,
         retry_after: Some("600".into()),
         body: String::new(),
@@ -243,7 +243,7 @@ async fn an_in_flight_success_does_not_clear_a_rate_limit_backoff() {
         "in-flight 200 erased the 429 backoff: {err}"
     );
     // A shorter later backoff does not shorten the stored one.
-    let shorter = HttpResponse {
+    let shorter = PosthogResponse {
         retry_after: Some("5".into()),
         ..limited
     };

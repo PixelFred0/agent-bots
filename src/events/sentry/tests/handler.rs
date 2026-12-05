@@ -288,9 +288,9 @@ async fn new_unresolved_issue_produces_one_job_and_one_message() {
 async fn nothing_to_report_suppresses_the_message() {
     let transport = FakeTransport::new(vec![(
         "/api/0/organizations/example-org/issues/4507/events/latest/",
-        HttpResponse {
+        SentryResponse {
             status: 404,
-            ..HttpResponse::default()
+            ..SentryResponse::default()
         },
     )]);
     let client = SentryClient::new(transport, base());

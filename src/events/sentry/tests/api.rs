@@ -116,49 +116,49 @@ fn reads_the_next_cursor_from_the_link_header() {
 fn backs_off_when_rate_limit_headers_say_so() {
     let now = utc("2026-12-01T00:00:00Z");
     let reset = (now + TimeDelta::seconds(90)).timestamp().to_string();
-    let limited = HttpResponse {
+    let limited = SentryResponse {
         status: 429,
         rate_limit_reset: Some(reset.clone()),
-        ..HttpResponse::default()
+        ..SentryResponse::default()
     };
     assert_eq!(
         backoff_until(&limited, now),
         Some(now + TimeDelta::seconds(90))
     );
-    let exhausted = HttpResponse {
+    let exhausted = SentryResponse {
         status: 200,
         rate_limit_remaining: Some("0".into()),
         rate_limit_reset: Some(reset),
-        ..HttpResponse::default()
+        ..SentryResponse::default()
     };
     assert_eq!(
         backoff_until(&exhausted, now),
         Some(now + TimeDelta::seconds(90))
     );
-    let bare_429 = HttpResponse {
+    let bare_429 = SentryResponse {
         status: 429,
-        ..HttpResponse::default()
+        ..SentryResponse::default()
     };
     assert_eq!(backoff_until(&bare_429, now), Some(now + DEFAULT_BACKOFF));
-    let retry_after = HttpResponse {
+    let retry_after = SentryResponse {
         status: 429,
         retry_after: Some("30".into()),
-        ..HttpResponse::default()
+        ..SentryResponse::default()
     };
     assert_eq!(
         backoff_until(&retry_after, now),
         Some(now + TimeDelta::seconds(30))
     );
-    let far_future = HttpResponse {
+    let far_future = SentryResponse {
         status: 429,
         rate_limit_reset: Some("99999999999".into()),
-        ..HttpResponse::default()
+        ..SentryResponse::default()
     };
     assert_eq!(backoff_until(&far_future, now), Some(now + MAX_BACKOFF));
-    let fine = HttpResponse {
+    let fine = SentryResponse {
         status: 200,
         rate_limit_remaining: Some("39".into()),
-        ..HttpResponse::default()
+        ..SentryResponse::default()
     };
     assert_eq!(backoff_until(&fine, now), None);
 }
@@ -168,10 +168,10 @@ async fn client_waits_out_a_rate_limit_without_sending_requests() {
     let reset = (Utc::now() + TimeDelta::minutes(5)).timestamp().to_string();
     let transport = FakeTransport::new(vec![(
         ORG_ISSUES_PATH,
-        HttpResponse {
+        SentryResponse {
             status: 429,
             rate_limit_reset: Some(reset),
-            ..HttpResponse::default()
+            ..SentryResponse::default()
         },
     )]);
     let client = SentryClient::new(transport.clone(), base());
@@ -192,7 +192,7 @@ async fn client_builds_the_documented_query_and_follows_cursors() {
     let transport = FakeTransport::new(vec![
         (
             ORG_ISSUES_PATH,
-            HttpResponse {
+            SentryResponse {
                 link: Some(link.into()),
                 ..ok(ISSUES_FIXTURE)
             },
@@ -265,7 +265,8 @@ struct LevelFilteringTransport {
 
 #[async_trait]
 impl Transport for LevelFilteringTransport {
-    async fn get(&self, url: &Url) -> anyhow::Result<HttpResponse> {
+    async fn send(&self, request: Request<'_>) -> anyhow::Result<HttpResponse> {
+        let url = request.url;
         self.requests.lock().unwrap().push(url.clone());
         let query: String = url
             .query_pairs()
@@ -301,15 +302,15 @@ impl Transport for LevelFilteringTransport {
             .cloned()
             .collect();
         let more = offset + PAGE_LIMIT < matching.len();
-        Ok(HttpResponse {
+        Ok(to_http(SentryResponse {
             status: 200,
             link: Some(format!(
                 "<https://sentry.io/x>; rel=\"next\"; results=\"{more}\"; cursor=\"0:{}:0\"",
                 offset + PAGE_LIMIT
             )),
             body: format!("[{}]", page.join(",")),
-            ..HttpResponse::default()
-        })
+            ..SentryResponse::default()
+        }))
     }
 }
 
@@ -344,7 +345,7 @@ async fn full_page_without_a_followable_next_link_still_returns_the_page() {
         .collect();
     let transport = FakeTransport::new(vec![(
         ORG_ISSUES_PATH,
-        HttpResponse {
+        SentryResponse {
             // A next link whose cursor is not acceptable: not followed.
             link: Some(
                 "<https://sentry.io/x?cursor=evil%20x>; rel=\"next\"; results=\"true\"".into(),
@@ -387,10 +388,10 @@ async fn latest_event_request_carries_the_watch_environment() {
 async fn http_errors_name_status_and_path_but_never_the_token() {
     let transport = FakeTransport::new(vec![(
         ORG_ISSUES_PATH,
-        HttpResponse {
+        SentryResponse {
             status: 401,
             body: "{\"detail\": \"Invalid token\"}".into(),
-            ..HttpResponse::default()
+            ..SentryResponse::default()
         },
     )]);
     let client = SentryClient::new(transport, base());
@@ -406,10 +407,10 @@ async fn http_errors_name_status_and_path_but_never_the_token() {
     // The real transport against a closed local port: no Sentry host is
     // contacted, and the error carries neither the token nor the query.
     let token = "sntrys_test-secret-token".to_string();
-    let real = ReqwestTransport::new(token.clone()).unwrap();
+    let real = real_transport(token.clone()).unwrap();
     let url =
         Url::parse("https://127.0.0.1:9/api/0/organizations/example-org/issues/?query=x").unwrap();
-    let err = real.get(&url).await.unwrap_err();
+    let err = real.send(Request::get(&url)).await.unwrap_err();
     let text = format!("{err:#} {err:?}");
     assert!(
         text.contains("/api/0/organizations/example-org/issues/"),
