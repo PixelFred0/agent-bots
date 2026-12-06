@@ -571,3 +571,8 @@ fn describe(reason: &StopReason) -> String {
 #[cfg(test)]
 #[path = "tests/handler.rs"]
 pub(super) mod tests;
+
+/// cookout's answer flow end to end through the fake board.
+#[cfg(test)]
+#[path = "tests/answer.rs"]
+mod answer_tests;
