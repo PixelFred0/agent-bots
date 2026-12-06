@@ -176,8 +176,8 @@ async fn a_failed_poll_or_acknowledgement_is_retried() {
     assert_eq!(chat.texts(), ["Done."]);
     assert!(!fake.outbox()[0].acked);
     // The item comes again: its mark says the chat has it, so it is only
-    // acknowledged.
-    assert!(outbox.round().await);
+    // acknowledged. Nothing reached the chat, so the loop would wait.
+    assert!(!outbox.round().await);
     assert_eq!(chat.texts(), ["Done."]);
     assert!(fake.outbox()[0].acked);
 }
@@ -287,6 +287,56 @@ async fn an_acknowledgement_the_mailbox_does_not_know_forgets_the_marks_and_back
 }
 
 #[tokio::test]
+async fn an_acknowledgement_the_mailbox_does_not_keep_neither_redelivers_nor_spins() {
+    let fake = FakeMailbox::start(None).await;
+    fake.push_item("owner", "reply", 1, "Done.");
+    fake.push_item("owner", "reminder", 9, "Call the dentist.");
+    fake.ignore_acks();
+    let chat = Arc::new(Chat::default());
+    let outbox = outbox(&fake, &["owner"], chat.clone(), memory_store());
+    let polls = polls_while_running(&fake, outbox, Duration::from_millis(500)).await;
+    assert_eq!(chat.texts(), ["Done.", "Call the dentist."]);
+    assert!((2..=BOUNDED_POLLS).contains(&polls), "{polls} polls");
+}
+
+#[tokio::test]
+async fn an_assistant_that_starts_its_ids_again_while_running_is_still_delivered() {
+    let fake = FakeMailbox::start(None).await;
+    let chat = Arc::new(Chat::default());
+    let mut outbox = outbox(&fake, &["owner"], chat.clone(), memory_store());
+    let first = fake.push_item("owner", "reply", 1, "Done.");
+    assert!(outbox.round().await);
+    // Item 1 again, but another message: not the one acknowledged.
+    fake.restart_ids();
+    let again = fake.push_item("owner", "reply", 2, "Something new.");
+    assert_eq!(first, again);
+    assert!(outbox.round().await);
+    assert_eq!(chat.texts(), ["Done.", "Something new."]);
+    assert!(fake.outbox()[0].acked);
+}
+
+#[tokio::test]
+async fn a_stream_of_items_the_bridge_skips_does_not_make_it_spin() {
+    let fake = Arc::new(FakeMailbox::start(None).await);
+    let pushing = {
+        let fake = fake.clone();
+        tokio::spawn(async move {
+            for i in 0.. {
+                let conversation = if i % 2 == 0 { "owner" } else { "someone-else" };
+                fake.push_item(conversation, "digest", 0, "A digest.");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+    };
+    let chat = Arc::new(Chat::default());
+    let outbox = outbox(&fake, &["owner"], chat.clone(), memory_store());
+    let polls = polls_while_running(&fake, outbox, Duration::from_millis(500)).await;
+    pushing.abort();
+    assert!(chat.handed().is_empty());
+    assert!((2..=BOUNDED_POLLS).contains(&polls), "{polls} polls");
+}
+
+#[tokio::test]
 async fn a_failed_acknowledgement_keeps_the_delivered_mark() {
     let fake = FakeMailbox::start(None).await;
     let id = fake.push_item("owner", "reply", 1, "Done.");
@@ -349,7 +399,8 @@ async fn after_a_restart_an_item_the_chat_already_shows_is_only_acknowledged() {
         ..Chat::default()
     });
     let mut outbox = outbox(&fake, &["owner"], chat.clone(), store.open());
-    assert!(outbox.round().await);
+    // Nothing reached the chat, so the loop would wait.
+    assert!(!outbox.round().await);
     assert!(chat.handed().is_empty());
     let asked = chat.asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
@@ -372,7 +423,8 @@ async fn after_a_restart_an_item_delivered_but_not_acknowledged_is_not_sent_agai
     drop(first);
 
     let mut restarted = outbox(&fake, &["owner"], chat.clone(), store.open());
-    assert!(restarted.round().await);
+    // Only acknowledged: nothing reached the chat, so the loop would wait.
+    assert!(!restarted.round().await);
     assert_eq!(chat.texts(), ["Booked."]);
     assert!(chat.asked.lock().unwrap().is_empty());
     assert!(fake.outbox()[0].acked);

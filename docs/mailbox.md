@@ -145,9 +145,13 @@ conversation:
   acknowledged.
 - The loop also waits before polling again when the mailbox does not
   behave as the protocol says, so it never polls in a tight loop: a poll
-  that asked to wait came back empty in less than half its wait, or an
-  acknowledgement was answered `404` or `409` (the marks of those items are
-  still forgotten).
+  that asked to wait came back empty in less than half its wait, a poll
+  returned items of which none reached the chat (all skipped, or done
+  before), or an acknowledgement was answered `404` or `409` (the marks of
+  those items are still forgotten).
+- An item the mailbox accepted an acknowledgement for and returns again
+  (same conversation, id and text) is never handed to the chat again while
+  agent-bots runs.
 
 ## After a restart
 

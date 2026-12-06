@@ -2,7 +2,7 @@
 //! chat in order per conversation, and acknowledged only once the chat has
 //! it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -29,6 +29,30 @@ pub struct OutboxLoop {
     store: Arc<Store>,
     /// A store failure was logged and no store call has worked since.
     store_warned: bool,
+    /// Per carried conversation, the items (id and text hash) the mailbox
+    /// accepted an acknowledgement for in this process, the newest
+    /// [`REMEMBER_ACKED`]. Such an item that comes again is not handed to
+    /// the chat again (its mark went with the acknowledgement). Keyed by
+    /// the hash as well, as the marks are, so an assistant that starts its
+    /// ids again is not mistaken for the old items. After a restart the
+    /// marks guard instead.
+    acked: HashMap<String, VecDeque<(i64, i64)>>,
+}
+
+/// How many acknowledged items per conversation [`OutboxLoop`] remembers:
+/// several polls' worth (a poll returns at most 32).
+const REMEMBER_ACKED: usize = 256;
+
+/// What became of an item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Handled {
+    /// Handed to the chat, which took it.
+    Delivered,
+    /// Nothing to hand over (skipped, or the chat has it already); it may
+    /// be acknowledged.
+    Done,
+    /// The chat did not take it.
+    Failed,
 }
 
 /// What to do with an item.
@@ -99,6 +123,7 @@ impl OutboxLoop {
             chat,
             store,
             store_warned: false,
+            acked: HashMap::new(),
         }
     }
 
@@ -133,9 +158,8 @@ impl OutboxLoop {
         }
     }
 
-    /// Hands one item to the chat, or skips it; `true` when it may be
-    /// acknowledged.
-    async fn handle(&mut self, item: &Item) -> bool {
+    /// Hands one item to the chat, or skips it.
+    async fn handle(&mut self, item: &Item) -> Handled {
         let carried = self.conversations.contains(&item.conversation);
         let (text, delivery) = match plan(item, carried) {
             Plan::Deliver { text, delivery } => (text, delivery),
@@ -145,7 +169,7 @@ impl OutboxLoop {
                     item.id,
                     shown(&item.conversation)
                 );
-                return true;
+                return Handled::Done;
             }
         };
         let (conversation, id, hash) = (item.conversation.clone(), item.id, text_hash(text));
@@ -157,7 +181,7 @@ impl OutboxLoop {
         };
         if mark.is_some_and(|mark| mark.delivered) {
             // Delivered before; only the acknowledgement is missing.
-            return true;
+            return Handled::Done;
         }
         let earlier_attempt = mark.map(|mark| {
             UNIX_EPOCH + Duration::from_millis(u64::try_from(mark.first_tried_at).unwrap_or(0))
@@ -172,7 +196,7 @@ impl OutboxLoop {
                     let conversation = conversation.clone();
                     self.store(move |store| store.mark_delivered(&conversation, id))
                         .await;
-                    return true;
+                    return Handled::Done;
                 }
                 Ok(false) => {}
                 Err(err) => eprintln!(
@@ -199,14 +223,14 @@ impl OutboxLoop {
                 let conversation = conversation.clone();
                 self.store(move |store| store.mark_delivered(&conversation, id))
                     .await;
-                true
+                Handled::Delivered
             }
             Err(err) => {
                 eprintln!(
                     "mailbox: the chat did not take outbox item {id} of {conversation} ({err:#}); \
                      it stays in the outbox and is tried again"
                 );
-                false
+                Handled::Failed
             }
         }
     }
@@ -253,19 +277,49 @@ impl OutboxLoop {
         // Per conversation, the newest item that may be acknowledged, in
         // the order the conversations first came.
         let mut through: Vec<(String, i64)> = Vec::new();
+        let mut delivered = false;
+        // The carried items that may be acknowledged: conversation, id and
+        // text hash.
+        let mut handed: Vec<(String, (i64, i64))> = Vec::new();
         for item in &polled.items {
             if blocked.contains(&item.conversation) {
                 continue;
             }
-            if self.handle(item).await {
-                match through.iter_mut().find(|(c, _)| *c == item.conversation) {
-                    Some((_, last)) => *last = item.id,
-                    None => through.push((item.conversation.clone(), item.id)),
-                }
-            } else {
-                blocked.insert(item.conversation.clone());
+            // Acknowledged already, yet here again: the mailbox did not
+            // keep the acknowledgement. Never handed to the chat twice.
+            let key = item.text.as_deref().map(|text| (item.id, text_hash(text)));
+            if let (Some(key), Some(acked)) = (key, self.acked.get(&item.conversation))
+                && acked.contains(&key)
+            {
                 done = false;
+                continue;
             }
+            let handled = self.handle(item).await;
+            if handled != Handled::Failed
+                && let Some(key) = key
+                && self.conversations.contains(&item.conversation)
+            {
+                handed.push((item.conversation.clone(), key));
+            }
+            delivered |= handled == Handled::Delivered;
+            match handled {
+                Handled::Delivered | Handled::Done => {
+                    match through.iter_mut().find(|(c, _)| *c == item.conversation) {
+                        Some((_, last)) => *last = item.id,
+                        None => through.push((item.conversation.clone(), item.id)),
+                    }
+                }
+                Handled::Failed => {
+                    blocked.insert(item.conversation.clone());
+                    done = false;
+                }
+            }
+        }
+        // A poll with items of which none reached the chat (all skipped,
+        // all done before): the mailbox may hand out such items without
+        // end, so the loop waits before it polls again.
+        if !polled.items.is_empty() && !delivered {
+            done = false;
         }
         for (conversation, through) in through {
             let forget = match self.client.ack(&conversation, through).await {
@@ -297,6 +351,18 @@ impl OutboxLoop {
                     false
                 }
             };
+            if forget && self.conversations.contains(&conversation) {
+                let acked = self.acked.entry(conversation.clone()).or_default();
+                for (_, key) in handed
+                    .iter()
+                    .filter(|(c, (id, _))| *c == conversation && *id <= through)
+                {
+                    acked.push_back(*key);
+                    if acked.len() > REMEMBER_ACKED {
+                        acked.pop_front();
+                    }
+                }
+            }
             if forget {
                 self.store(move |store| store.clear_delivery_marks(&conversation, through))
                     .await;

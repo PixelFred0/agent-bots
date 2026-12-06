@@ -131,7 +131,8 @@ async fn probe_mailbox_logs() {
     assert!(!outbox.round().await);
     fake.fail_acks(&[500]);
     assert!(!outbox.round().await);
-    assert!(outbox.round().await);
+    // Only acknowledged now: nothing reached the chat.
+    assert!(!outbox.round().await);
     assert!(fake.outbox().iter().all(|item| item.acked));
     // The wrong token on every route.
     let mut wrong_outbox = wrong.outbox(chat, Arc::new(Store::open_in_memory().unwrap()));

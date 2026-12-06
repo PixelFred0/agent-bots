@@ -84,6 +84,8 @@ struct State {
     ack_failures: VecDeque<u16>,
     /// Every poll is answered at once, whatever its `wait`.
     polls_at_once: bool,
+    /// Acknowledgements are answered `200` and change nothing.
+    acks_ignored: bool,
     parked: usize,
     seen: Vec<Seen>,
 }
@@ -146,6 +148,7 @@ impl FakeMailbox {
 
     /// [`Self::start`] on a given address.
     pub async fn start_at(address: SocketAddr, token: Option<&str>) -> Self {
+        assert!(address.ip().is_loopback(), "the fake serves loopback only");
         let listener = TcpListener::bind(address).await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
@@ -222,6 +225,20 @@ impl FakeMailbox {
         item["conversation"] = json!(conversation);
         state.outbox.last_mut().unwrap().raw = Some(item);
         id
+    }
+
+    /// Forgets the outbox and gives the next item id 1 again, as an
+    /// assistant that lost its outbox would.
+    pub fn restart_ids(&self) {
+        let mut state = self.state();
+        state.outbox.clear();
+        state.next_outbox_id = 0;
+    }
+
+    /// Every later acknowledgement is answered `200` as if done, and the
+    /// items stay in the outbox.
+    pub fn ignore_acks(&self) {
+        self.state().acks_ignored = true;
     }
 
     /// Every later poll is answered at once, whatever it asked to wait.
@@ -582,10 +599,11 @@ fn ack(body: &str, state: &Arc<Mutex<State>>) -> Answer {
     if through > newest {
         return error(409, "through is past the conversation's newest item");
     }
+    let ignored = state.acks_ignored;
     for item in state
         .outbox
         .iter_mut()
-        .filter(|item| item.conversation == conversation && item.id <= through)
+        .filter(|item| item.conversation == conversation && item.id <= through && !ignored)
     {
         item.acked = true;
     }
