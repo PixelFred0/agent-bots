@@ -10,8 +10,7 @@ use super::{Route, StatusNotes, TurnNotes};
 use crate::config::ExecutorKind;
 use crate::executor::{Job, Progress};
 
-/// One chat platform's side of a conversation (Slack and cookout; Discord
-/// follows).
+/// One chat platform's side of a conversation (Discord, Slack and cookout).
 ///
 /// The notes part ([`TurnNotes`]: say, update and remove a note, all
 /// bot-written text the platform escapes) is what [`super::take_turn`]
@@ -60,6 +59,20 @@ pub trait ChatPlatform: TurnNotes + Send + Sync + 'static {
     /// Posts the parts from [`Self::answer_parts`] in order.
     async fn post_answer(&self, at: &Self::Message, parts: Vec<String>);
 
+    /// Shows that the bot is busy while the run goes, from when the status
+    /// is posted until the answer is: as long as the returned guard lives.
+    /// None by default.
+    fn typing(&self, _at: &Self::Message) -> Option<Box<dyn Send>> {
+        None
+    }
+
+    /// The channel a follow-up for `at` is posted in and the channel of its
+    /// route (a thread's parent), as stored with the follow-up. 0 for both
+    /// by default: the place comes from the conversation id.
+    fn follow_up_channels(&self, _at: &Self::Message, _route: &Self::Route) -> (u64, u64) {
+        (0, 0)
+    }
+
     /// Logs that a run failed and returns what the user is told, before
     /// [`Self::answer_parts`] writes it. `continuing`: the run continued a
     /// stored one, so the text says how to start fresh.
@@ -81,6 +94,8 @@ pub struct StatusView<'a> {
     pub executor: ExecutorKind,
     /// The project's folder name.
     pub project: &'a str,
+    /// When the run started, in Unix seconds.
+    pub started_at: u64,
     pub elapsed: Duration,
     pub progress: &'a Progress,
     /// `None` while the run goes, then whether it succeeded.
@@ -94,6 +109,8 @@ pub struct FooterView<'a> {
     pub project: &'a str,
     pub elapsed: Duration,
     pub progress: &'a Progress,
+    /// The run a reply to the answer continues, when known.
+    pub reference: Option<&'a str>,
     pub notes: StatusNotes,
     /// What a follow-up directive became, in the agent's words: escape it.
     pub follow_up: Option<&'a str>,

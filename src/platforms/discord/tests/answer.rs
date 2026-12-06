@@ -311,20 +311,22 @@ pub(super) fn handler_with(
     let bot_id = OnceLock::new();
     bot_id.set(BOT).unwrap();
     Arc::new(Handler {
-        http: Arc::new(Http::for_tests("test-token-not-real", url)),
         config: Arc::new(config),
         executors: Arc::new(executors),
         store,
-        bot_id,
         batches: Batches::new(Arc::default()),
-        parents: Mutex::new(HashMap::new()),
-        registered: Mutex::new(Some(registered)),
-        kinds: Arc::new(KindState {
-            forums: Mutex::new(HashSet::from([FORUM])),
-            unknown: Mutex::new(Vec::new()),
-        }),
-        retrying: std::sync::Once::new(),
-        mention_free: true,
+        platform: Discord {
+            http: Arc::new(Http::for_tests("test-token-not-real", url)),
+            bot_id,
+            parents: Mutex::new(HashMap::new()),
+            registered: Mutex::new(Some(registered)),
+            kinds: Arc::new(KindState {
+                forums: Mutex::new(HashSet::from([FORUM])),
+                unknown: Mutex::new(Vec::new()),
+            }),
+            retrying: std::sync::Once::new(),
+            mention_free: true,
+        },
     })
 }
 

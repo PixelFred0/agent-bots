@@ -3,11 +3,9 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::watch;
-use tokio::time::MissedTickBehavior;
 
 use super::api::{
     Http, KIND_RETRY_EVERY, KindState, MESSAGE_LIMIT, edit, is_thread, remove_note, reply,
@@ -21,21 +19,18 @@ use super::routing::{
     Routes, Sent, effective_registrations, is_ordinary, not_typed_here, replied_run, route_for,
     routed_task, strip_mention,
 };
-use crate::config::{ChannelKind, ChannelRoute, Config, ConversationMode};
-use crate::conversation::project_name;
+use crate::config::{ChannelKind, ChannelRoute, ExecutorKind};
 use crate::conversation::{
-    self, Batches, Decision, Incoming, Platform, StatusNotes, Turn, TurnItem, TurnNotes,
+    self, Conversations, FooterView, Incoming, Platform, StatusView, Turn, TurnItem, TurnNotes,
     TurnPolicy, is_reset_for,
 };
 use crate::core::text::split_with_footer;
 use crate::core::untrusted::defuse_bot_markers;
-use crate::executor::{Executors, Job, Progress};
+use crate::executor::Job;
 use crate::followup;
-use crate::store::{Conversation, Store, valid_reference};
-
-/// How often the status message may be edited while a run is going. Discord
-/// allows about five edits per five seconds per channel.
-const STATUS_EDIT_EVERY: Duration = Duration::from_secs(3);
+use crate::platforms::ChatPlatform;
+#[cfg(test)]
+use crate::store::Conversation;
 
 /// Added to a registration notice when the channel takes plain messages but
 /// the bot started without the Message Content intent (decided at startup).
@@ -50,16 +45,17 @@ pub fn registration_notice(say: String, require_mention: bool, intent_on: bool) 
     }
 }
 
-pub(super) struct Handler {
+/// The gateway event handler: Discord's conversations, answered through the
+/// shared flow ([`Conversations::answer_turn`]).
+pub(super) type Handler = Conversations<Discord>;
+
+/// Discord's side of the shared answer flow, and what the handler keeps
+/// about the channels it routes.
+pub(super) struct Discord {
     /// Discord's REST API, for replies, status edits and lookups.
     pub(super) http: Arc<Http>,
-    pub(super) config: Arc<Config>,
-    pub(super) executors: Arc<Executors>,
-    pub(super) store: Arc<Store>,
     pub(super) bot_id: OnceLock<u64>,
-    /// The batches waiting under mention-free routes, and the conversation
-    /// locks they wait for.
-    pub(super) batches: Batches<TurnItem<Message>, Message>,
+    /// The parent of each thread looked up so far.
     pub(super) parents: Mutex<HashMap<u64, Option<u64>>>,
     /// Channels that registered themselves, loaded from the store at startup
     /// or, when it could not be opened then, once it opens.
@@ -79,7 +75,7 @@ impl Handler {
     /// The registered channels; loads them first when the store has opened
     /// since. Empty while the store is not open.
     async fn registered(&self) -> HashMap<u64, ChannelRoute> {
-        if let Some(loaded) = self.registered.lock().unwrap().as_ref() {
+        if let Some(loaded) = self.platform.registered.lock().unwrap().as_ref() {
             return loaded.clone();
         }
         if !self.store.is_open() {
@@ -98,6 +94,7 @@ impl Handler {
         .and_then(|loaded| loaded);
         match loaded {
             Ok(loaded) => self
+                .platform
                 .registered
                 .lock()
                 .unwrap()
@@ -119,7 +116,7 @@ impl Handler {
         let is_routed =
             |id: u64| self.config.discord.route(id).is_some() || registered.contains_key(&id);
         let routed = is_routed(channel);
-        let cached = self.parents.lock().unwrap().get(&channel).copied();
+        let cached = self.platform.parents.lock().unwrap().get(&channel).copied();
         // A channel without a route, for auto-register.
         let mut unrouted = None;
         let parent = if routed {
@@ -128,14 +125,18 @@ impl Handler {
             parent
         } else {
             // One HTTP lookup; no gateway cache is kept.
-            let Ok(found) = self.http.get_channel(channel).await else {
+            let Ok(found) = self.platform.http.get_channel(channel).await else {
                 return Lookup::default();
             };
             let found = found.guild();
             let is_thread = found.as_ref().is_some_and(|c| is_thread(c.kind));
             if is_thread {
                 let parent = found.as_ref().and_then(|c| c.parent_id);
-                self.parents.lock().unwrap().insert(channel, parent);
+                self.platform
+                    .parents
+                    .lock()
+                    .unwrap()
+                    .insert(channel, parent);
                 parent
             } else {
                 // Not cached: a channel's name or category can change.
@@ -148,7 +149,7 @@ impl Handler {
         // A post in a forum without a route: the forum may register itself.
         // Not cached: a channel's name or category can change.
         if let Some(forum) = parent.filter(|&id| !is_routed(id))
-            && let Ok(found) = self.http.get_channel(forum).await
+            && let Ok(found) = self.platform.http.get_channel(forum).await
         {
             unrouted = found
                 .guild()
@@ -164,74 +165,8 @@ impl Handler {
 
     /// Changes the loaded registrations (none to change before they load).
     fn update_registered(&self, change: impl FnOnce(&mut HashMap<u64, ChannelRoute>)) {
-        if let Some(registered) = self.registered.lock().unwrap().as_mut() {
+        if let Some(registered) = self.platform.registered.lock().unwrap().as_mut() {
             change(registered);
-        }
-    }
-
-    /// Forgets the channel's run: `Ok(true)` when one was stored. When the
-    /// store fails, the run is ignored for this process's lifetime.
-    async fn clear(&self, channel: u64) -> anyhow::Result<bool> {
-        if !self.store.is_open() {
-            // Nothing to delete now; the run stored before stays ignored if
-            // the store opens later.
-            self.batches
-                .locks()
-                .forget(Platform::Discord, &channel.to_string());
-            return Ok(false);
-        }
-        let store = self.store.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            store.clear_conversation(Platform::Discord.store_name(), &channel.to_string())
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|cleared| cleared);
-        match &result {
-            Ok(_) => self
-                .batches
-                .locks()
-                .saved(Platform::Discord, &channel.to_string()),
-            Err(err) => {
-                eprintln!("discord: could not reset conversation {channel}: {err:#}");
-                self.batches
-                    .locks()
-                    .forget(Platform::Discord, &channel.to_string());
-            }
-        }
-        result
-    }
-
-    /// Saves the channel's run; returns whether it was saved. A failure is
-    /// logged and does not stop the run (the answer says it was not saved).
-    async fn remember(&self, channel: u64, run: Conversation, project: std::path::PathBuf) -> bool {
-        if !self.store.is_open() {
-            // The answer already says conversation memory is unavailable.
-            return true;
-        }
-        let store = self.store.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            store.set_conversation(
-                Platform::Discord.store_name(),
-                &channel.to_string(),
-                &run,
-                &project,
-            )
-        })
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|saved| saved);
-        match result {
-            Ok(()) => {
-                self.batches
-                    .locks()
-                    .saved(Platform::Discord, &channel.to_string());
-                true
-            }
-            Err(err) => {
-                eprintln!("discord: could not save conversation {channel}: {err:#}");
-                false
-            }
         }
     }
 
@@ -255,7 +190,7 @@ impl Handler {
         match outcome {
             Ok(Outcome::Ignore) => None,
             Ok(Outcome::Say(text)) => {
-                reply(&self.http, msg, &text).await;
+                reply(&self.platform.http, msg, &text).await;
                 None
             }
             Ok(Outcome::Registered { route, say }) => {
@@ -264,12 +199,15 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
-                let say =
-                    registration_notice(say, route.resolved_needs_mention(), self.mention_free);
+                let say = registration_notice(
+                    say,
+                    route.resolved_needs_mention(),
+                    self.platform.mention_free,
+                );
                 self.update_registered(|registered| {
                     registered.insert(route.channel_id, route);
                 });
-                reply(&self.http, msg, &say).await;
+                reply(&self.platform.http, msg, &say).await;
                 None
             }
             Ok(Outcome::Start { route, say }) => {
@@ -278,13 +216,16 @@ impl Handler {
                     route.channel_id,
                     route.project.display()
                 );
-                let say =
-                    registration_notice(say, route.resolved_needs_mention(), self.mention_free);
+                let say = registration_notice(
+                    say,
+                    route.resolved_needs_mention(),
+                    self.platform.mention_free,
+                );
                 let added = route.clone();
                 self.update_registered(|registered| {
                     registered.insert(added.channel_id, added);
                 });
-                reply(&self.http, msg, &say).await;
+                reply(&self.platform.http, msg, &say).await;
                 Some(route)
             }
             Err(err) => {
@@ -293,7 +234,7 @@ impl Handler {
                     msg.channel_id
                 );
                 reply(
-                    &self.http,
+                    &self.platform.http,
                     msg,
                     "Could not register this channel; see the bot's log.",
                 )
@@ -326,13 +267,14 @@ impl Handler {
                 }
             }
         };
-        reply(&self.http, msg, &text).await;
+        reply(&self.platform.http, msg, &text).await;
     }
 }
 
 /// The shared job builder, as a Discord conversation uses it.
+#[cfg(test)]
 pub(crate) fn job_for(
-    config: &Config,
+    config: &crate::config::Config,
     route: &ChannelRoute,
     task: &str,
     continuation: Option<Conversation>,
@@ -347,7 +289,7 @@ impl Handler {
     pub(super) fn dispatch(self: Arc<Self>, event: Event) {
         match event {
             Event::Ready(ready) => {
-                let _ = self.bot_id.set(ready.user.id);
+                let _ = self.platform.bot_id.set(ready.user.id);
                 tokio::spawn(async move { self.ready(ready).await });
             }
             Event::Message(msg) => {
@@ -357,9 +299,13 @@ impl Handler {
     }
 
     async fn ready(&self, ready: Ready) {
-        self.retrying.call_once(|| {
-            let (http, kinds, mention_free) =
-                (self.http.clone(), self.kinds.clone(), self.mention_free);
+        let platform = &self.platform;
+        platform.retrying.call_once(|| {
+            let (http, kinds, mention_free) = (
+                platform.http.clone(),
+                platform.kinds.clone(),
+                platform.mention_free,
+            );
             tokio::spawn(async move {
                 retry_kinds(http.as_ref(), &kinds, mention_free, KIND_RETRY_EVERY).await;
             });
@@ -374,7 +320,7 @@ impl Handler {
     }
 
     async fn message(&self, msg: Message) {
-        let Some(bot_id) = self.bot_id.get().copied() else {
+        let Some(bot_id) = self.platform.bot_id.get().copied() else {
             return;
         };
         // Before anything else: text that a person did not type here.
@@ -396,14 +342,14 @@ impl Handler {
         if conversation::intake(incoming, Some(false)).is_err() {
             return;
         }
-        if !mentions_bot && !self.mention_free {
+        if !mentions_bot && !self.platform.mention_free {
             return;
         }
         // The route is looked up before the lock: a plain message counts
         // only under a mention-free route, and nothing (not even "not
         // queued") is posted in a channel without one.
         let found = self.lookup(&msg).await;
-        let forums = self.kinds.forums();
+        let forums = self.platform.kinds.forums();
         let routes = Routes {
             config: &self.config.discord,
             registered: &found.registered,
@@ -425,18 +371,13 @@ impl Handler {
         let early_route = route_for(&routes, sent);
         let channel = msg.channel_id;
         let task = strip_mention(&msg.content, bot_id);
-        let Some(Turn {
-            guard: _guard,
-            msg,
-            task,
-            mentions_bot,
-            single,
-        }) = self
+        let Some(turn) = self
             .take_turn(msg, task, mentions_bot, early_route.as_ref())
             .await
         else {
             return;
         };
+        let (msg, task, mentions_bot) = (&turn.msg, &turn.task, turn.mentions_bot);
         // Looked up again on purpose: while this message waited, the run
         // ahead of it held the lock and may have registered or unregistered
         // the channel, and in a batch `msg` is the batch's last message. A
@@ -445,18 +386,18 @@ impl Handler {
             registered,
             parent,
             unrouted,
-        } = self.lookup(&msg).await;
-        let forums = self.kinds.forums();
+        } = self.lookup(msg).await;
+        let forums = self.platform.kinds.forums();
         let routes = Routes {
             config: &self.config.discord,
             registered: &registered,
             forums: &forums,
         };
-        let routed = route_for(&routes, Sent::of(&msg, mentions_bot, parent));
+        let routed = route_for(&routes, Sent::of(msg, mentions_bot, parent));
         let route = match routed {
             Some(route) => {
-                if conversation::is_unregister_for(&task, mentions_bot) {
-                    self.unregister(&msg, route.channel_id).await;
+                if conversation::is_unregister_for(task, mentions_bot) {
+                    self.unregister(msg, route.channel_id).await;
                     return;
                 }
                 route
@@ -476,13 +417,12 @@ impl Handler {
                     mentions_bot,
                     text: task.clone(),
                 };
-                let Some(route) = self.unrouted(&msg, facts).await else {
+                let Some(route) = self.unrouted(msg, facts).await else {
                     return;
                 };
                 route
             }
         };
-        let route = &route;
         if self.config.discord.route(route.channel_id).is_none() {
             // A registered folder is checked again before every run.
             let config = self.config.clone();
@@ -494,19 +434,20 @@ impl Handler {
             .unwrap_or(false);
             if !inside {
                 reply(
-                    &self.http,
-                    &msg,
+                    &self.platform.http,
+                    msg,
                     &format!("Not started: {}.", register::GONE),
                 )
                 .await;
                 return;
             }
         }
-        let follow_up = match msg.referenced_message.as_deref().filter(|_| single) {
-            Some(parent) if parent.author.id == bot_id && !is_reset_for(&task, mentions_bot) => {
+        let follow_up = match msg.referenced_message.as_deref().filter(|_| turn.single) {
+            Some(parent) if parent.author.id == bot_id && !is_reset_for(task, mentions_bot) => {
                 let content = if parent.content.is_empty() {
                     // The gateway may leave the quoted message's content out.
-                    self.http
+                    self.platform
+                        .http
                         .get_message(msg.channel_id, parent.id)
                         .await
                         .map(|m| m.content)
@@ -526,294 +467,27 @@ impl Handler {
                         match checked {
                             Ok(Ok(run)) => Some(run),
                             Ok(Err(reason)) => {
-                                reply(&self.http, &msg, reason).await;
+                                reply(&self.platform.http, msg, reason).await;
                                 return;
                             }
                             Err(err) => {
                                 eprintln!("discord: could not check a replied-to run: {err:#}");
-                                reply(&self.http, &msg, "Cannot check that run; see the bot's log. Send @bot new <task> to start fresh.").await;
+                                reply(&self.platform.http, msg, "Cannot check that run; see the bot's log. Send @bot new <task> to start fresh.").await;
                                 return;
                             }
                         }
                     }
                     Ok(None) => None,
                     Err(reason) => {
-                        reply(&self.http, &msg, reason).await;
+                        reply(&self.platform.http, msg, reason).await;
                         return;
                     }
                 }
             }
             _ => None,
         };
-
-        // Reset must work even when the stored row is invalid.
-        let reset = is_reset_for(&task, mentions_bot);
-        let memory_off = !self.store.is_open();
-        let store = self.store.clone();
-        let stored = if reset
-            || memory_off
-            || follow_up.is_some()
-            || route.conversation == ConversationMode::Fresh
-            || self
-                .batches
-                .locks()
-                .is_forgotten(Platform::Discord, &channel.to_string())
-        {
-            Ok(None)
-        } else {
-            let project = route.project.clone();
-            tokio::task::spawn_blocking(move || {
-                store.conversation(
-                    Platform::Discord.store_name(),
-                    &channel.to_string(),
-                    &project,
-                )
-            })
-            .await
-            .unwrap()
-        };
-        let stored = match stored {
-            Ok(stored) => stored,
-            Err(err) => {
-                reply(
-                    &self.http,
-                    &msg,
-                    &format!("Cannot read conversation: {err}. Send @bot new <task>."),
-                )
-                .await;
-                return;
-            }
-        };
-        let decision = conversation::decide_message(
-            route,
-            &task,
-            mentions_bot,
-            follow_up.as_ref(),
-            stored.as_ref(),
-        );
-        let (task, follow_up, clear) = match decision {
-            Decision::Run {
-                task,
-                continuation,
-                reset,
-            } => (task, continuation, reset),
-            Decision::Reset => {
-                let text = match self.clear(channel).await {
-                    Ok(_) => "Conversation forgotten. Mention me with a task to start a new run.",
-                    Err(_) => conversation::FORGOTTEN_NOT_SAVED,
-                };
-                reply(&self.http, &msg, text).await;
-                return;
-            }
-            Decision::Refuse(reason) => {
-                reply(&self.http, &msg, reason).await;
-                return;
-            }
-        };
-        let mut notes = StatusNotes {
-            memory_off,
-            ..StatusNotes::default()
-        };
-        if clear {
-            match self.clear(channel).await {
-                Ok(existed) => notes.new_conversation = existed,
-                Err(_) => {
-                    notes.new_conversation = true;
-                    notes.not_saved = true;
-                }
-            }
-        }
-        let kind = route.executor;
-
-        let Some(executor) = self.executors.get(&kind).cloned() else {
-            reply(
-                &self.http,
-                &msg,
-                &format!("No `{}` executor is available.", kind),
-            )
+        self.answer_turn(&channel.to_string(), turn, &route, follow_up)
             .await;
-            return;
-        };
-
-        // The reference the store holds for this channel; a write is needed
-        // only when a run changes it (a reply that names another run does).
-        let mut saved = stored
-            .filter(|stored| follow_up.as_ref() == Some(stored))
-            .map(|stored| stored.reference);
-        let job = job_for(&self.config, route, &task, follow_up);
-        if let Some(reference) = job.continue_from.clone()
-            && saved.as_deref() != Some(reference.as_str())
-        {
-            let run = Conversation {
-                executor: kind,
-                reference: reference.clone(),
-            };
-            if self.remember(channel, run, route.project.clone()).await {
-                saved = Some(reference);
-            } else {
-                notes.not_saved = true;
-            }
-        }
-        let project_name = project_name(&job.project);
-
-        eprintln!(
-            "discord: user {} in channel {}: running {} in {}{}",
-            msg.author.id,
-            msg.channel_id,
-            kind,
-            job.project.display(),
-            job.continue_from
-                .as_deref()
-                .map(|r| format!(" (follow-up to {r})"))
-                .unwrap_or_default()
-        );
-        let started = Instant::now();
-        let started_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
-        let status_line = |progress: &Progress, outcome: Option<bool>| {
-            render_status(
-                kind,
-                &project_name,
-                started_unix,
-                started.elapsed(),
-                progress,
-                outcome,
-            )
-        };
-
-        let mut shown = status_line(&Progress::default(), None);
-        let status = send_one(&self.http, &msg, &shown).await;
-        let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
-        let _typing = self.http.start_typing(msg.channel_id);
-
-        let run = executor.run(&job, &progress_tx);
-        tokio::pin!(run);
-        let mut tick = tokio::time::interval(STATUS_EDIT_EVERY);
-        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let result = loop {
-            tokio::select! {
-                result = &mut run => break result,
-                Ok(()) = progress_rx.changed() => {
-                    // Saved as soon as the executor knows it, so a restart
-                    // during the run does not lose the conversation.
-                    let reference = progress_rx.borrow().reference.clone();
-                    if let Some(reference) = reference.filter(|r| valid_reference(r))
-                        && saved.as_deref() != Some(reference.as_str())
-                    {
-                        let run = Conversation { executor: kind, reference: reference.clone() };
-                        if self.remember(channel, run, route.project.clone()).await {
-                            saved = Some(reference);
-                        } else {
-                            notes.not_saved = true;
-                        }
-                    }
-                }
-                _ = tick.tick() => {
-                    let text = status_line(&progress_rx.borrow(), None);
-                    if text != shown {
-                        edit(&self.http, status.as_ref(), &text).await;
-                        shown = text;
-                    }
-                }
-            }
-        };
-        let progress = progress_rx.borrow().clone();
-        let elapsed = started.elapsed();
-        if let Some(sent) = status.as_ref()
-            && let Err(err) = self.http.delete_message(sent.channel_id, sent.id).await
-        {
-            eprintln!("discord: could not delete status: {err}");
-            edit(
-                &self.http,
-                Some(sent),
-                &status_line(&progress, Some(result.is_ok())),
-            )
-            .await;
-        }
-
-        let succeeded = result.is_ok();
-        let (answer, reference) = match result {
-            Ok(out) => {
-                if let Some(reference) = out.reference.as_ref().filter(|r| valid_reference(r))
-                    && saved.as_deref() != Some(reference.as_str())
-                {
-                    let run = Conversation {
-                        executor: kind,
-                        reference: reference.clone(),
-                    };
-                    if !self.remember(channel, run, route.project.clone()).await {
-                        notes.not_saved = true;
-                    }
-                }
-                (
-                    if out.reply.trim().is_empty() {
-                        "(the agent gave no answer)".into()
-                    } else {
-                        out.reply
-                    },
-                    out.reference.filter(|r| valid_reference(r)),
-                )
-            }
-            Err(err) => {
-                eprintln!("discord: run failed: {err:#}");
-                (
-                    format!(
-                        "The run failed: {err}{}",
-                        if job.continue_from.is_some() {
-                            ". Send @bot new <task> to start a fresh run."
-                        } else {
-                            ""
-                        }
-                    ),
-                    None,
-                )
-            }
-        };
-        let reference = reference.or_else(|| job.continue_from.clone());
-        // A run a user's message started or continued may schedule a follow-up.
-        let (answer, part) = if succeeded {
-            let origin = followup::Origin {
-                conversation_id: channel.to_string(),
-                channel_id: channel,
-                route_channel_id: route.channel_id,
-                executor: kind,
-                reference: reference.clone(),
-                project: route.project.clone(),
-            };
-            let (settings, store, text) = (
-                self.config.follow_ups.clone(),
-                self.store.clone(),
-                answer.clone(),
-            );
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or_default();
-            match tokio::task::spawn_blocking(move || {
-                followup::after_answer(&settings, &store, &origin, &text, now)
-            })
-            .await
-            {
-                Ok(handled) if handled.body.trim().is_empty() => {
-                    ("(the agent gave no answer)".to_string(), handled.part)
-                }
-                Ok(handled) => (handled.body, handled.part),
-                Err(_) => (answer, None),
-            }
-        } else {
-            (answer, None)
-        };
-        let answer = defuse_bot_markers(&answer);
-        let footer = followup::footer_with(
-            render_footer(kind, elapsed, &progress, reference.as_deref()) + &notes.suffix(),
-            part.as_deref(),
-        );
-        // New replies notify; the last chunk owns the trusted continuation footer.
-        for chunk in split_with_footer(&answer, &footer, MESSAGE_LIMIT) {
-            send_one(&self.http, &msg, &chunk).await;
-        }
     }
 }
 
@@ -834,7 +508,7 @@ impl Handler {
         let channel = msg.channel_id;
         conversation::take_turn(
             &self.batches,
-            &DiscordNotes(&self.http),
+            &self.platform,
             &channel.to_string(),
             TurnItem {
                 msg,
@@ -847,25 +521,104 @@ impl Handler {
     }
 }
 
-/// Discord's notes for [`conversation::take_turn`].
-struct DiscordNotes<'a>(&'a Http);
-
 #[async_trait]
-impl TurnNotes for DiscordNotes<'_> {
+impl TurnNotes for Discord {
     const PLATFORM: Platform = Platform::Discord;
     type Message = Message;
     type Note = Message;
 
     async fn say(&self, at: &Message, text: &str) -> Option<Message> {
-        send_one(self.0, at, text).await
+        send_one(&self.http, at, text).await
     }
 
     async fn update(&self, _at: &Message, note: &Message, text: &str) {
-        edit(self.0, Some(note), text).await
+        edit(&self.http, Some(note), text).await
     }
 
     async fn remove(&self, _at: &Message, note: &Message) {
-        remove_note(self.0, note).await
+        remove_note(&self.http, note).await
+    }
+}
+
+#[async_trait]
+impl ChatPlatform for Discord {
+    type Route = ChannelRoute;
+
+    /// Discord allows about five edits per five seconds per channel.
+    const STATUS_EDIT_EVERY: Duration = Duration::from_secs(3);
+
+    fn log_run(&self, at: &Message, executor: ExecutorKind, job: &Job) {
+        eprintln!(
+            "discord: user {} in channel {}: running {} in {}{}",
+            at.author.id,
+            at.channel_id,
+            executor,
+            job.project.display(),
+            job.continue_from
+                .as_deref()
+                .map(|r| format!(" (follow-up to {r})"))
+                .unwrap_or_default()
+        );
+    }
+
+    fn status(&self, view: &StatusView<'_>) -> String {
+        render_status(
+            view.executor,
+            view.project,
+            view.started_at,
+            view.elapsed,
+            view.progress,
+            view.outcome,
+        )
+    }
+
+    async fn post_status(&self, at: &Message, status: &str) -> Option<Message> {
+        send_one(&self.http, at, status).await
+    }
+
+    async fn edit_status(&self, _at: &Message, note: &Message, status: &str) {
+        edit(&self.http, Some(note), status).await
+    }
+
+    async fn delete_status(&self, _at: &Message, note: &Message) -> bool {
+        match self.http.delete_message(note.channel_id, note.id).await {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!("discord: could not delete status: {err}");
+                false
+            }
+        }
+    }
+
+    /// The answer with text posing as the bot's metadata defused, then cut
+    /// to Discord's length limit; the last part owns the trusted footer
+    /// that a reply's continuation is read from.
+    fn answer_parts(&self, answer: &str, footer: &FooterView<'_>) -> Vec<String> {
+        let line = followup::footer_with(
+            render_footer(
+                footer.executor,
+                footer.elapsed,
+                footer.progress,
+                footer.reference,
+            ) + &footer.notes.suffix(),
+            footer.follow_up,
+        );
+        split_with_footer(&defuse_bot_markers(answer), &line, MESSAGE_LIMIT)
+    }
+
+    /// New replies notify.
+    async fn post_answer(&self, at: &Message, parts: Vec<String>) {
+        for part in parts {
+            send_one(&self.http, at, &part).await;
+        }
+    }
+
+    fn typing(&self, at: &Message) -> Option<Box<dyn Send>> {
+        Some(Box::new(self.http.start_typing(at.channel_id)))
+    }
+
+    fn follow_up_channels(&self, at: &Message, route: &ChannelRoute) -> (u64, u64) {
+        (at.channel_id, route.channel_id)
     }
 }
 

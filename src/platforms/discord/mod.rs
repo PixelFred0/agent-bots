@@ -27,7 +27,7 @@ use crate::source::Source;
 use crate::store::Store;
 use api::{KIND_LOOKUP_TIMEOUT, KIND_LOOKUPS_TIMEOUT, KindState, fetch_kinds, kind_dependent};
 use connection::{Event, Fatal, Gateway};
-use handler::Handler;
+use handler::{Discord, Handler};
 use model::GatewayIntents;
 use routing::{configured_forums, effective_registrations, intents};
 
@@ -130,20 +130,22 @@ impl Source for DiscordSource {
         let forums = configured_forums(&self.config.discord, &kinds.known);
         let intents = intents(&self.config.discord, &forums, &stored);
         let handler = Arc::new(Handler {
-            http: http.clone(),
-            registered: Mutex::new(loaded),
-            kinds: Arc::new(KindState {
-                forums: Mutex::new(forums),
-                unknown: Mutex::new(kinds.unknown),
-            }),
-            retrying: std::sync::Once::new(),
-            mention_free: intents.contains(GatewayIntents::MESSAGE_CONTENT),
             config: self.config,
             executors: self.executors,
-            bot_id: OnceLock::new(),
             store: self.store,
             batches: Batches::new(self.locks),
-            parents: Mutex::new(HashMap::new()),
+            platform: Discord {
+                http: http.clone(),
+                bot_id: OnceLock::new(),
+                parents: Mutex::new(HashMap::new()),
+                registered: Mutex::new(loaded),
+                kinds: Arc::new(KindState {
+                    forums: Mutex::new(forums),
+                    unknown: Mutex::new(kinds.unknown),
+                }),
+                retrying: std::sync::Once::new(),
+                mention_free: intents.contains(GatewayIntents::MESSAGE_CONTENT),
+            },
         });
         let gateway = Gateway::new(&self.token, intents, http);
         let on_event = move |event: Event| handler.clone().dispatch(event);
