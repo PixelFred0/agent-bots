@@ -9,9 +9,9 @@ use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 use super::{
-    Batches, ChatPlatform, ConversationLocks, Decision, FORGOTTEN_NOT_SAVED, FooterView, Platform,
-    Route, StatusNotes, StatusView, Turn, TurnItem, TurnPolicy, decide_message, is_reset_for,
-    job_for, project_name, take_turn,
+    Batches, ChatPlatform, CheckedReply, ConversationLocks, Decision, Escaped, FORGOTTEN_NOT_SAVED,
+    FooterView, Platform, Route, StatusNotes, StatusView, Turn, TurnItem, TurnPolicy,
+    decide_message, is_reset_for, job_for, project_name, take_turn,
 };
 use crate::config::{Config, ConversationMode};
 use crate::executor::{Executors, Progress};
@@ -58,6 +58,7 @@ impl<P: ChatPlatform> Conversations<P> {
 
     /// Waits for the message's turn in conversation `id` (see
     /// [`take_turn`]), then answers it under `route` ([`Self::answer_turn`]).
+    /// `item` comes only from the platform's intake ([`super::admit`]).
     pub async fn answer(
         &self,
         id: &str,
@@ -74,7 +75,7 @@ impl<P: ChatPlatform> Conversations<P> {
     /// `route`: starts, continues or resets the conversation's run, or says
     /// why not, and posts the status while the run goes and the answer
     /// after. `reply` is a run the message selected (by replying to a
-    /// message that names it, already checked by the platform): it is
+    /// message that names it), checked by [`super::check_reply`]: it is
     /// continued instead of the stored run, and saved as the
     /// conversation's run before the executor starts.
     pub async fn answer_turn(
@@ -82,7 +83,7 @@ impl<P: ChatPlatform> Conversations<P> {
         id: &str,
         turn: Turn<P::Message>,
         route: &P::Route,
-        reply: Option<Conversation>,
+        reply: Option<CheckedReply>,
     ) {
         let Turn {
             guard: _guard,
@@ -114,32 +115,35 @@ impl<P: ChatPlatform> Conversations<P> {
             Ok(stored) => stored,
             Err(err) => {
                 let text = format!("Cannot read conversation: {err}. Send @bot new <task>.");
-                platform.say(&msg, &text).await;
+                platform.say(&msg, &Escaped::note(&text)).await;
                 return;
             }
         };
-        let (task, continuation, reset) =
-            match decide_message(route, &task, mentions_bot, reply.as_ref(), stored.as_ref()) {
-                Decision::Run {
-                    task,
-                    continuation,
-                    reset,
-                } => (task, continuation, reset),
-                Decision::Reset => {
-                    let text = match self.clear(id).await {
-                        Ok(_) => {
-                            "Conversation forgotten. Mention me with a task to start a new run."
-                        }
-                        Err(_) => FORGOTTEN_NOT_SAVED,
-                    };
-                    platform.say(&msg, text).await;
-                    return;
-                }
-                Decision::Refuse(reason) => {
-                    platform.say(&msg, reason).await;
-                    return;
-                }
-            };
+        let (task, continuation, reset) = match decide_message(
+            route,
+            &task,
+            mentions_bot,
+            reply.as_ref().map(CheckedReply::run),
+            stored.as_ref(),
+        ) {
+            Decision::Run {
+                task,
+                continuation,
+                reset,
+            } => (task, continuation, reset),
+            Decision::Reset => {
+                let text = match self.clear(id).await {
+                    Ok(_) => "Conversation forgotten. Mention me with a task to start a new run.",
+                    Err(_) => FORGOTTEN_NOT_SAVED,
+                };
+                platform.say(&msg, &Escaped::note(text)).await;
+                return;
+            }
+            Decision::Refuse(reason) => {
+                platform.say(&msg, &Escaped::note(reason)).await;
+                return;
+            }
+        };
         let mut notes = StatusNotes {
             memory_off,
             ..StatusNotes::default()
@@ -155,9 +159,8 @@ impl<P: ChatPlatform> Conversations<P> {
         }
         let kind = route.executor();
         let Some(executor) = self.executors.get(&kind).cloned() else {
-            platform
-                .say(&msg, &format!("No `{kind}` executor is available."))
-                .await;
+            let text = format!("No `{kind}` executor is available.");
+            platform.say(&msg, &Escaped::note(&text)).await;
             return;
         };
         // The reference the store holds for this conversation; a write is
@@ -190,14 +193,17 @@ impl<P: ChatPlatform> Conversations<P> {
             .map(|d| d.as_secs())
             .unwrap_or_default();
         let status_text = |progress: &Progress, outcome| {
-            platform.status(&StatusView {
-                executor: kind,
-                project: &project,
-                started_at,
-                elapsed: started.elapsed(),
-                progress,
-                outcome,
-            })
+            Escaped::status(
+                platform,
+                &StatusView {
+                    executor: kind,
+                    project: &project,
+                    started_at,
+                    elapsed: started.elapsed(),
+                    progress,
+                    outcome,
+                },
+            )
         };
         let mut shown = status_text(&Progress::default(), None);
         let status = platform.post_status(&msg, &shown).await;
@@ -240,14 +246,17 @@ impl<P: ChatPlatform> Conversations<P> {
         if let Some(note) = &status
             && !platform.delete_status(&msg, note).await
         {
-            let text = platform.status(&StatusView {
-                executor: kind,
-                project: &project,
-                started_at,
-                elapsed,
-                progress: &progress,
-                outcome: Some(result.is_ok()),
-            });
+            let text = Escaped::status(
+                platform,
+                &StatusView {
+                    executor: kind,
+                    project: &project,
+                    started_at,
+                    elapsed,
+                    progress: &progress,
+                    outcome: Some(result.is_ok()),
+                },
+            );
             platform.edit_status(&msg, note, &text).await;
         }
 
@@ -310,7 +319,8 @@ impl<P: ChatPlatform> Conversations<P> {
             }
             Err(err) => platform.run_failed(&err, job.continue_from.is_some()),
         };
-        let parts = platform.answer_parts(
+        let parts = Escaped::answer(
+            platform,
             &answer,
             &FooterView {
                 executor: kind,

@@ -421,50 +421,91 @@ where
 }
 
 /// The platform parts of [`take_turn`]: how one chat says, edits and
-/// removes a note. Every text passed in is bot-written, never event text:
-/// an implementation may post it as it is, after the platform's escaping.
+/// removes a note. Every note is bot-written, never event text, and reaches
+/// the platform as [`Escaped`]: through the platform's own [`Self::escape`].
 #[async_trait::async_trait]
-pub trait TurnNotes: Sync {
+pub trait TurnNotes: Sized + Sync {
     const PLATFORM: Platform;
     /// The incoming message a turn answers, and that notes reply to.
     type Message: Clone + Send + Sync;
     /// A posted note, for later edits and its removal.
     type Note: Clone + Send + Sync;
 
-    /// Posts bot-written `text` at `at`; the note, when one was posted.
-    async fn say(&self, at: &Self::Message, text: &str) -> Option<Self::Note>;
+    /// Bot-written note text escaped as the platform needs: the only way a
+    /// note becomes [`Escaped`] ([`Escaped::note`]).
+    fn escape(text: &str) -> String;
+
+    /// Posts a note at `at`; the note, when one was posted.
+    async fn say(&self, at: &Self::Message, text: &Escaped<Self>) -> Option<Self::Note>;
 
     /// Posts [`QUEUED_NOTE`] for a message queued on its own.
     async fn say_queued(&self, at: &Self::Message) -> Option<Self::Note> {
-        self.say(at, QUEUED_NOTE).await
+        self.say(at, &Escaped::note(QUEUED_NOTE)).await
     }
 
     /// Replaces a note's text.
-    async fn update(&self, at: &Self::Message, note: &Self::Note, text: &str);
+    async fn update(&self, at: &Self::Message, note: &Self::Note, text: &Escaped<Self>);
 
     /// Removes a queued note once its run starts.
     async fn remove(&self, at: &Self::Message, note: &Self::Note);
 }
 
-/// One incoming message: the message, its task and whether it mentions the
-/// bot. What a batch holds.
+/// One incoming message that passed its platform's intake: the message,
+/// its task and whether it mentions the bot. What a batch holds, and what
+/// [`Conversations::answer`] and [`take_turn`] take, so a message reaches
+/// the answer flow only through intake.
+///
+/// The proof of intake: its fields are private to this module and its only
+/// constructor is [`admit`], beside the shared intake rule.
 #[derive(Debug, Clone)]
 pub struct TurnItem<M> {
-    pub msg: M,
-    pub task: String,
-    pub mentions_bot: bool,
+    msg: M,
+    task: String,
+    mentions_bot: bool,
 }
 
-/// A message's turn in its conversation: see [`take_turn`].
+impl<M> TurnItem<M> {
+    /// The message, for where it was posted.
+    pub fn msg(&self) -> &M {
+        &self.msg
+    }
+}
+
+/// A message's turn in its conversation: see [`take_turn`], its only
+/// constructor. [`Conversations::answer_turn`] takes it, so a message is
+/// answered only after intake ([`TurnItem`]) and while it holds the
+/// conversation's lock.
 pub struct Turn<M> {
-    pub guard: tokio::sync::OwnedMutexGuard<()>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
     /// The message to answer: the batch's last.
-    pub msg: M,
-    pub task: String,
+    msg: M,
+    task: String,
     /// Whether the task counts as a mention for the decision.
-    pub mentions_bot: bool,
+    mentions_bot: bool,
     /// One message, not a batch.
-    pub single: bool,
+    single: bool,
+}
+
+impl<M> Turn<M> {
+    /// The message to answer: the batch's last.
+    pub fn msg(&self) -> &M {
+        &self.msg
+    }
+
+    /// The task: the message's, or the batch's combined.
+    pub fn task(&self) -> &str {
+        &self.task
+    }
+
+    /// Whether the task counts as a mention for the decision.
+    pub fn mentions_bot(&self) -> bool {
+        self.mentions_bot
+    }
+
+    /// One message, not a batch.
+    pub fn single(&self) -> bool {
+        self.single
+    }
 }
 
 /// How a conversation's messages wait for its turn: see [`take_turn`].
@@ -500,7 +541,7 @@ pub async fn take_turn<P: TurnNotes>(
         let Some((guard, queued)) = lock_or_queue(&lock, || notes.say_queued(&item.msg)).await
         else {
             if let Some(text) = full {
-                notes.say(&item.msg, text).await;
+                notes.say(&item.msg, &Escaped::note(text)).await;
             }
             return None;
         };
@@ -523,11 +564,15 @@ pub async fn take_turn<P: TurnNotes>(
             item,
             |count| {
                 let place = &place;
-                async move { notes.say(place, &batch_note(count)).await }
+                async move { notes.say(place, &Escaped::note(&batch_note(count))).await }
             },
             |note: P::Note, count| {
                 let place = &place;
-                async move { notes.update(place, &note, &batch_note(count)).await }
+                async move {
+                    notes
+                        .update(place, &note, &Escaped::note(&batch_note(count)))
+                        .await
+                }
             },
         )
         .await;
@@ -536,7 +581,7 @@ pub async fn take_turn<P: TurnNotes>(
         Batched::Joined => return None,
         Batched::Full => {
             if let Some(text) = full {
-                notes.say(&place, text).await;
+                notes.say(&place, &Escaped::note(text)).await;
             }
             return None;
         }
@@ -558,7 +603,10 @@ pub async fn take_turn<P: TurnNotes>(
     let last = items.pop()?;
     if combined.dropped > 0 {
         notes
-            .say(&last.msg, &dropped_by_new_note(combined.dropped))
+            .say(
+                &last.msg,
+                &Escaped::note(&dropped_by_new_note(combined.dropped)),
+            )
             .await;
     }
     let (task, mentions_bot) = combined.as_message();

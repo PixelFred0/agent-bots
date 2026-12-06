@@ -16,8 +16,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::api::{MAX_RETRY_WAIT, SlackApi, retry_after};
-use super::handler::{Ignored, Mention, SeenEvents, first_delivery, mention_from};
+use super::handler::{Ignored, Mention, SeenEvents, admit_mention, first_delivery, mention_from};
 use crate::config::SlackConfig;
+use crate::conversation::TurnItem;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SocketMessage {
@@ -101,10 +102,11 @@ impl Connector for TlsConnector {
     }
 }
 
-/// Does the work for one mention; called on its own task, after the ack.
+/// Does the work for one mention that passed intake ([`admit_mention`]);
+/// called on its own task, after the ack.
 #[async_trait]
 pub trait MentionHandler: Send + Sync + 'static {
-    async fn handle(&self, mention: Mention);
+    async fn handle(&self, mention: TurnItem<Mention>);
 }
 
 /// How a socket session ended.
@@ -255,10 +257,15 @@ impl SocketMode {
         match mention_from(kind, payload, &self.config, &self.bot_user) {
             Ok(mention) => {
                 // Slack's own redeliveries: by event id, and by channel and ts.
-                if !first_delivery(&mut self.seen.lock().unwrap(), &mention) {
+                let first = first_delivery(&mut self.seen.lock().unwrap(), &mention);
+                if !first {
                     eprintln!("slack: event delivered again, ignored");
                     return;
                 }
+                let Some(mention) = admit_mention(mention, first, &self.config, &self.bot_user)
+                else {
+                    return;
+                };
                 let handler = self.handler.clone();
                 tokio::spawn(async move { handler.handle(mention).await });
             }

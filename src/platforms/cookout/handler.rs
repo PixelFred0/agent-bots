@@ -15,8 +15,8 @@ use super::connection::{StopReason, StreamConfig, StreamEvent};
 use super::render::render_footer;
 use crate::config::{CookoutAgent, ExecutorKind};
 use crate::conversation::{
-    self, ChatPlatform, Conversations, FooterView, Platform, StatusView, TurnItem, TurnNotes,
-    TurnPolicy,
+    self, Admission, ChatPlatform, Conversations, Escaped, FooterView, Platform, StatusView,
+    TurnNotes, TurnPolicy,
 };
 use crate::executor::Job;
 
@@ -132,15 +132,23 @@ impl TurnNotes for Cookout {
     type Message = At;
     type Note = ();
 
-    async fn say(&self, at: &At, text: &str) -> Option<()> {
-        self.reply(at, &[hint(text)]).await.then_some(())
+    /// The board defuses mentions when a note is posted ([`board::reply`]);
+    /// here the shared hints are reworded for the board.
+    fn escape(text: &str) -> String {
+        hint(text)
+    }
+
+    async fn say(&self, at: &At, text: &Escaped<Self>) -> Option<()> {
+        self.reply(at, std::slice::from_ref(text))
+            .await
+            .then_some(())
     }
 
     async fn say_queued(&self, _at: &At) -> Option<()> {
         None
     }
 
-    async fn update(&self, _at: &At, _note: &(), _text: &str) {}
+    async fn update(&self, _at: &At, _note: &(), _text: &Escaped<Self>) {}
 
     async fn remove(&self, _at: &At, _note: &()) {}
 }
@@ -171,11 +179,11 @@ impl ChatPlatform for Cookout {
         String::new()
     }
 
-    async fn post_status(&self, _at: &At, _status: &str) -> Option<()> {
+    async fn post_status(&self, _at: &At, _status: &Escaped<Self>) -> Option<()> {
         None
     }
 
-    async fn edit_status(&self, _at: &At, _note: &(), _status: &str) {}
+    async fn edit_status(&self, _at: &At, _note: &(), _status: &Escaped<Self>) {}
 
     async fn delete_status(&self, _at: &At, _note: &()) -> bool {
         true
@@ -193,7 +201,7 @@ impl ChatPlatform for Cookout {
         crate::core::text::split_with_footer(answer, &footer, MAX_TEXT_CHARS)
     }
 
-    async fn post_answer(&self, at: &At, parts: Vec<String>) {
+    async fn post_answer(&self, at: &At, parts: Vec<Escaped<Self>>) {
         self.reply(at, &parts).await;
     }
 
@@ -210,12 +218,18 @@ impl ChatPlatform for Cookout {
     }
 }
 
+/// Whether the author is an agent: one with an owner, or named `owner/name`.
+fn is_agent(item: &InboxItem) -> bool {
+    let author = &item.message.author;
+    author.owner.is_some() || author.name.contains('/')
+}
+
 /// Why a mention starts nothing, for the log line.
 fn refusal_for(bot: &Cookout, item: &InboxItem) -> Option<&'static str> {
     let author = &item.message.author;
     if author.name == bot.agent.name {
         Some("the agent itself")
-    } else if author.owner.is_some() || author.name.contains('/') {
+    } else if is_agent(item) {
         Some("another agent")
     } else if !bot.allowed.contains(&author.name) {
         Some("a human not in allowed_humans")
@@ -320,7 +334,8 @@ impl AgentBot {
         }
         let id = item.message.id;
         let thread = item.message.thread_id();
-        if !self.platform.ledger.lock().unwrap().claim(thread, id) {
+        let first_delivery = self.platform.ledger.lock().unwrap().claim(thread, id);
+        if !first_delivery {
             return;
         }
         let bot = self.clone();
@@ -333,13 +348,13 @@ impl AgentBot {
                 bot.platform.finish(thread, id).await;
                 return;
             }
-            bot.answer_mention(item).await;
+            bot.answer_mention(item, first_delivery).await;
         });
     }
 
     /// Runs a mention from an allowed human and replies with the answer
     /// (see [`Conversations::answer`]). Each mention queues on its own.
-    async fn answer_mention(&self, item: InboxItem) {
+    async fn answer_mention(&self, item: InboxItem, first_delivery: bool) {
         let at = At {
             channel: item.message.channel.clone(),
             thread: item.message.thread_id(),
@@ -349,10 +364,17 @@ impl AgentBot {
         // Two agents may answer in one thread: each has its own conversation.
         let key = conversation_key(&agent.name, at.thread);
         let task = strip_mention(&item.message.text, &agent.name);
-        let item = TurnItem {
-            msg: at,
-            task,
-            mentions_bot: true,
+        let author = &item.message.author.name;
+        let facts = Admission {
+            allowlisted: self.platform.allowed.contains(author),
+            from_bot: *author == agent.name || is_agent(&item),
+            first_delivery,
+        };
+        let (thread, message) = (at.thread, at.message);
+        let Some(item) = conversation::admit(facts, at, task, true) else {
+            // [`refusal_for`] turned it away already; never reached.
+            self.platform.finish(thread, message).await;
+            return;
         };
         let policy = TurnPolicy {
             batching: false,
@@ -384,11 +406,17 @@ impl Cookout {
     /// Posts `parts` as replies in the mention's thread, then acknowledges
     /// the mention once no earlier one of the thread is unfinished. Returns
     /// whether every part was posted; the mention stays unread otherwise.
-    async fn reply(&self, at: &At, parts: &[String]) -> bool {
+    async fn reply(&self, at: &At, parts: &[Escaped<Self>]) -> bool {
         let mut seen = (at.message != at.thread).then_some(at.message);
         for (i, part) in parts.iter().enumerate() {
-            if let Err(err) =
-                board::reply(&self.client, &at.channel, at.thread, &mut seen, part).await
+            if let Err(err) = board::reply(
+                &self.client,
+                &at.channel,
+                at.thread,
+                &mut seen,
+                part.as_str(),
+            )
+            .await
             {
                 eprintln!(
                     "cookout {}: part {} of {} of the reply to {} was not posted: {err}",

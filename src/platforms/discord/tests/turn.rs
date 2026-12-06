@@ -135,7 +135,10 @@ fn turn(
     let (handler, task) = (handler.clone(), task.to_string());
     tokio::spawn(async move {
         handler
-            .take_turn(incoming(id), task, mentions_bot, route.as_ref())
+            .take_turn(
+                conversation::admitted(incoming(id), &task, mentions_bot),
+                route.as_ref(),
+            )
             .await
     })
 }
@@ -170,7 +173,7 @@ async fn a_queued_mention_gets_a_note_that_is_deleted_when_it_starts() {
     drop(running);
     let turn = waiting.await.unwrap().unwrap();
     assert_eq!(
-        (turn.msg.id, turn.task.as_str(), turn.single),
+        (turn.msg().id, turn.task(), turn.single()),
         (801, "next", true)
     );
     assert_eq!(discord.next().await, "delete 10/900");
@@ -194,10 +197,10 @@ async fn a_batch_note_counts_the_messages_and_is_deleted_when_the_batch_starts()
     let turn = leader.await.unwrap().unwrap();
     assert_eq!(
         (
-            turn.msg.id,
-            turn.task.as_str(),
-            turn.mentions_bot,
-            turn.single
+            turn.msg().id,
+            turn.task(),
+            turn.mentions_bot(),
+            turn.single()
         ),
         (803, "one\n\ntwo\n\nthree", false, false)
     );
@@ -223,8 +226,8 @@ async fn new_in_a_batch_says_how_many_were_dropped_in_reply_to_the_last() {
     }
     drop(running);
     let turn = leader.await.unwrap().unwrap();
-    assert_eq!((turn.msg.id, turn.task.as_str()), (803, "new c"));
-    assert!(turn.mentions_bot);
+    assert_eq!((turn.msg().id, turn.task()), (803, "new c"));
+    assert!(turn.mentions_bot());
     assert_eq!(discord.next().await, "delete 10/900");
     assert_eq!(
         discord.next().await,
@@ -257,8 +260,8 @@ async fn a_full_batch_is_answered_with_exactly_the_full_queue_note() {
     assert!(discord.quiet());
     drop(running);
     let turn = leader.await.unwrap().unwrap();
-    assert_eq!(turn.task.matches('m').count(), conversation::MAX_WAITING);
-    assert!(!turn.task.contains("late"));
+    assert_eq!(turn.task().matches('m').count(), conversation::MAX_WAITING);
+    assert!(!turn.task().contains("late"));
 }
 
 /// Unbatched, a full queue is answered under a route and nothing is

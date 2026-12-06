@@ -152,7 +152,7 @@ async fn the_status_is_posted_edited_and_deleted_and_the_reference_saved_during_
     });
     let bot = bot_on(api.clone(), executor.clone(), store.clone());
     let start = tokio::time::Instant::now();
-    bot.handle(mention("task", "1.1")).await;
+    bot.handle(admitted(mention("task", "1.1"))).await;
 
     // In order: the status, its edit, its deletion when the run ends, and
     // only then the answer.
@@ -242,7 +242,7 @@ async fn status_edits_are_six_seconds_apart_however_often_the_run_reports() {
         Arc::new(Store::open_in_memory().unwrap()),
     );
     let start = tokio::time::Instant::now();
-    bot.handle(mention("task", "1.1")).await;
+    bot.handle(admitted(mention("task", "1.1"))).await;
 
     let log: Vec<(Duration, Call)> = api
         .log
@@ -288,7 +288,7 @@ async fn a_status_without_progress_is_not_edited() {
         executor,
         Arc::new(Store::open_in_memory().unwrap()),
     );
-    bot.handle(mention("task", "1.1")).await;
+    bot.handle(admitted(mention("task", "1.1"))).await;
     assert!(api.updates.lock().unwrap().is_empty());
     assert_eq!(*api.deletes.lock().unwrap(), [STATUS_TS]);
     assert_eq!(texts(&api)[1], "done\n\n`t3` · 0:00");
@@ -307,8 +307,8 @@ async fn follow_ups_add_the_paragraph_and_turn_the_directive_into_a_footer_part(
         Ok("again"),
     ]));
     let bot = bot_on(api.clone(), executor.clone(), store.clone());
-    bot.handle(mention("first <task>", "1.1")).await;
-    bot.handle(mention("second", "1.2")).await;
+    bot.handle(admitted(mention("first <task>", "1.1"))).await;
+    bot.handle(admitted(mention("second", "1.2"))).await;
 
     let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(
@@ -343,7 +343,7 @@ async fn with_follow_ups_off_the_prompt_has_no_paragraph_and_the_directive_stays
     let mut config = bot_config(ConversationMode::Continue);
     config.follow_ups.enabled = false;
     bot.config = Arc::new(config);
-    bot.handle(mention("task", "1.1")).await;
+    bot.handle(admitted(mention("task", "1.1"))).await;
     assert_eq!(executor.jobs.lock().unwrap()[0].prompt, "Template: task");
     assert_eq!(
         texts(&api)[1],
@@ -364,7 +364,7 @@ async fn a_long_answer_is_escaped_then_split_with_the_footer_on_the_last_part() 
         executor,
         Arc::new(Store::open_in_memory().unwrap()),
     );
-    bot.handle(mention("task", "1.1")).await;
+    bot.handle(admitted(mention("task", "1.1"))).await;
     let texts = texts(&api);
     let parts = &texts[1..];
     assert_eq!(parts.len(), 3, "{parts:?}");
@@ -397,14 +397,14 @@ async fn failure_texts_name_the_error_escaped_and_how_to_start_fresh() {
     ]));
     let bot = bot_on(api.clone(), executor.clone(), store.clone());
     // A new run fails: nothing to start fresh from.
-    bot.handle(mention("task", "1.1")).await;
+    bot.handle(admitted(mention("task", "1.1"))).await;
     assert_eq!(
         texts(&api).last().unwrap(),
         "The run failed: boom &lt;x&gt; &amp; y\n\n`t3` · 0:00"
     );
     // A continued run fails: the hint says how to start fresh.
-    bot.handle(mention("task", "1.2")).await;
-    bot.handle(mention("more", "1.3")).await;
+    bot.handle(admitted(mention("task", "1.2"))).await;
+    bot.handle(admitted(mention("more", "1.3"))).await;
     assert_eq!(
         executor.jobs.lock().unwrap()[2].continue_from.as_deref(),
         Some("ref-2")
@@ -414,7 +414,7 @@ async fn failure_texts_name_the_error_escaped_and_how_to_start_fresh() {
         "The run failed: lost it. Send @bot new &lt;task&gt; to start a fresh run.\n\n`t3` · 0:00"
     );
     // An empty answer.
-    bot.handle(mention("again", "1.4")).await;
+    bot.handle(admitted(mention("again", "1.4"))).await;
     assert_eq!(
         texts(&api).last().unwrap(),
         "(the agent gave no answer)\n\n`t3` · 0:00"
@@ -423,7 +423,7 @@ async fn failure_texts_name_the_error_escaped_and_how_to_start_fresh() {
     assert_eq!(api.deletes.lock().unwrap().len(), 4);
 
     // `new` alone forgets the stored run.
-    bot.handle(mention("new", "1.5")).await;
+    bot.handle(admitted(mention("new", "1.5"))).await;
     assert_eq!(
         texts(&api).last().unwrap(),
         "Conversation forgotten. Mention me with a task to start a new run."
@@ -439,7 +439,7 @@ async fn failure_texts_name_the_error_escaped_and_how_to_start_fresh() {
     let before = texts(&api).len();
     let mut no_t3 = bot_with(api.clone(), executor.clone());
     no_t3.executors = Arc::new(HashMap::new());
-    no_t3.handle(mention("task", "1.6")).await;
+    no_t3.handle(admitted(mention("task", "1.6"))).await;
     assert_eq!(texts(&api)[before..], ["No `t3` executor is available."]);
 
     // The store cannot be read.
@@ -447,7 +447,7 @@ async fn failure_texts_name_the_error_escaped_and_how_to_start_fresh() {
     broken.raw_batch("DROP TABLE conversations;");
     let before = texts(&api).len();
     bot_on(api.clone(), executor.clone(), broken)
-        .handle(mention("task", "1.7"))
+        .handle(admitted(mention("task", "1.7")))
         .await;
     let told = &texts(&api)[before..];
     assert_eq!(told.len(), 1, "{told:?}");
@@ -478,7 +478,7 @@ async fn probe_lost_part() {
         executor,
         Arc::new(Store::open_in_memory().unwrap()),
     );
-    bot.handle(mention("task", "1.1")).await;
+    bot.handle(admitted(mention("task", "1.1"))).await;
     let texts = texts(&api);
     assert_eq!(texts.len(), 3, "the status and two of three parts");
     assert!(texts[2].ends_with("\n\n`t3` · 0:00"));

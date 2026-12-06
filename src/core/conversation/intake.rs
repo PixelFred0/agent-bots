@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use super::Platform;
+use super::{Platform, TurnItem};
 use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
 use crate::executor::Job;
 use crate::followup;
@@ -115,6 +115,52 @@ pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ig
         return Err(Ignore::Empty);
     }
     Ok(())
+}
+
+/// What a platform's intake found out about a message, each fact stated
+/// where the platform checked it. [`admit`] lets a message into the answer
+/// flow only when every one of them holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admission {
+    /// The author is on the platform's allow-list.
+    pub allowlisted: bool,
+    /// The author is a bot, an app, another agent or the bot itself.
+    pub from_bot: bool,
+    /// Not a redelivery of a message already taken on.
+    pub first_delivery: bool,
+}
+
+/// The end of every platform's intake, after its allow-list, channel,
+/// bot/self and de-duplication checks: a message whose stated facts all
+/// pass becomes a [`TurnItem`], the only value [`take_turn`] and
+/// [`Conversations::answer`] take. The only constructor of a `TurnItem`:
+/// its fields are private to the conversation module, so a platform that
+/// skips intake has nothing to answer with and does not compile.
+///
+/// [`take_turn`]: super::take_turn
+/// [`Conversations::answer`]: super::Conversations::answer
+pub fn admit<M>(facts: Admission, msg: M, task: String, mentions_bot: bool) -> Option<TurnItem<M>> {
+    let Admission {
+        allowlisted,
+        from_bot,
+        first_delivery,
+    } = facts;
+    (allowlisted && !from_bot && first_delivery).then_some(TurnItem {
+        msg,
+        task,
+        mentions_bot,
+    })
+}
+
+/// [`admit`] for a test that hands a message straight to the flow.
+#[cfg(test)]
+pub fn admitted<M>(msg: M, task: &str, mentions_bot: bool) -> TurnItem<M> {
+    let facts = Admission {
+        allowlisted: true,
+        from_bot: false,
+        first_delivery: true,
+    };
+    admit(facts, msg, task.to_string(), mentions_bot).expect("every fact passes")
 }
 
 /// Whether a message resets the conversation. With a mention, the first

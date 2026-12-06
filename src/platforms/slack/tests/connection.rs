@@ -159,7 +159,7 @@ struct BlockingHandler {
 
 #[async_trait]
 impl MentionHandler for BlockingHandler {
-    async fn handle(&self, _mention: Mention) {
+    async fn handle(&self, _mention: crate::conversation::TurnItem<Mention>) {
         self.started.fetch_add(1, Ordering::SeqCst);
         self.release.notified().await;
         self.finished.fetch_add(1, Ordering::SeqCst);

@@ -382,14 +382,20 @@ impl TurnNotes for FakeNotes {
     type Message = &'static str;
     type Note = usize;
 
-    async fn say(&self, at: &&'static str, text: &str) -> Option<usize> {
+    fn escape(text: &str) -> String {
+        text.to_string()
+    }
+
+    async fn say(&self, at: &&'static str, text: &Escaped<Self>) -> Option<usize> {
+        let text = text.as_str();
         self.log.lock().unwrap().push(format!("say {at}: {text}"));
         let mut posted = self.posted.lock().unwrap();
         *posted += 1;
         Some(*posted)
     }
 
-    async fn update(&self, at: &&'static str, note: &usize, text: &str) {
+    async fn update(&self, at: &&'static str, note: &usize, text: &Escaped<Self>) {
+        let text = text.as_str();
         if self.hold_updates.load(std::sync::atomic::Ordering::SeqCst) {
             self.updating.notify_one();
             self.release.notified().await;
@@ -420,7 +426,7 @@ const FULL: &str = "Not queued: 10 messages are already waiting in this conversa
 #[tokio::test]
 async fn the_default_say_queued_goes_through_say() {
     let notes = FakeNotes::default();
-    assert_eq!(notes.say(&"first", "hello").await, Some(1));
+    assert_eq!(notes.say(&"first", &Escaped::note("hello")).await, Some(1));
     assert_eq!(notes.say_queued(&"second").await, Some(2));
     assert_eq!(
         *notes.log.lock().unwrap(),
@@ -459,11 +465,7 @@ impl TurnWorld {
     ) -> tokio::task::JoinHandle<Option<Turn<&'static str>>> {
         let (batches, notes) = (self.batches.clone(), self.notes.clone());
         tokio::spawn(async move {
-            let item = TurnItem {
-                msg,
-                task: msg.to_string(),
-                mentions_bot,
-            };
+            let item = admitted(msg, msg, mentions_bot);
             let policy = TurnPolicy {
                 batching,
                 when_full: full,
@@ -1014,7 +1016,9 @@ fn a_reply_to_a_run_of_another_project_is_refused_and_the_next_mention_starts_fr
     // In project A the same reply is fine, and a run the store does not
     // know is too (it may come from a store that was reset).
     assert_eq!(
-        check_reply(&store, Platform::Discord, old_run.clone(), &a).unwrap(),
+        check_reply(&store, Platform::Discord, old_run.clone(), &a)
+            .unwrap()
+            .map(|checked| checked.run().clone()),
         Ok(old_run)
     );
     let unknown = Conversation {
@@ -1022,7 +1026,9 @@ fn a_reply_to_a_run_of_another_project_is_refused_and_the_next_mention_starts_fr
         reference: "thread-x".into(),
     };
     assert_eq!(
-        check_reply(&store, Platform::Discord, unknown.clone(), &b).unwrap(),
+        check_reply(&store, Platform::Discord, unknown.clone(), &b)
+            .unwrap()
+            .map(|checked| checked.run().clone()),
         Ok(unknown)
     );
 }
@@ -1052,7 +1058,10 @@ fn without_a_store_a_reply_still_continues_the_run_it_names() {
         reference: "thread-1".into(),
     };
     let checked = check_reply(&store, Platform::Discord, named.clone(), &route.project);
-    assert_eq!(checked.unwrap(), Ok(named.clone()));
+    assert_eq!(
+        checked.unwrap().map(|checked| checked.run().clone()),
+        Ok(named.clone())
+    );
     assert!(matches!(
         decide(&route, "go on", Some(&named), None),
         Decision::Run { continuation: Some(run), .. } if run == named

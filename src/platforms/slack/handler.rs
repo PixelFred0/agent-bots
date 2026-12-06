@@ -16,7 +16,8 @@ use super::render::{
 };
 use crate::config::{ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, Conversations, FooterView, Platform, StatusView, TurnItem, TurnNotes, TurnPolicy,
+    self, Admission, Conversations, Escaped, FooterView, Platform, StatusView, TurnItem, TurnNotes,
+    TurnPolicy,
 };
 use crate::executor::Job;
 use crate::platforms::ChatPlatform;
@@ -329,6 +330,32 @@ pub fn task_text(text: &str, bot_user: &str) -> String {
         .to_string()
 }
 
+/// The last step of Slack's intake, after [`mention_from`] (workspace,
+/// channel, allow-list, bots and apps) and [`first_delivery`]: the mention
+/// as the shared flow takes it. Its author is checked against the
+/// allow-list and the bot again, from what the mention keeps.
+pub fn admit_mention(
+    mention: Mention,
+    first_delivery: bool,
+    config: &SlackConfig,
+    bot_user: &str,
+) -> Option<TurnItem<Mention>> {
+    let facts = Admission {
+        allowlisted: config.allowed_user_ids.contains(&mention.user),
+        from_bot: mention.user == bot_user,
+        first_delivery,
+    };
+    let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
+    conversation::admit(facts, mention, task, mentions_bot)
+}
+
+/// A mention handed straight to the flow by a test, past intake.
+#[cfg(test)]
+pub(crate) fn admitted(mention: Mention) -> TurnItem<Mention> {
+    let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
+    conversation::admitted(mention, &task, mentions_bot)
+}
+
 /// Whether a message is new: neither its event id nor its channel and ts
 /// were seen. Records both.
 pub fn first_delivery(seen: &mut SeenEvents, mention: &Mention) -> bool {
@@ -406,12 +433,16 @@ impl TurnNotes for Slack {
     type Message = Mention;
     type Note = String;
 
-    async fn say(&self, at: &Mention, text: &str) -> Option<String> {
-        self.post(at, &escape(text)).await
+    fn escape(text: &str) -> String {
+        escape(text)
     }
 
-    async fn update(&self, at: &Mention, ts: &String, text: &str) {
-        self.edit(at, ts, &escape(text)).await
+    async fn say(&self, at: &Mention, text: &Escaped<Self>) -> Option<String> {
+        self.post(at, text.as_str()).await
+    }
+
+    async fn update(&self, at: &Mention, ts: &String, text: &Escaped<Self>) {
+        self.edit(at, ts, text.as_str()).await
     }
 
     /// Removes a queued note once its run starts (see
@@ -462,12 +493,12 @@ impl ChatPlatform for Slack {
         )
     }
 
-    async fn post_status(&self, at: &Mention, status: &str) -> Option<String> {
-        self.post(at, status).await
+    async fn post_status(&self, at: &Mention, status: &Escaped<Self>) -> Option<String> {
+        self.post(at, status.as_str()).await
     }
 
-    async fn edit_status(&self, at: &Mention, ts: &String, status: &str) {
-        self.edit(at, ts, status).await
+    async fn edit_status(&self, at: &Mention, ts: &String, status: &Escaped<Self>) {
+        self.edit(at, ts, status.as_str()).await
     }
 
     async fn delete_status(&self, at: &Mention, ts: &String) -> bool {
@@ -489,10 +520,10 @@ impl ChatPlatform for Slack {
         answer_messages(answer, &line, MESSAGE_LIMIT)
     }
 
-    async fn post_answer(&self, at: &Mention, parts: Vec<String>) {
+    async fn post_answer(&self, at: &Mention, parts: Vec<Escaped<Self>>) {
         let count = parts.len();
         for (i, part) in parts.iter().enumerate() {
-            if self.post(at, part).await.is_none() {
+            if self.post(at, part.as_str()).await.is_none() {
                 // The rest is still tried: a lost middle part beats a lost end.
                 eprintln!(
                     "slack: part {} of {count} of the answer in {} was lost",
@@ -509,7 +540,8 @@ impl MentionHandler for SlackBot {
     /// Answers a mention in its channel's conversation (see
     /// [`Conversations::answer`]): a mention-free channel batches the
     /// messages that arrive during a run, elsewhere each queues on its own.
-    async fn handle(&self, mention: Mention) {
+    async fn handle(&self, item: TurnItem<Mention>) {
+        let mention = item.msg();
         let Some(route) = self
             .config
             .slack
@@ -520,11 +552,6 @@ impl MentionHandler for SlackBot {
             return;
         };
         let id = mention.conversation_id();
-        let item = TurnItem {
-            task: mention.task.clone(),
-            mentions_bot: mention.mentions_bot,
-            msg: mention,
-        };
         let policy = TurnPolicy {
             batching: !route.require_mention,
             when_full: Some(conversation::QUEUE_FULL_NOTE),

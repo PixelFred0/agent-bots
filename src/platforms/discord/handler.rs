@@ -21,8 +21,8 @@ use super::routing::{
 };
 use crate::config::{ChannelKind, ChannelRoute, ExecutorKind};
 use crate::conversation::{
-    self, Conversations, FooterView, Incoming, Platform, StatusView, Turn, TurnItem, TurnNotes,
-    TurnPolicy, is_reset_for,
+    self, Admission, Conversations, Escaped, FooterView, Incoming, Platform, StatusView, Turn,
+    TurnItem, TurnNotes, TurnPolicy, is_reset_for,
 };
 use crate::core::text::split_with_footer;
 use crate::core::untrusted::defuse_bot_markers;
@@ -371,13 +371,20 @@ impl Handler {
         let early_route = route_for(&routes, sent);
         let channel = msg.channel_id;
         let task = strip_mention(&msg.content, bot_id);
-        let Some(turn) = self
-            .take_turn(msg, task, mentions_bot, early_route.as_ref())
-            .await
-        else {
+        // The gateway delivers a message once: a resumed session replays
+        // only the events it missed.
+        let facts = Admission {
+            allowlisted: incoming.allowlisted,
+            from_bot: incoming.from_bot,
+            first_delivery: true,
+        };
+        let Some(item) = conversation::admit(facts, msg, task, mentions_bot) else {
             return;
         };
-        let (msg, task, mentions_bot) = (&turn.msg, &turn.task, turn.mentions_bot);
+        let Some(turn) = self.take_turn(item, early_route.as_ref()).await else {
+            return;
+        };
+        let (msg, task, mentions_bot) = (turn.msg(), turn.task(), turn.mentions_bot());
         // Looked up again on purpose: while this message waited, the run
         // ahead of it held the lock and may have registered or unregistered
         // the channel, and in a batch `msg` is the batch's last message. A
@@ -415,7 +422,7 @@ impl Handler {
                     allowlisted: true,
                     author_is_bot: msg.author.bot,
                     mentions_bot,
-                    text: task.clone(),
+                    text: task.to_string(),
                 };
                 let Some(route) = self.unrouted(msg, facts).await else {
                     return;
@@ -442,7 +449,7 @@ impl Handler {
                 return;
             }
         }
-        let follow_up = match msg.referenced_message.as_deref().filter(|_| turn.single) {
+        let follow_up = match msg.referenced_message.as_deref().filter(|_| turn.single()) {
             Some(parent) if parent.author.id == bot_id && !is_reset_for(task, mentions_bot) => {
                 let content = if parent.content.is_empty() {
                     // The gateway may leave the quoted message's content out.
@@ -498,23 +505,17 @@ impl Handler {
     /// message.
     async fn take_turn(
         &self,
-        msg: Message,
-        task: String,
-        mentions_bot: bool,
+        item: TurnItem<Message>,
         route: Option<&ChannelRoute>,
     ) -> Option<Turn<Message>> {
         // Unbatched, the lock serializes registering a channel too, not
         // only its runs.
-        let channel = msg.channel_id;
+        let channel = item.msg().channel_id;
         conversation::take_turn(
             &self.batches,
             &self.platform,
             &channel.to_string(),
-            TurnItem {
-                msg,
-                task,
-                mentions_bot,
-            },
+            item,
             turn_policy(route),
         )
         .await
@@ -527,12 +528,17 @@ impl TurnNotes for Discord {
     type Message = Message;
     type Note = Message;
 
-    async fn say(&self, at: &Message, text: &str) -> Option<Message> {
-        send_one(&self.http, at, text).await
+    /// Bot-written notes go out as written: every post turns mentions off.
+    fn escape(text: &str) -> String {
+        text.to_string()
     }
 
-    async fn update(&self, _at: &Message, note: &Message, text: &str) {
-        edit(&self.http, Some(note), text).await
+    async fn say(&self, at: &Message, text: &Escaped<Self>) -> Option<Message> {
+        send_one(&self.http, at, text.as_str()).await
+    }
+
+    async fn update(&self, _at: &Message, note: &Message, text: &Escaped<Self>) {
+        edit(&self.http, Some(note), text.as_str()).await
     }
 
     async fn remove(&self, _at: &Message, note: &Message) {
@@ -572,12 +578,12 @@ impl ChatPlatform for Discord {
         )
     }
 
-    async fn post_status(&self, at: &Message, status: &str) -> Option<Message> {
-        send_one(&self.http, at, status).await
+    async fn post_status(&self, at: &Message, status: &Escaped<Self>) -> Option<Message> {
+        send_one(&self.http, at, status.as_str()).await
     }
 
-    async fn edit_status(&self, _at: &Message, note: &Message, status: &str) {
-        edit(&self.http, Some(note), status).await
+    async fn edit_status(&self, _at: &Message, note: &Message, status: &Escaped<Self>) {
+        edit(&self.http, Some(note), status.as_str()).await
     }
 
     async fn delete_status(&self, _at: &Message, note: &Message) -> bool {
@@ -607,9 +613,9 @@ impl ChatPlatform for Discord {
     }
 
     /// New replies notify.
-    async fn post_answer(&self, at: &Message, parts: Vec<String>) {
+    async fn post_answer(&self, at: &Message, parts: Vec<Escaped<Self>>) {
         for part in parts {
-            send_one(&self.http, at, &part).await;
+            send_one(&self.http, at, part.as_str()).await;
         }
     }
 
