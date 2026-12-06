@@ -11,7 +11,8 @@ Proactive agent bots: an event from outside (a chat message, a schedule, a CI
 failure, or an error report) starts a coding-agent run in the right project on
 your machine, and the answer goes back to where the event came from.
 
-Tested on macOS with T3 Code, Claude Code, and `gh` installed.
+Tested on macOS with T3 Code, Claude Code, and `gh` installed. Planned: more
+external event sources.
 
 ## What it does today
 

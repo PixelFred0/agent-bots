@@ -1,10 +1,12 @@
 # Architecture
 
 `agent-bots` turns incoming chat messages and external events into coding-agent
-runs on the owner's machine and posts the answers back. Core owns the shared
-flows, concurrency locks, state store, read-only enforcement, and secret
-stripping; platforms, event sources, and executors plug into core through
-small, focused traits so core never depends on a specific platform or service.
+runs on the owner's machine and posts the answers back. Core owns the shared flows, concurrency locks, state store, read-only
+enforcement, and secret stripping; platforms, event sources, and executors plug
+into core through small, focused traits so the shared execution flows (answer
+flow, watch loop, proactive posting) depend only on the traits, while
+configuration (`src/core/config/`) still names every platform, event source,
+and executor.
 
 ## Codebase layout
 
@@ -247,9 +249,20 @@ Create `src/platforms/example/` following the structure of
 
 1. In `src/core/config/mod.rs`, add the optional `[example]` field to `Config`
    and call its validator during `Config::parse_with_env`.
-2. If the platform receives proactive messages, add its variant to `Destination`
-   and `DestinationFields` in `src/core/config/destination.rs`, and check
-   destinations in `src/core/config/checks.rs`.
+2. If the platform receives proactive messages:
+   - Add its variant to `Destination` and field(s) to `DestinationFields` in
+     `src/core/config/destination.rs`, and validate destinations in
+     `src/core/config/checks.rs`.
+   - Each schedule and watch config struct declares its own destination keys
+     with `#[serde(deny_unknown_fields)]` and constructs `DestinationFields`
+     itself. Add the new destination field(s) to `RawSchedule`
+     (`src/events/schedule/config.rs`), `GithubWatch`
+     (`src/events/github/config.rs`), `SentryWatch`
+     (`src/events/sentry/config.rs`), and `PosthogWatch`
+     (`src/events/posthog/config.rs`), pass them through each struct's
+     `DestinationFields` conversion (`destination_fields()` on the three watch
+     structs and the `DestinationFields` literal in `src/events/schedule/config.rs`),
+     and update any struct literals (including in tests).
 3. In `src/main.rs`:
    - Load credentials via `example::token_from_env(|var| std::env::var(var).ok())`
      only when `config.example.is_some()`.

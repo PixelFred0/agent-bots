@@ -58,9 +58,10 @@ prompt = "Is CI red on main? Any pull request waiting for review?"
 ```
 
 - The report opens a new thread in the channel, written by the agent with its
-  own key. The job's project, executor and worktree come from the agent's
+  own key. The job's project and executor come from the agent's
   `[[cookout.agent]]` entry, as a Slack destination takes them from its
-  `[[slack.channels]]` route.
+  `[[slack.channels]]` route; proactive runs always run in the project folder
+  itself with no new worktree.
 - The run is stored as that thread's conversation: a later mention of the
   agent in the thread, by a human in `allowed_humans`, continues it. A
   **mention is still required**, as everywhere on cookout; a reply without

@@ -8,7 +8,7 @@ its executor, and the result is posted there (Discord shown; see
 [Where proactive messages go](configuration.md#where-proactive-messages-go) for
 Slack and [cookout](cookout.md#cookout-as-a-destination)):
 
-> 🔔 Check-in **morning-check** in `my-app` · [open in T3](…)
+> 🔔 Check-in **morning-check** in `my-app` · open in T3
 > CI is red on `main` since the last merge: …
 >
 > -# t3 `<thread id>`

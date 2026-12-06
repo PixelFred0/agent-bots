@@ -13,7 +13,7 @@ needs no `DISCORD_TOKEN`; it runs only what else the config has (`[slack]`,
 The bot replies straight away with a status message and keeps it up to date
 while the run goes on:
 
-> ⏳ `t3` is working in `my-app` · started 2 minutes ago · [open in T3](…)
+> ⏳ `t3` is working in `my-app` · started 2 minutes ago · open in T3
 > > Reading the search code…
 
 For `t3` runs it shows the T3 Code link as soon as the thread exists, the

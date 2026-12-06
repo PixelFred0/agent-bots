@@ -47,7 +47,7 @@ as one message (split like any answer past the platform's length limit, with
 the run footer on the last part), and a reply to it continues the run like any
 bot message:
 
-> ⏰ Follow-up in `my-app` · [open in T3](…)
+> ⏰ Follow-up in `my-app` · open in T3
 > The deploy finished and the health check is green.
 >
 > -# t3 `<thread id>` · 1:15
