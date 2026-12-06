@@ -1,21 +1,21 @@
 //! What a proactive source posts: [`Rich`] text with its outside parts
-//! marked, and [`Message`], the same post rendered for each platform.
+//! marked, and [`Message`], built once here and rendered by each platform
+//! ([`super::ProactivePlatform::render`]).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::time::Duration;
 
 use crate::config::ExecutorKind;
-use crate::conversation::project_name;
-use crate::cookout::text as cookout_text;
 use crate::core::untrusted;
 use crate::executor::{Progress, RunOutput};
-use crate::slack;
 use crate::store::Conversation;
 
 /// One piece of bot-written text. `Text`, `Bold` and `Code` may hold outside
-/// text (already cut and cleaned for Discord by the caller); a link holds a
-/// URL the caller checked (`untrusted::clean_link`).
+/// text (already cut and cleaned by the caller); a link holds a URL the
+/// caller checked (`untrusted::clean_link`). Each platform escapes every
+/// part by its own rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Part {
+pub enum Part {
     Text(String),
     Bold(String),
     Code(String),
@@ -23,7 +23,7 @@ enum Part {
 }
 
 /// Bot-written text with its outside parts marked, so each platform can
-/// render it by its own rules: Discord as before, Slack escaped.
+/// render it by its own rules.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rich(Vec<Part>);
 
@@ -43,7 +43,7 @@ impl Rich {
         self.0.push(Part::Code(text.into()));
         self
     }
-    /// A bare link: `<url>` on both platforms (no embed on Discord).
+    /// A bare link, shown as the URL itself.
     pub fn link(mut self, url: impl Into<String>) -> Self {
         self.0.push(Part::Link(url.into()));
         self
@@ -53,7 +53,14 @@ impl Rich {
         self
     }
 
-    pub fn discord(&self) -> String {
+    /// The parts, in order, for a platform to render.
+    pub fn parts(&self) -> &[Part] {
+        &self.0
+    }
+
+    /// The text as Markdown with nothing escaped (`**bold**`, `` `code` ``,
+    /// `<url>`): what logs and dry runs print. Discord posts this form.
+    pub fn markdown(&self) -> String {
         self.0
             .iter()
             .map(|part| match part {
@@ -64,68 +71,84 @@ impl Rich {
             })
             .collect()
     }
-
-    /// Slack's form: every text part escaped, links as `<url>` with the
-    /// characters Slack reads inside a link made harmless.
-    pub fn slack(&self) -> String {
-        self.0
-            .iter()
-            .map(|part| match part {
-                Part::Text(text) => slack::escape(text),
-                Part::Bold(text) => format!("*{}*", slack::escape(text)),
-                Part::Code(text) => format!("`{}`", slack::escape(text)),
-                Part::Link(url) => format!("<{}>", slack_url(url)),
-            })
-            .collect()
-    }
-
-    /// cookout's form (Markdown): every text part shown as written, and no
-    /// `@name` in it mentions anyone on the board.
-    pub fn cookout(&self) -> String {
-        self.0
-            .iter()
-            .map(|part| match part {
-                Part::Text(text) => cookout_text::plain(text),
-                Part::Bold(text) => format!("**{}**", cookout_text::plain(text)),
-                Part::Code(text) => cookout_text::code(text),
-                Part::Link(url) => cookout_text::link(url),
-            })
-            .collect()
-    }
 }
 
-/// A URL inside Slack's `<...>`: `&` escaped, and `|`, `<`, `>` (which would
-/// end the link or start a label) percent-encoded.
-fn slack_url(url: &str) -> String {
-    url.replace('&', "&amp;")
-        .replace('|', "%7C")
-        .replace('<', "%3C")
-        .replace('>', "%3E")
-}
-
-/// A message a proactive source posts, rendered for each platform.
+/// A message a proactive source posts, built once and rendered by the
+/// platform it goes to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
-    /// One Discord message (`discord::post` splits it if needed).
-    pub discord: String,
-    /// The Slack messages, in order, each below Slack's limit.
-    pub slack: Vec<String>,
-    /// The cookout messages, in order, each below the board's limit: the
-    /// first opens a thread, the rest are replies in it.
-    pub cookout: Vec<String>,
-    /// The run behind the message and its project. On Slack, posting makes it
-    /// the channel's current conversation (Slack has no reply footer).
+    pub body: Body,
+    /// The run behind the message and its project. On a platform without a
+    /// reply footer, posting makes it the conversation of the post's thread.
     pub run: Option<(Conversation, PathBuf)>,
 }
+
+/// What a [`Message`] says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Body {
+    /// A notice without a run.
+    Notice(Rich),
+    /// How a proactive run (check-in or external event) ended.
+    Run(RunReport),
+}
+
+/// A proactive run's answer or failure, with what a platform may show
+/// beside it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunReport {
+    /// The first line of an answer.
+    pub header: Rich,
+    /// The first line of a failure.
+    pub failed_header: Rich,
+    pub executor: ExecutorKind,
+    pub project: PathBuf,
+    pub progress: Progress,
+    pub elapsed: Duration,
+    /// The agent's answer, or the run's error as text.
+    pub result: Result<RunOutput, String>,
+}
+
+/// What a platform shows for an answer that is empty.
+pub const NO_ANSWER: &str = "(the agent gave no answer)";
 
 impl Message {
     /// A notice without a run.
     pub fn notice(text: &Rich) -> Self {
         Self {
-            discord: text.discord(),
-            slack: slack::split_escaped(&text.slack(), slack::MESSAGE_LIMIT),
-            cookout: cookout_text::split(&text.cookout(), None),
+            body: Body::Notice(text.clone()),
             run: None,
+        }
+    }
+
+    /// The message as one Markdown text with every bot marker in outside
+    /// text broken ([`untrusted::defuse_bot_markers`]) and without a run
+    /// footer: what the log shows. Discord posts it with its footer.
+    pub fn text(&self) -> String {
+        let report = match &self.body {
+            Body::Notice(text) => return text.markdown(),
+            Body::Run(report) => report,
+        };
+        let link = report
+            .progress
+            .link
+            .as_deref()
+            .map(|link| format!(" · [open in T3](<{link}>)"))
+            .unwrap_or_default();
+        match &report.result {
+            Ok(out) => {
+                // The answer can repeat text the agent read; only a footer
+                // the platform adds may name the run.
+                let reply = match out.reply.trim() {
+                    "" => NO_ANSWER.to_string(),
+                    reply => untrusted::defuse_bot_markers(reply),
+                };
+                format!("{}{link}\n{reply}", report.header.markdown())
+            }
+            Err(err) => format!(
+                "{}{link}\n{}",
+                report.failed_header.markdown(),
+                untrusted::defuse_bot_markers(err)
+            ),
         }
     }
 }
@@ -140,112 +163,3 @@ pub enum Outcome {
     /// The run failed; the message says how.
     Failed(Message),
 }
-
-/// Formats a proactive message (check-in or external event) for Discord with
-/// its header, neutralized answer (or error) and continuation footer so a
-/// Discord reply resumes the same run (`discord::continuation_in`).
-pub fn format_proactive_message(
-    header: &str,
-    failed_header: &str,
-    executor: ExecutorKind,
-    link: Option<&str>,
-    result: &anyhow::Result<RunOutput>,
-) -> String {
-    let link = link
-        .map(|link| format!(" · [open in T3](<{link}>)"))
-        .unwrap_or_default();
-    match result {
-        Ok(out) => {
-            // The answer can repeat text the agent read; only the footer
-            // added below may name the run.
-            let reply = match out.reply.trim() {
-                "" => "(the agent gave no answer)".to_string(),
-                reply => untrusted::defuse_bot_markers(reply),
-            };
-            let footer = out
-                .reference
-                .as_deref()
-                .map(|reference| format!("\n\n-# {executor} `{reference}`"))
-                .unwrap_or_default();
-            format!("{header}{link}\n{reply}{footer}")
-        }
-        Err(err) => format!(
-            "{failed_header}{link}\n{}",
-            untrusted::defuse_bot_markers(&err.to_string())
-        ),
-    }
-}
-
-/// The same message for Slack: the escaped header, the escaped answer (or
-/// error) split below Slack's limit, and on an answer Slack's small last line
-/// (executor, time, T3 link). No run reference is shown: the run is stored as
-/// the channel's conversation instead.
-pub fn format_proactive_slack(
-    header: &Rich,
-    failed_header: &Rich,
-    executor: ExecutorKind,
-    progress: &Progress,
-    elapsed: std::time::Duration,
-    result: &anyhow::Result<RunOutput>,
-) -> Vec<String> {
-    let (header, mut messages) = match result {
-        Ok(out) => {
-            let header = header.slack();
-            let body = match out.reply.trim() {
-                "" => "(the agent gave no answer)",
-                reply => reply,
-            };
-            let footer = slack::render_footer(executor, elapsed, progress);
-            let limit = slack::MESSAGE_LIMIT - header.chars().count() - 1;
-            (header, slack::answer_messages(body, &footer, limit))
-        }
-        Err(err) => {
-            let header = failed_header.slack();
-            let limit = slack::MESSAGE_LIMIT - header.chars().count() - 1;
-            let body = slack::escape(&err.to_string());
-            (header, slack::split_escaped(&body, limit))
-        }
-    };
-    messages[0] = format!("{header}\n{}", messages[0]);
-    messages
-}
-
-/// The same message for cookout: the header, the answer (or error) with no
-/// `@name` in it mentioning anyone, and on an answer the adapter's last line
-/// (executor, project, time, T3 link), split below the board's limit. As on
-/// Slack, the run is stored as the thread's conversation, not shown.
-pub fn format_proactive_cookout(
-    header: &Rich,
-    failed_header: &Rich,
-    executor: ExecutorKind,
-    project: &Path,
-    progress: &Progress,
-    elapsed: std::time::Duration,
-    result: &anyhow::Result<RunOutput>,
-) -> Vec<String> {
-    match result {
-        Ok(out) => {
-            // The agent writes Markdown; only its mentions are taken out,
-            // since it may quote text it read.
-            let body = match out.reply.trim() {
-                "" => "(the agent gave no answer)".to_string(),
-                reply => cookout_text::defuse_mentions(reply),
-            };
-            let footer =
-                crate::cookout::render_footer(executor, &project_name(project), elapsed, progress);
-            cookout_text::split(&format!("{}\n{body}", header.cookout()), Some(&footer))
-        }
-        Err(err) => cookout_text::split(
-            &format!(
-                "{}\n{}",
-                failed_header.cookout(),
-                cookout_text::plain(&err.to_string())
-            ),
-            None,
-        ),
-    }
-}
-
-#[cfg(test)]
-#[path = "tests/message.rs"]
-mod tests;

@@ -28,21 +28,30 @@ use anyhow::{Context, bail};
 use chrono::{TimeDelta, Utc};
 
 use crate::config::Config;
-use crate::executor;
+use crate::core::secrets::SecretEnv;
 
 pub use api::*;
 pub use config::*;
 pub use handler::*;
 
+/// The Sentry API token's variable.
+pub const TOKEN_VAR: &str = "SENTRY_AUTH_TOKEN";
+
+/// Sentry's credentials come from [`TOKEN_VAR`].
+pub const SECRET_ENV: SecretEnv = SecretEnv {
+    vars: &[TOKEN_VAR],
+    prefix: None,
+};
+
 /// The token from `SENTRY_AUTH_TOKEN`, through `lookup` so tests need not
 /// touch the process environment.
 pub fn token_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
-    match lookup(executor::SENTRY_AUTH_TOKEN_VAR) {
+    match lookup(TOKEN_VAR) {
         Some(token) if !token.trim().is_empty() => Ok(token.trim().to_string()),
         _ => bail!(
             "[[sentry.watch]] is configured but {} is not set; export a read-only Sentry \
              token in that variable (it is never read from the config file)",
-            executor::SENTRY_AUTH_TOKEN_VAR
+            TOKEN_VAR
         ),
     }
 }

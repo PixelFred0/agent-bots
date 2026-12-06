@@ -350,7 +350,7 @@ async fn a_refused_post_is_logged_once_and_not_sent_again() {
     };
     let message =
         crate::source::Message::notice(&crate::source::Rich::new().text("a\n".repeat(30_000)));
-    assert_eq!(message.cookout.len(), 2);
+    assert_eq!(crate::test_support::proactive::cookout(&message).len(), 2);
     // The daemon's path: the failure is logged, nothing is retried, and
     // no reply is attempted without a thread.
     runner

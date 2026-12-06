@@ -3,16 +3,18 @@
 //! result back where it came from.
 //!
 //! Proactive sources (check-ins, GitHub and Sentry events, follow-ups) post to
-//! a [`Target`]: a Discord channel from the config, a Discord channel that
-//! registered itself, a Slack channel from the config, or a channel on the
-//! cookout board, written by a configured agent. Their messages are built
-//! once as [`Message`], rendered for each platform.
+//! a [`Target`]: a destination from the config, resolved by the chat
+//! platform that owns it ([`ProactivePlatform`]). Their messages are built
+//! once as a platform-neutral [`Message`], and each platform renders and
+//! posts it.
 //!
-//! `message` builds what they post, `target` resolves where it goes and
+//! `message` builds what they post, `platform` is what a chat platform
+//! implements to post on its own, `target` resolves where it goes and
 //! whether an event run may use it, and `runner` runs a job and posts the
 //! result.
 
 mod message;
+mod platform;
 mod runner;
 mod target;
 
@@ -23,13 +25,11 @@ use async_trait::async_trait;
 
 use crate::config::{Config, ExecutorKind};
 use crate::conversation::ConversationLocks;
-use crate::cookout::board::Board;
-use crate::discord::Http;
 use crate::executor::{Executor, Executors};
-use crate::slack::SlackApi;
 use crate::store::Store;
 
 pub use message::*;
+pub use platform::*;
 pub use runner::*;
 pub use target::*;
 
@@ -56,16 +56,14 @@ pub fn is_silent(reply: &str) -> bool {
         .eq(SILENCE_SENTINEL)
 }
 
-/// Shared posting clients, store and executor lookup for proactive sources
-/// (schedules, GitHub and Sentry events, follow-ups).
+/// The chat platforms' proactive sides, store and executor lookup for
+/// proactive sources (schedules, GitHub and Sentry events, follow-ups).
 pub struct ProactiveRunner {
-    pub http: Http,
-    /// Slack's Web API (paced); set when `[slack]` is configured.
-    pub slack: Option<Arc<dyn SlackApi>>,
-    /// The cookout agents' clients, shared with the adapter; set when
-    /// `[cookout]` is configured.
-    pub cookout: Option<Arc<Board>>,
-    /// Registrations are read here; a Slack post stores its run here.
+    /// One per platform, each with its own posting client; the one that
+    /// owns a destination posts there.
+    pub platforms: Vec<Arc<dyn ProactivePosting>>,
+    /// Registrations are read here; a post on a platform without a reply
+    /// footer stores its run here.
     pub store: Option<Arc<Store>>,
     /// The conversation locks shared with the chat adapters.
     pub locks: Arc<ConversationLocks>,
@@ -74,13 +72,9 @@ pub struct ProactiveRunner {
 }
 
 impl ProactiveRunner {
-    pub fn new(token: &str, config: Arc<Config>, executors: Arc<Executors>) -> Self {
+    pub fn new(config: Arc<Config>, executors: Arc<Executors>) -> Self {
         Self {
-            // Posting needs only the REST APIs, so proactive sources have
-            // their own client and do not depend on a gateway or socket.
-            http: Http::new(token),
-            slack: None,
-            cookout: None,
+            platforms: Vec::new(),
             store: None,
             locks: Arc::default(),
             config,
@@ -88,13 +82,12 @@ impl ProactiveRunner {
         }
     }
 
-    pub fn with_slack(mut self, api: Option<Arc<dyn SlackApi>>) -> Self {
-        self.slack = api;
-        self
-    }
-
-    pub fn with_cookout(mut self, board: Option<Arc<Board>>) -> Self {
-        self.cookout = board;
+    /// Adds a platform's proactive side, in place of one already added for
+    /// the same platform.
+    pub fn with_platform(mut self, platform: impl ProactivePosting + 'static) -> Self {
+        self.platforms
+            .retain(|known| known.platform() != platform.platform());
+        self.platforms.push(Arc::new(platform));
         self
     }
 

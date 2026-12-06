@@ -23,6 +23,9 @@ pub use api::*;
 pub use config::*;
 pub use handler::*;
 
+/// Reads no credentials from the environment: `gh` brings its own sign-in.
+pub const SECRET_ENV: crate::core::secrets::SecretEnv = crate::core::secrets::SecretEnv::NONE;
+
 /// The source that polls every `[[github.watch]]` entry; core runs it
 /// ([`crate::poll::WatchLoop`]).
 pub struct GithubSource {

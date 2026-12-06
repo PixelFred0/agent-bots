@@ -21,12 +21,15 @@ pub use t3::T3Executor;
 
 use crate::config::{Config, ExecutorKind};
 
-// Old paths for what moved into core/secrets.rs, so `crate::executor::DISCORD_TOKEN_VAR`
-// and the like still resolve. The last slice of stage 2 removes these.
-pub use crate::core::secrets::{
-    DISCORD_TOKEN_VAR, POSTHOG_API_KEY_VAR, SENTRY_AUTH_TOKEN_VAR, SLACK_APP_TOKEN_VAR,
-    SLACK_BOT_TOKEN_VAR, without_secrets,
-};
+// Old path for what moved into core/secrets.rs, so `crate::executor::without_secrets`
+// still resolves. The last slice of stage 2 removes it.
+use crate::core::secrets::SecretEnv;
+pub use crate::core::secrets::without_secrets;
+
+/// What each executor reads its credentials from: none of them reads any
+/// from the environment (claude and t3 bring their own sign-in). One entry
+/// per executor.
+pub const SECRET_ENV: &[SecretEnv] = &[claude::SECRET_ENV, t3::SECRET_ENV];
 
 /// One unit of work for an agent.
 #[derive(Debug, Clone)]

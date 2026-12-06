@@ -1,7 +1,6 @@
 use std::sync::Mutex;
 
 use super::*;
-use crate::discord;
 use crate::test_support::poll::{RecordingPoster, utc};
 
 #[test]
@@ -91,5 +90,5 @@ async fn poll_failure_notice_is_posted_once_after_30_minutes() {
             .1
             .starts_with("⚠️ Polling `x` has been failing for over 30 minutes:\n")
     );
-    assert_eq!(discord::continuation_in(&posts[0].1), None);
+    assert_eq!(crate::test_support::forgery::run_in(&posts[0].1), None);
 }

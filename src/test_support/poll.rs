@@ -16,8 +16,8 @@ pub fn utc(text: &str) -> DateTime<Utc> {
         .with_timezone(&Utc)
 }
 
-/// Records every posted message: Discord posts as their text, Slack and
-/// cookout posts as their parts.
+/// Records every posted message as each platform renders it: Discord posts
+/// as their text, Slack and cookout posts as their parts.
 #[derive(Default)]
 pub struct RecordingPoster {
     pub posts: Mutex<Vec<(u64, String)>>,
@@ -34,16 +34,16 @@ impl Poster for RecordingPoster {
                 .posts
                 .lock()
                 .unwrap()
-                .push((*id, message.discord.clone())),
+                .push((*id, super::proactive::discord(message))),
             Destination::Slack(id) => self
                 .slack_posts
                 .lock()
                 .unwrap()
-                .push((id.clone(), message.slack.clone())),
+                .push((id.clone(), super::proactive::slack(message))),
             Destination::Cookout { agent, channel } => self.cookout_posts.lock().unwrap().push((
                 agent.clone(),
                 channel.clone(),
-                message.cookout.clone(),
+                super::proactive::cookout(message),
             )),
         }
     }

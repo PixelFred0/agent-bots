@@ -20,7 +20,7 @@ use crate::conversation::{
 };
 use crate::executor::Job;
 
-const PLATFORM: Platform = Platform::Cookout;
+const PLATFORM: Platform = Platform::COOKOUT;
 
 /// How many acknowledged message IDs each agent remembers, in case a
 /// stale inbox read still lists one.

@@ -17,7 +17,6 @@ use super::*;
 use crate::config::ChannelRoute;
 use crate::config::{ConversationMode, ExecutorKind};
 use crate::core::http::{HttpResponse, Request, Transport};
-use crate::discord;
 use crate::executor::{Executor, Job};
 use crate::executor::{ProgressSender, RunOutput};
 use crate::executors::claude::config::PermissionMode;
@@ -249,7 +248,7 @@ fn runner(executor: Arc<RecordingExecutor>) -> ProactiveRunner {
     config.executors.claude.permission_mode = PermissionMode::Plan;
     let executor: Arc<dyn Executor> = executor;
     let executors = HashMap::from([(ExecutorKind::Claude, executor)]);
-    ProactiveRunner::new("unused", Arc::new(config), Arc::new(executors))
+    crate::test_support::proactive::runner(Arc::new(config), Arc::new(executors))
 }
 
 fn recording(reply: &str) -> Arc<RecordingExecutor> {

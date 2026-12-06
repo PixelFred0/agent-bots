@@ -1,47 +1,61 @@
 //! The bot's own credentials, and keeping them out of child processes.
+//!
+//! Each platform, event source and executor declares the environment
+//! variables it reads its credentials from ([`SecretEnv`]); the list here is
+//! collected from their registries.
 
 use tokio::process::Command;
 
-/// The bot's token; read by `main`, removed from every child's environment.
-pub const DISCORD_TOKEN_VAR: &str = "DISCORD_TOKEN";
+/// The environment variables one platform, event source or executor reads
+/// its credentials from. No child process (agent, its tools, hooks, the
+/// project's scripts, `gh`) may see them.
+#[derive(Debug, Clone, Copy)]
+pub struct SecretEnv {
+    /// The variables, by name.
+    pub vars: &'static [&'static str],
+    /// Every variable whose name starts with this, when set.
+    pub prefix: Option<&'static str>,
+}
 
-/// The Sentry API token; read by `main` when Sentry is watched, removed from
-/// every child's environment.
-pub const SENTRY_AUTH_TOKEN_VAR: &str = "SENTRY_AUTH_TOKEN";
+impl SecretEnv {
+    /// No credentials from the environment.
+    pub const NONE: SecretEnv = SecretEnv {
+        vars: &[],
+        prefix: None,
+    };
+}
 
-/// The PostHog personal API key; read by `main` when PostHog is watched,
-/// removed from every child's environment.
-pub const POSTHOG_API_KEY_VAR: &str = "POSTHOG_API_KEY";
-
-/// Slack's app-level token (Socket Mode) and bot token; read by `main` when
-/// `[slack]` is configured, removed from every child's environment.
-pub const SLACK_APP_TOKEN_VAR: &str = "SLACK_APP_TOKEN";
-pub const SLACK_BOT_TOKEN_VAR: &str = "SLACK_BOT_TOKEN";
-
-/// Credentials of the bot itself. No child process (agent, its tools, hooks,
-/// the project's scripts, `gh`) may see them.
-pub const SECRET_ENV_VARS: &[&str] = &[
-    DISCORD_TOKEN_VAR,
-    SENTRY_AUTH_TOKEN_VAR,
-    POSTHOG_API_KEY_VAR,
-    SLACK_APP_TOKEN_VAR,
-    SLACK_BOT_TOKEN_VAR,
+/// Every declaration: the platforms', the event sources' and the executors'.
+const DECLARED: &[&[SecretEnv]] = &[
+    crate::platforms::SECRET_ENV,
+    crate::events::SECRET_ENV,
+    crate::executors::SECRET_ENV,
 ];
 
-/// Every variable whose name starts with this is the bot's too: cookout's
-/// agent keys (`COOKOUT_KEY_…`) and anything else of cookout's.
-pub const SECRET_ENV_PREFIX: &str = "COOKOUT_";
+fn declared() -> impl Iterator<Item = &'static SecretEnv> {
+    DECLARED.iter().flat_map(|list| list.iter())
+}
 
-/// Removes [`SECRET_ENV_VARS`] and every `COOKOUT_` variable from
-/// `command`'s environment.
+/// The secret variables named one by one.
+pub fn secret_env_vars() -> impl Iterator<Item = &'static str> {
+    declared().flat_map(|env| env.vars.iter().copied())
+}
+
+/// The prefixes of secret variables (cookout's `COOKOUT_`).
+pub fn secret_env_prefixes() -> impl Iterator<Item = &'static str> {
+    declared().filter_map(|env| env.prefix)
+}
+
+/// Removes every declared secret variable, and every variable whose name
+/// starts with a declared prefix, from `command`'s environment.
 pub fn without_secrets(command: &mut Command) -> &mut Command {
-    for var in SECRET_ENV_VARS {
+    for var in secret_env_vars() {
         command.env_remove(var);
     }
     for (var, _) in std::env::vars_os() {
         if var
             .to_str()
-            .is_some_and(|var| var.starts_with(SECRET_ENV_PREFIX))
+            .is_some_and(|var| secret_env_prefixes().any(|prefix| var.starts_with(prefix)))
         {
             command.env_remove(var);
         }
@@ -64,7 +78,7 @@ mod env_tests {
     #[tokio::test]
     #[ignore = "run by child_processes_do_not_see_any_bot_token"]
     async fn probe_child_env() {
-        for var in SECRET_ENV_VARS.iter().chain(COOKOUT_TEST_VARS) {
+        for var in secret_env_vars().chain(COOKOUT_TEST_VARS.iter().copied()) {
             assert_eq!(std::env::var(var).as_deref(), Ok("secret-token"), "{var}");
         }
         let dir = tempfile::tempdir().unwrap();
@@ -89,11 +103,197 @@ mod env_tests {
     }
 
     #[test]
+    fn the_stripped_variables_are_exactly_these() {
+        let mut names: Vec<&str> = secret_env_vars().collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "DISCORD_TOKEN",
+                "POSTHOG_API_KEY",
+                "SENTRY_AUTH_TOKEN",
+                "SLACK_APP_TOKEN",
+                "SLACK_BOT_TOKEN"
+            ]
+        );
+        assert_eq!(secret_env_prefixes().collect::<Vec<_>>(), ["COOKOUT_"]);
+    }
+
+    fn is_secret(var: &str) -> bool {
+        secret_env_vars().any(|secret| secret == var)
+            || secret_env_prefixes().any(|prefix| var.starts_with(prefix))
+    }
+
+    /// Calls `read` with a lookup that answers every variable and records
+    /// which it asked for.
+    fn asked_by(read: impl FnOnce(&dyn Fn(&str) -> Option<String>)) -> Vec<String> {
+        let asked = std::sync::Mutex::new(Vec::new());
+        read(&|var: &str| {
+            asked.lock().unwrap().push(var.to_string());
+            Some("secret-token".to_string())
+        });
+        asked.into_inner().unwrap()
+    }
+
+    /// Every credential read from the environment names a variable on the
+    /// list: each `*_from_env` reader and the config's cookout key check,
+    /// called with a lookup that records what it asks for. A new reader, or
+    /// another `std::env::var` read, fails `every_env_read_is_checked_here`
+    /// until it is added here.
+    #[test]
+    fn every_credential_read_names_a_stripped_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = format!(
+            "prompt_template = \"{{task}}\"\n[cookout]\nurl = \"http://127.0.0.1:4000\"\n\
+             [[cookout.agent]]\nname = \"owner/shop\"\nkey_env = \"COOKOUT_KEY_SHOP\"\n\
+             project = \"{}\"\nexecutor = \"t3\"\n",
+            dir.path().display()
+        );
+        let config = crate::config::Config::parse_with_env(&config, &|_| Some("k".into())).unwrap();
+        let cookout = config.cookout.as_ref().unwrap();
+        let readers: [(&str, Vec<String>); 6] = [
+            (
+                "discord::token_from_env",
+                asked_by(|env| drop(crate::discord::token_from_env(env))),
+            ),
+            (
+                "slack::tokens_from_env",
+                asked_by(|env| drop(crate::slack::tokens_from_env(env))),
+            ),
+            (
+                "cookout::keys_from_env",
+                asked_by(|env| drop(crate::cookout::keys_from_env(cookout, env))),
+            ),
+            (
+                "sentry::token_from_env",
+                asked_by(|env| drop(crate::sentry::token_from_env(env))),
+            ),
+            (
+                "posthog::token_from_env",
+                asked_by(|env| drop(crate::posthog::token_from_env(env))),
+            ),
+            (
+                "Config::parse_with_env",
+                asked_by(|env| {
+                    let text = format!(
+                        "prompt_template = \"{{task}}\"\n[cookout]\n\
+                         url = \"http://127.0.0.1:4000\"\n[[cookout.agent]]\n\
+                         name = \"owner/shop\"\nkey_env = \"COOKOUT_KEY_SHOP\"\n\
+                         project = \"{}\"\nexecutor = \"t3\"\n",
+                        dir.path().display()
+                    );
+                    drop(crate::config::Config::parse_with_env(&text, env));
+                }),
+            ),
+        ];
+        for (reader, asked) in readers {
+            assert!(!asked.is_empty(), "{reader} read nothing");
+            for var in asked {
+                assert!(
+                    is_secret(&var),
+                    "{reader} reads {var}, which children still see"
+                );
+            }
+        }
+    }
+
+    /// The readers `every_credential_read_names_a_stripped_variable` calls.
+    const CHECKED_READERS: &[&str] = &[
+        "platforms/discord/mod.rs: token_from_env",
+        "platforms/slack/mod.rs: tokens_from_env",
+        "platforms/cookout/mod.rs: keys_from_env",
+        "events/sentry/mod.rs: token_from_env",
+        "events/posthog/mod.rs: token_from_env",
+    ];
+
+    /// The production code outside test modules, file by file, relative
+    /// to `src/`.
+    fn production_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                if path.is_dir() {
+                    if name != "tests" && name != "test_support" {
+                        walk(&path, root, out);
+                    }
+                } else if name.ends_with(".rs") && name != "tests.rs" && name != "live_tests.rs" {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    // An inline test module (`#[cfg(test)] mod name {`) ends
+                    // a file here; `#[cfg(test)] mod name;` does not.
+                    let marker = "\n#[cfg(test)]\nmod ";
+                    let inline = text.match_indices(marker).map(|(at, _)| at).find(|&at| {
+                        let rest = &text[at + marker.len()..];
+                        let name = rest
+                            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .unwrap_or(rest.len());
+                        rest[name..].starts_with(" {")
+                    });
+                    let code = text[..inline.unwrap_or(text.len())].to_string();
+                    let relative = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string();
+                    out.push((relative, code));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        walk(&root, &root, &mut out);
+        out
+    }
+
+    /// Every `*_from_env` reader is one the test above calls, and every
+    /// other environment read is either such a reader's lookup passed on
+    /// (`std::env::var(var)`) or `HOME`.
+    #[test]
+    fn every_env_read_is_checked_here() {
+        let mut readers = Vec::new();
+        for (file, code) in production_sources() {
+            for line in code.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("pub fn ").or(line.strip_prefix("fn ")) {
+                    let name: String = rest
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric() || *c == '_')
+                        .collect();
+                    if name.ends_with("_from_env") {
+                        readers.push(format!("{file}: {name}"));
+                    }
+                }
+                for (at, _) in line.match_indices("env::var") {
+                    let call = &line[at..];
+                    if call.starts_with("env::vars") {
+                        // Every variable at once (`without_secrets`), none by name.
+                        continue;
+                    }
+                    let passed_on = call.starts_with("env::var(var)");
+                    let home = call.starts_with("env::var_os(\"HOME\")");
+                    assert!(
+                        passed_on || home,
+                        "{file}: `{line}` reads the environment; read a credential through \
+                         a `*_from_env` reader, declare its variable in the module's \
+                         SECRET_ENV and add the reader to the test above"
+                    );
+                }
+            }
+        }
+        readers.sort();
+        let mut checked = CHECKED_READERS.to_vec();
+        checked.sort();
+        assert_eq!(
+            readers, checked,
+            "a `*_from_env` reader the test above does not call"
+        );
+    }
+
+    #[test]
     fn child_processes_do_not_see_any_bot_token() {
-        let env: Vec<(&str, &str)> = SECRET_ENV_VARS
-            .iter()
-            .chain(COOKOUT_TEST_VARS)
-            .map(|var| (*var, "secret-token"))
+        let env: Vec<(&str, &str)> = secret_env_vars()
+            .chain(COOKOUT_TEST_VARS.iter().copied())
+            .map(|var| (var, "secret-token"))
             .collect();
         let probe =
             crate::test_support::probe::run("core::secrets::env_tests::probe_child_env", &env);

@@ -155,7 +155,7 @@ fn busy(handler: &Handler) -> tokio::sync::OwnedMutexGuard<()> {
     handler
         .batches
         .locks()
-        .for_conversation(Platform::Discord, &CHANNEL.to_string())
+        .for_conversation(Platform::DISCORD, &CHANNEL.to_string())
         .try_lock_owned()
         .unwrap()
 }

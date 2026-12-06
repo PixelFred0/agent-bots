@@ -71,7 +71,7 @@ fn issue_line(prefix: &str, watch: &PosthogWatch, issue: &PosthogIssue, base: &U
 }
 
 pub fn issue_header(watch: &PosthogWatch, issue: &PosthogIssue, base: &Url) -> String {
-    issue_line("📈 PostHog error", watch, issue, base).discord()
+    issue_line("📈 PostHog error", watch, issue, base).markdown()
 }
 
 /// The skipped-issues notice, for any platform.

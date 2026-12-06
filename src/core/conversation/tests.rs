@@ -7,21 +7,21 @@ use crate::store::{Conversation, Store};
 #[test]
 fn reset_markers_are_bounded_and_dropped_when_the_store_is_right_again() {
     let locks = ConversationLocks::default();
-    locks.forget(Platform::Discord, "1");
-    locks.forget(Platform::Discord, "1");
-    assert!(locks.is_forgotten(Platform::Discord, "1"));
-    assert!(!locks.is_forgotten(Platform::Slack, "1"));
+    locks.forget(Platform::DISCORD, "1");
+    locks.forget(Platform::DISCORD, "1");
+    assert!(locks.is_forgotten(Platform::DISCORD, "1"));
+    assert!(!locks.is_forgotten(Platform::SLACK, "1"));
     // A later reset that the store saved drops the marker.
-    locks.saved(Platform::Discord, "1");
-    assert!(!locks.is_forgotten(Platform::Discord, "1"));
+    locks.saved(Platform::DISCORD, "1");
+    assert!(!locks.is_forgotten(Platform::DISCORD, "1"));
 
     for id in 0..=MAX_FORGOTTEN {
-        locks.forget(Platform::Slack, &id.to_string());
+        locks.forget(Platform::SLACK, &id.to_string());
     }
     // The oldest is dropped first.
-    assert!(!locks.is_forgotten(Platform::Slack, "0"));
-    assert!(locks.is_forgotten(Platform::Slack, "1"));
-    assert!(locks.is_forgotten(Platform::Slack, &MAX_FORGOTTEN.to_string()));
+    assert!(!locks.is_forgotten(Platform::SLACK, "0"));
+    assert!(locks.is_forgotten(Platform::SLACK, "1"));
+    assert!(locks.is_forgotten(Platform::SLACK, &MAX_FORGOTTEN.to_string()));
     assert_eq!(locks.forgotten.lock().unwrap().len(), MAX_FORGOTTEN);
 }
 
@@ -29,11 +29,11 @@ fn reset_markers_are_bounded_and_dropped_when_the_store_is_right_again() {
 fn locks_of_different_platforms_with_the_same_id_are_separate() {
     let locks = ConversationLocks::default();
     let discord = locks.for_key(10);
-    let slack = locks.for_conversation(Platform::Slack, "10");
+    let slack = locks.for_conversation(Platform::SLACK, "10");
     assert!(!Arc::ptr_eq(&discord, &slack));
     assert!(Arc::ptr_eq(
         &discord,
-        &locks.for_conversation(Platform::Discord, "10")
+        &locks.for_conversation(Platform::DISCORD, "10")
     ));
 }
 
@@ -127,7 +127,7 @@ async fn at_most_ten_messages_wait_and_the_eleventh_is_turned_away() {
 async fn a_queued_note_that_cannot_be_deleted_is_edited_to_a_final_text() {
     let edited = Mutex::new(None);
     remove_queued_note(
-        Platform::Discord,
+        Platform::DISCORD,
         async { anyhow::bail!("missing permissions") },
         || async {
             *edited.lock().unwrap() = Some(QUEUED_NOTE_STARTED);
@@ -137,11 +137,11 @@ async fn a_queued_note_that_cannot_be_deleted_is_edited_to_a_final_text() {
     .await;
     assert_eq!(*edited.lock().unwrap(), Some(QUEUED_NOTE_STARTED));
     // Deleted: no edit. Both failing: logged, no panic.
-    remove_queued_note(Platform::Slack, async { Ok(()) }, || async {
+    remove_queued_note(Platform::SLACK, async { Ok(()) }, || async {
         panic!("no edit after a delete")
     })
     .await;
-    remove_queued_note(Platform::Slack, async { anyhow::bail!("gone") }, || async {
+    remove_queued_note(Platform::SLACK, async { anyhow::bail!("gone") }, || async {
         anyhow::bail!("gone too")
     })
     .await;
@@ -165,7 +165,7 @@ fn batch_message(
         let chat2 = chat.clone();
         match batches
             .lock_or_batch(
-                Platform::Slack,
+                Platform::SLACK,
                 id,
                 text,
                 |count| async move {
@@ -247,7 +247,7 @@ async fn three_messages_during_a_run_become_one_note_and_one_follow_on_job() {
         "prompt_template = \"Template: {task}\"\n[discord]\nallowed_user_ids = [1]\n",
     )
     .unwrap();
-    let job = job_for(&config, &route, &task, continuation, Platform::Slack);
+    let job = job_for(&config, &route, &task, continuation, Platform::SLACK);
     assert_eq!(job.prompt, "one\n\ntwo\n\nthree");
     assert_eq!(job.continue_from.as_deref(), Some("thread-1"));
     // The batch is gone: the next message runs at once.
@@ -274,7 +274,7 @@ async fn a_batch_holds_at_most_max_waiting_and_a_failed_run_still_releases_it() 
     }
     let full = batches
         .lock_or_batch(
-            Platform::Slack,
+            Platform::SLACK,
             "C2",
             "one too many",
             |_| async { panic!("no second note") },
@@ -297,7 +297,7 @@ async fn racing_joiners_leave_the_note_showing_the_number_waiting() {
     let batches = Arc::new(Batches::new(Arc::default()));
     let (running, _) = match batches
         .lock_or_batch(
-            Platform::Slack,
+            Platform::SLACK,
             "C3",
             0usize,
             |_| async { None::<&str> },
@@ -315,7 +315,7 @@ async fn racing_joiners_leave_the_note_showing_the_number_waiting() {
         tokio::spawn(async move {
             let result = batches
                 .lock_or_batch(
-                    Platform::Slack,
+                    Platform::SLACK,
                     "C3",
                     n,
                     |_| async move {
@@ -385,7 +385,7 @@ impl IntakeKey for TestIntake {
 
 #[async_trait::async_trait]
 impl TurnNotes for FakeNotes {
-    const PLATFORM: Platform = Platform::Slack;
+    const PLATFORM: Platform = Platform::SLACK;
     type Message = &'static str;
     type Note = usize;
     type Intake = TestIntake;
@@ -486,7 +486,7 @@ impl TurnWorld {
     fn busy(&self) -> tokio::sync::OwnedMutexGuard<()> {
         self.batches
             .locks()
-            .for_conversation(Platform::Slack, "C")
+            .for_conversation(Platform::SLACK, "C")
             .try_lock_owned()
             .unwrap()
     }
@@ -818,12 +818,12 @@ fn notes_render_as_status_suffixes() {
 #[test]
 fn forgetting_lasts_until_a_run_is_saved() {
     let locks = ConversationLocks::default();
-    assert!(!locks.is_forgotten(Platform::Slack, "C1"));
-    locks.forget(Platform::Slack, "C1");
-    assert!(locks.is_forgotten(Platform::Slack, "C1"));
-    assert!(!locks.is_forgotten(Platform::Discord, "C1"));
-    locks.saved(Platform::Slack, "C1");
-    assert!(!locks.is_forgotten(Platform::Slack, "C1"));
+    assert!(!locks.is_forgotten(Platform::SLACK, "C1"));
+    locks.forget(Platform::SLACK, "C1");
+    assert!(locks.is_forgotten(Platform::SLACK, "C1"));
+    assert!(!locks.is_forgotten(Platform::DISCORD, "C1"));
+    locks.saved(Platform::SLACK, "C1");
+    assert!(!locks.is_forgotten(Platform::SLACK, "C1"));
 }
 
 /// The secret text the ignore tests feed in; it must never come back.
@@ -1005,7 +1005,7 @@ fn a_reply_to_a_run_of_another_project_is_refused_and_the_next_mention_starts_fr
         .unwrap();
 
     // Re-registered as B: the reply names thread-a, known under A.
-    let checked = check_reply(&store, Platform::Discord, old_run.clone(), &b).unwrap();
+    let checked = check_reply(&store, Platform::DISCORD, old_run.clone(), &b).unwrap();
     assert_eq!(checked, Err(OTHER_PROJECT));
     // Nothing was stored under B.
     assert_eq!(store.conversation("discord", "100", &b).unwrap(), None);
@@ -1025,7 +1025,7 @@ fn a_reply_to_a_run_of_another_project_is_refused_and_the_next_mention_starts_fr
     // In project A the same reply is fine, and a run the store does not
     // know is too (it may come from a store that was reset).
     assert_eq!(
-        check_reply(&store, Platform::Discord, old_run.clone(), &a)
+        check_reply(&store, Platform::DISCORD, old_run.clone(), &a)
             .unwrap()
             .map(|checked| checked.run().clone()),
         Ok(old_run)
@@ -1035,7 +1035,7 @@ fn a_reply_to_a_run_of_another_project_is_refused_and_the_next_mention_starts_fr
         reference: "thread-x".into(),
     };
     assert_eq!(
-        check_reply(&store, Platform::Discord, unknown.clone(), &b)
+        check_reply(&store, Platform::DISCORD, unknown.clone(), &b)
             .unwrap()
             .map(|checked| checked.run().clone()),
         Ok(unknown)
@@ -1044,8 +1044,8 @@ fn a_reply_to_a_run_of_another_project_is_refused_and_the_next_mention_starts_fr
 
 #[test]
 fn titles_name_the_platform() {
-    assert_eq!(title_for(Platform::Slack, "fix it\nmore"), "Slack: fix it");
-    assert_eq!(title_for(Platform::Discord, "fix it"), "Discord: fix it");
+    assert_eq!(title_for(Platform::SLACK, "fix it\nmore"), "Slack: fix it");
+    assert_eq!(title_for(Platform::DISCORD, "fix it"), "Discord: fix it");
 }
 
 #[test]
@@ -1066,7 +1066,7 @@ fn without_a_store_a_reply_still_continues_the_run_it_names() {
         executor: ExecutorKind::T3,
         reference: "thread-1".into(),
     };
-    let checked = check_reply(&store, Platform::Discord, named.clone(), &route.project);
+    let checked = check_reply(&store, Platform::DISCORD, named.clone(), &route.project);
     assert_eq!(
         checked.unwrap().map(|checked| checked.run().clone()),
         Ok(named.clone())

@@ -439,7 +439,7 @@ pub struct Slack {
 /// Turns a mention into a run and posts what happens.
 pub type SlackBot = Conversations<Slack>;
 
-const PLATFORM: Platform = Platform::Slack;
+const PLATFORM: Platform = Platform::SLACK;
 
 impl Slack {
     /// Posts text that is already safe in the mention's place.

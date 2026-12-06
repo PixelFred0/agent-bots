@@ -16,6 +16,10 @@ use tokio::time::Instant;
 use self::config::T3Config;
 use super::{Executor, Job, Progress, ProgressSender, RunOutput, run_process, stderr_tail};
 
+/// Reads no credentials from the environment: the CLI brings its own
+/// sign-in.
+pub const SECRET_ENV: crate::core::secrets::SecretEnv = crate::core::secrets::SecretEnv::NONE;
+
 /// How often the thread is read while it runs.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
 /// Upper bound for one `t3 thread show` call.

@@ -32,8 +32,9 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::model::{Channel, ChannelType, Message};
+use super::proactive::DiscordPosts;
 use crate::config::{ChannelKind, DiscordConfig};
-use crate::conversation::{self, Platform, one_line};
+use crate::conversation::{self, Escaped, Platform, one_line};
 use crate::core::text::split_message;
 use crate::http;
 
@@ -690,7 +691,7 @@ pub(super) async fn retry_kinds(
 /// Removes a queued note once its run starts.
 pub(super) async fn remove_note(http: &Http, note: &Message) {
     conversation::remove_queued_note(
-        Platform::Discord,
+        Platform::DISCORD,
         http.delete_message(note.channel_id, note.id),
         || http.edit_message(note.channel_id, note.id, conversation::QUEUED_NOTE_STARTED),
     )
@@ -738,8 +739,13 @@ pub(super) async fn reply(http: &Http, msg: &Message, text: &str) {
 /// after `source` (say, the schedule's label) and the rest follow in it.
 /// Returns where the text went (the new post in a forum), so further parts
 /// of the same message can follow there.
-pub async fn post(http: &Http, channel_id: u64, source: &str, text: &str) -> anyhow::Result<u64> {
-    post_with(http, channel_id, source, text).await
+pub async fn post(
+    http: &Http,
+    channel_id: u64,
+    source: &str,
+    text: &Escaped<DiscordPosts>,
+) -> anyhow::Result<u64> {
+    post_with(http, channel_id, source, text.as_str()).await
 }
 
 /// Posts several already rendered messages, in order, as one
@@ -749,21 +755,21 @@ pub async fn post_texts(
     http: &Http,
     channel_id: u64,
     source: &str,
-    texts: &[String],
+    texts: &[Escaped<DiscordPosts>],
 ) -> Vec<anyhow::Error> {
     post_texts_with(http, channel_id, source, texts).await
 }
 
-async fn post_texts_with(
+async fn post_texts_with<T: AsRef<str> + Sync>(
     rest: &dyn DiscordRest,
     channel_id: u64,
     source: &str,
-    texts: &[String],
+    texts: &[T],
 ) -> Vec<anyhow::Error> {
     let mut target = channel_id;
     let mut errors = Vec::new();
     for text in texts {
-        match post_with(rest, target, source, text).await {
+        match post_with(rest, target, source, text.as_ref()).await {
             Ok(went) => target = went,
             Err(err) => errors.push(err),
         }

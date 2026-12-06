@@ -594,7 +594,7 @@ async fn a_reply_continues_only_a_run_the_bot_named() {
     let running = handler
         .batches
         .locks()
-        .for_conversation(Platform::Discord, &MENTION_FREE.to_string())
+        .for_conversation(Platform::DISCORD, &MENTION_FREE.to_string())
         .try_lock_owned()
         .unwrap();
     let first = {
@@ -1094,7 +1094,7 @@ async fn a_message_waiting_in_a_channel_unregistered_meanwhile_does_not_run() {
     let running = handler
         .batches
         .locks()
-        .for_conversation(Platform::Discord, &REGISTERED.to_string())
+        .for_conversation(Platform::DISCORD, &REGISTERED.to_string())
         .try_lock_owned()
         .unwrap();
     let waiting = {

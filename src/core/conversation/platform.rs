@@ -10,6 +10,8 @@ use async_trait::async_trait;
 use super::{Route, StatusNotes, TurnNotes};
 use crate::config::ExecutorKind;
 use crate::executor::{Job, Progress};
+use crate::followup::FollowUpMessage;
+use crate::source::{Message, ProactivePlatform};
 
 /// One chat platform's side of a conversation (Discord, Slack and cookout).
 ///
@@ -124,9 +126,12 @@ pub struct FooterView<'a> {
 /// Text in platform `P`'s own format, ready to post there: the only text
 /// the shared flow hands a platform to post ([`TurnNotes::say`],
 /// [`ChatPlatform::post_status`], [`ChatPlatform::post_answer`] and the
-/// edits). Every constructor runs the platform's own escaping or rendering
+/// edits), and the only text a proactive post hands it
+/// ([`ProactivePlatform::post`], [`ProactivePlatform::post_follow_up`]).
+/// Every constructor runs the platform's own escaping or rendering
 /// function ([`TurnNotes::escape`], [`ChatPlatform::status`],
-/// [`ChatPlatform::answer_parts`]) on what it is given, so raw text cannot
+/// [`ChatPlatform::answer_parts`], [`ProactivePlatform::render`],
+/// [`ProactivePlatform::render_follow_up`]) on what it is given, so raw text cannot
 /// be posted through the flow, and text escaped for one platform cannot be
 /// posted on another. The field and [`Escaped::new`] are private to this
 /// module.
@@ -170,6 +175,34 @@ impl<P: ChatPlatform> Escaped<P> {
             .into_iter()
             .map(Self::new)
             .collect()
+    }
+}
+
+impl<P: ProactivePlatform> Escaped<P> {
+    /// A proactive message's posts, as [`ProactivePlatform::render`] writes
+    /// them.
+    pub fn proactive(platform: &P, message: &Message) -> Vec<Self> {
+        platform
+            .render(message)
+            .into_iter()
+            .map(Self::new)
+            .collect()
+    }
+
+    /// A fired follow-up's posts, as
+    /// [`ProactivePlatform::render_follow_up`] writes them.
+    pub fn follow_up(platform: &P, fired: &FollowUpMessage) -> Vec<Self> {
+        platform
+            .render_follow_up(fired)
+            .into_iter()
+            .map(Self::new)
+            .collect()
+    }
+}
+
+impl<P> AsRef<str> for Escaped<P> {
+    fn as_ref(&self) -> &str {
+        &self.text
     }
 }
 

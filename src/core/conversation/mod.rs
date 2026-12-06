@@ -16,36 +16,45 @@ pub use intake::*;
 pub use notes::*;
 pub use platform::*;
 
-/// The chat platform a conversation runs on.
+/// The chat platform a conversation runs on. Each platform declares its own
+/// as an associated constant in its folder (`Platform::DISCORD` in
+/// `platforms/discord`), so core names none of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Platform {
-    Discord,
-    Slack,
-    Cookout,
+pub struct Platform {
+    store_name: &'static str,
+    title_prefix: &'static str,
+    follow_ups: bool,
 }
 
 impl Platform {
+    /// `store_name`: the `platform` column in the store; `title_prefix`:
+    /// what a run's title starts with; `follow_ups`: whether a new run
+    /// learns `FOLLOW_UP_IN` and a directive in its answer is stored.
+    pub const fn new(
+        store_name: &'static str,
+        title_prefix: &'static str,
+        follow_ups: bool,
+    ) -> Self {
+        Self {
+            store_name,
+            title_prefix,
+            follow_ups,
+        }
+    }
+
     /// The `platform` column in the store.
     pub fn store_name(self) -> &'static str {
-        match self {
-            Platform::Discord => "discord",
-            Platform::Slack => "slack",
-            Platform::Cookout => "cookout",
-        }
+        self.store_name
     }
 
     fn title_prefix(self) -> &'static str {
-        match self {
-            Platform::Discord => "Discord",
-            Platform::Slack => "Slack",
-            Platform::Cookout => "cookout",
-        }
+        self.title_prefix
     }
 
     /// Whether a new run learns `FOLLOW_UP_IN` and a directive in its
-    /// answer is stored: on Discord and Slack (cookout has none yet).
+    /// answer is stored.
     pub fn supports_follow_ups(self) -> bool {
-        matches!(self, Platform::Discord | Platform::Slack)
+        self.follow_ups
     }
 }
 
@@ -229,7 +238,7 @@ impl ConversationLocks {
     /// The lock of a Discord conversation (channel or thread id).
     #[cfg(test)]
     pub fn for_key(&self, key: u64) -> Arc<tokio::sync::Mutex<()>> {
-        self.for_conversation(Platform::Discord, &key.to_string())
+        self.for_conversation(Platform::DISCORD, &key.to_string())
     }
 
     /// The store could not forget this conversation's run: ignore it anyway.

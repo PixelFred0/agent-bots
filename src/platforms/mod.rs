@@ -10,3 +10,8 @@ pub mod discord;
 pub mod slack;
 
 pub use crate::core::conversation::ChatPlatform;
+
+use crate::core::secrets::SecretEnv;
+
+/// What each platform reads its credentials from. One entry per platform.
+pub const SECRET_ENV: &[SecretEnv] = &[discord::SECRET_ENV, slack::SECRET_ENV, cookout::SECRET_ENV];

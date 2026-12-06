@@ -103,18 +103,18 @@ fn issue_line(prefix: &str, watch: &SentryWatch, issue: &SentryIssue, base: &Url
 }
 
 pub fn issue_header(watch: &SentryWatch, issue: &SentryIssue, base: &Url) -> String {
-    issue_line("🐞 New Sentry issue", watch, issue, base).discord()
+    issue_line("🐞 New Sentry issue", watch, issue, base).markdown()
 }
 
 #[cfg(test)]
 pub fn issue_failed_header(watch: &SentryWatch, issue: &SentryIssue, base: &Url) -> String {
-    issue_line("⚠️ Triage failed for Sentry issue", watch, issue, base).discord()
+    issue_line("⚠️ Triage failed for Sentry issue", watch, issue, base).markdown()
 }
 
 /// One notice for the issues skipped by `max_runs_per_hour`.
 #[cfg(test)]
 pub fn skipped_issues_message(watch: &SentryWatch, skipped: &[SentryIssue], base: &Url) -> String {
-    skipped_issues_rich(watch, skipped, base).discord()
+    skipped_issues_rich(watch, skipped, base).markdown()
 }
 
 /// The skipped-issues notice, for any platform.

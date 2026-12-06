@@ -40,7 +40,8 @@ pub(crate) fn split_with_footer(text: &str, footer: &str, limit: usize) -> Vec<S
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discord::MESSAGE_LIMIT;
+    /// A message length limit, as a chat platform has one.
+    const MESSAGE_LIMIT: usize = 2000;
 
     #[test]
     fn short_message_is_one_chunk() {

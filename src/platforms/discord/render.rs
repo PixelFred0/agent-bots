@@ -95,7 +95,7 @@ pub fn render_status(
 
 #[cfg(test)]
 fn title_for(task: &str) -> String {
-    conversation::title_for(Platform::Discord, task)
+    conversation::title_for(Platform::DISCORD, task)
 }
 
 #[cfg(test)]

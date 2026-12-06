@@ -25,6 +25,7 @@ pub mod board;
 pub mod config;
 pub mod connection;
 mod handler;
+pub mod proactive;
 mod render;
 pub mod text;
 
@@ -38,6 +39,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{Config, CookoutConfig};
 use crate::conversation::{Batches, ConversationLocks};
+use crate::core::secrets::SecretEnv;
 use crate::executor::Executors;
 use crate::source::Source;
 use crate::store::Store;
@@ -46,7 +48,14 @@ use board::Board;
 use connection::StreamConfig;
 use handler::{AgentBot, Cookout, Ledger};
 
-pub(crate) use render::render_footer;
+pub use proactive::CookoutPosts;
+/// Every variable whose name starts with `COOKOUT_` is the bot's: the
+/// agents' keys (`key_env`, `COOKOUT_KEY_…`) and anything else of cookout's.
+pub const SECRET_ENV: SecretEnv = SecretEnv {
+    vars: &[],
+    prefix: Some("COOKOUT_"),
+};
+
 /// Each agent's key, in `[[cookout.agent]]` order, from the variables their
 /// `key_env` names. The config check already made sure they are set.
 pub fn keys_from_env(
