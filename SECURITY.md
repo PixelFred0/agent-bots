@@ -14,7 +14,9 @@ input that trigger it.
 
 ## Supported versions
 
-Only the latest release is supported with security fixes.
+There are no releases yet. Until the first release, security fixes land on
+`main`; once releases begin, only the latest release is supported with security
+fixes.
 
 ## Scope
 
