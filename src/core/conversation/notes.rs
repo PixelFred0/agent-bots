@@ -44,29 +44,69 @@ impl StatusNotes {
 /// The reply to `@bot new` alone when the stored run could not be deleted.
 pub const FORGOTTEN_NOT_SAVED: &str = "Conversation forgotten until the bot restarts (⚠️ could not save that). Mention me with a task to start a new run.";
 
+/// The longest store error [`cannot_read_notice`] quotes, in characters:
+/// with it the notice fits in one message on every platform (Discord's
+/// 2,000 characters are the fewest), the hint at its end included.
+const STORE_ERROR_MAX: usize = 500;
+
+/// What a message is told when its conversation's stored run cannot be
+/// read: the error, cut to [`STORE_ERROR_MAX`] characters, and how to go on.
+pub fn cannot_read_notice(err: &anyhow::Error) -> String {
+    let mut err = err.to_string();
+    if let Some((cut, _)) = err.char_indices().nth(STORE_ERROR_MAX) {
+        err.truncate(cut);
+        err.push('…');
+    }
+    format!("Cannot read conversation: {err}. Send @bot new <task>.")
+}
+
 /// Refusal for a reply that names a run the store knows under another project.
 pub const OTHER_PROJECT: &str =
     "That run belongs to another project. Send @bot new <task> to start fresh here.";
+
+/// A run a reply selected, checked by [`check_reply`], its only
+/// constructor (the field is private to this module). What
+/// [`Conversations::answer_turn`](super::Conversations::answer_turn) takes
+/// as the run to continue instead of the stored one, so an unchecked run
+/// cannot be continued by accident.
+///
+/// It proves only the shared check: the store does not know the run under
+/// another project. The flow then checks its reference and executor
+/// ([`super::decide_message`]). The message-level checks stay the caller's
+/// duty before [`check_reply`]: on Discord, that the turn is a single
+/// message, not a reset, replying to a message the bot wrote, and that the
+/// run was parsed from that message's footer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedReply(Conversation);
+
+impl CheckedReply {
+    /// The run to continue.
+    pub fn run(&self) -> &Conversation {
+        &self.0
+    }
+}
 
 /// A run named in a message the user replied to may be continued only if the
 /// store does not know it under another project (the channel's project
 /// changed since, or the message was forwarded from another channel).
 /// Without a store (it could not be opened) the run is continued, as before
-/// the store existed.
+/// the store existed. Called after the platform checked that the replied-to
+/// message is the bot's and parsed the run from it (Discord:
+/// a single message, a bot-authored parent, the footer).
 pub fn check_reply(
     store: &Store,
     platform: Platform,
     run: Conversation,
     project: &Path,
-) -> anyhow::Result<Result<Conversation, &'static str>> {
+) -> anyhow::Result<Result<CheckedReply, &'static str>> {
     if !store.is_open() {
-        return Ok(Ok(run));
+        return Ok(Ok(CheckedReply(run)));
     }
     let projects: Vec<PathBuf> = store.run_projects(platform.store_name(), &run.reference)?;
     Ok(if projects.iter().any(|known| known != project) {
         Err(OTHER_PROJECT)
     } else {
-        Ok(run)
+        Ok(CheckedReply(run))
     })
 }
 

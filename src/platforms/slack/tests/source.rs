@@ -10,8 +10,8 @@ use crate::conversation::{MEMORY_OFF_NOTE, Platform};
 use crate::executor::{Executor, Job, ProgressSender, RunOutput};
 use crate::platforms::slack::api::tests::*;
 use crate::platforms::slack::connection::MentionHandler;
-use crate::platforms::slack::handler::Mention;
 use crate::platforms::slack::handler::tests::*;
+use crate::platforms::slack::handler::{Mention, admitted};
 use crate::platforms::slack::render::tests::*;
 use crate::store::Conversation;
 
@@ -138,7 +138,7 @@ async fn a_slack_schedule_posts_once_and_a_mention_in_its_thread_continues_it() 
         platform: Slack { api: api.clone() },
     };
     // The owner's own channel conversation, with a pending follow-up.
-    bot.handle(slack_mention("my task", None)).await;
+    bot.handle(admitted(slack_mention("my task", None))).await;
     let owner_follow_up = store.follow_up("slack", CHANNEL).unwrap().unwrap();
     let before = api.posts.lock().unwrap().len();
 
@@ -174,10 +174,10 @@ async fn a_slack_schedule_posts_once_and_a_mention_in_its_thread_continues_it() 
     );
 
     // A mention in the check-in's thread continues the check-in's run ...
-    bot.handle(slack_mention("is it still red?", Some(&thread)))
+    bot.handle(admitted(slack_mention("is it still red?", Some(&thread))))
         .await;
     // ... and a plain mention in the channel the owner's own.
-    bot.handle(slack_mention("and mine?", None)).await;
+    bot.handle(admitted(slack_mention("and mine?", None))).await;
     let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(jobs.len(), 4);
     assert_eq!(jobs[2].continue_from.as_deref(), Some("ref-2"));
@@ -246,7 +246,8 @@ async fn a_slack_thread_follow_up_that_cannot_be_posted_is_logged_once_and_clear
         batches: Batches::new(locks.clone()),
         platform: Slack { api: api.clone() },
     };
-    bot.handle(slack_mention("start", Some(thread))).await;
+    bot.handle(admitted(slack_mention("start", Some(thread))))
+        .await;
     let row = store.follow_up("slack", &key).unwrap().unwrap();
     let due = row.due_at + 60;
     let firing = Firing {
@@ -374,7 +375,7 @@ async fn a_reply_while_a_split_proactive_post_is_still_posting_continues_its_run
     event["thread_ts"] = json!(thread);
     let config = slack_config(Some(TEAM), ConversationMode::Continue);
     let mention = filter(&envelope("e", "EvT", event), &config).unwrap();
-    bot.handle(mention).await;
+    bot.handle(admitted(mention)).await;
     assert_eq!(
         executor.jobs.lock().unwrap()[0].continue_from.as_deref(),
         Some("proactive-ref")
@@ -486,7 +487,8 @@ async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
 
     // 1. A mention in a thread: the new run learns the directive; the
     // answer's directive is stripped, stored and shown in the last line.
-    bot.handle(slack_mention("deploy it", Some(thread))).await;
+    bot.handle(admitted(slack_mention("deploy it", Some(thread))))
+        .await;
     assert!(
         executor.jobs.lock().unwrap()[0]
             .prompt
@@ -587,7 +589,7 @@ async fn a_slack_follow_up_is_dropped_when_its_key_or_run_does_not_match_and_new
         batches: Batches::new(Arc::new(ConversationLocks::default())),
         platform: Slack { api: api.clone() },
     };
-    bot.handle(slack_mention("start", None)).await;
+    bot.handle(admitted(slack_mention("start", None))).await;
     let row = store.follow_up("slack", CHANNEL).unwrap().unwrap();
 
     // A key that is not a channel (or channel and thread), or a row that
@@ -621,7 +623,7 @@ async fn a_slack_follow_up_is_dropped_when_its_key_or_run_does_not_match_and_new
 
     // `new` clears a pending follow-up.
     store.set_follow_up("slack", &row).unwrap();
-    bot.handle(slack_mention("new", None)).await;
+    bot.handle(admitted(slack_mention("new", None))).await;
     assert!(store.follow_up("slack", CHANNEL).unwrap().is_none());
 }
 
@@ -664,8 +666,8 @@ async fn a_store_that_cannot_be_opened_keeps_check_ins_and_comes_back_without_a_
     assert!(posts[0].starts_with("🔔 Check-in *check*"), "{posts:?}");
 
     // Every mention starts a fresh run, and the answer says why.
-    bot.handle(slack_mention("first", None)).await;
-    bot.handle(slack_mention("second", None)).await;
+    bot.handle(admitted(slack_mention("first", None))).await;
+    bot.handle(admitted(slack_mention("second", None))).await;
     let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(jobs[1].continue_from, None);
     assert_eq!(jobs[2].continue_from, None);
@@ -687,11 +689,11 @@ async fn a_store_that_cannot_be_opened_keeps_check_ins_and_comes_back_without_a_
     // The folder becomes usable; the retry opens the store in place.
     std::fs::remove_file(&blocker).unwrap();
     assert!(store.try_reopen());
-    bot.handle(slack_mention("third", None)).await;
+    bot.handle(admitted(slack_mention("third", None))).await;
     let third = answer("third answer");
     assert!(!third.contains(MEMORY_OFF_NOTE), "{third}");
     // The next mention is remembered and continued.
-    bot.handle(slack_mention("fourth", None)).await;
+    bot.handle(admitted(slack_mention("fourth", None))).await;
     let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(jobs[3].continue_from, None);
     assert_eq!(jobs[4].continue_from.as_deref(), Some("ref-4"));

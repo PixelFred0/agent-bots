@@ -21,8 +21,8 @@ use super::routing::{
 };
 use crate::config::{ChannelKind, ChannelRoute, ExecutorKind};
 use crate::conversation::{
-    self, Conversations, FooterView, Incoming, Platform, StatusView, Turn, TurnItem, TurnNotes,
-    TurnPolicy, is_reset_for,
+    self, Admission, Conversations, Escaped, FooterView, Incoming, Platform, StatusView, Turn,
+    TurnItem, TurnNotes, TurnPolicy, is_reset_for,
 };
 use crate::core::text::split_with_footer;
 use crate::core::untrusted::defuse_bot_markers;
@@ -323,61 +323,14 @@ impl Handler {
         let Some(bot_id) = self.platform.bot_id.get().copied() else {
             return;
         };
-        // Before anything else: text that a person did not type here.
-        if not_typed_here(&msg) {
-            return;
-        }
-        let mentions_bot = msg.mentions.iter().any(|user| user.id == bot_id);
-        let incoming = Incoming::new(
-            self.config
-                .discord
-                .allowed_user_ids
-                .contains(&msg.author.id),
-            msg.author.bot,
-            is_ordinary(msg.kind),
-            mentions_bot,
-            &strip_mention(&msg.content, bot_id),
-        );
-        // Dropped here without a trace: the text is never logged or kept.
-        if conversation::intake(incoming, Some(false)).is_err() {
-            return;
-        }
-        if !mentions_bot && !self.platform.mention_free {
-            return;
-        }
-        // The route is looked up before the lock: a plain message counts
-        // only under a mention-free route, and nothing (not even "not
-        // queued") is posted in a channel without one.
-        let found = self.lookup(&msg).await;
-        let forums = self.platform.kinds.forums();
-        let routes = Routes {
-            config: &self.config.discord,
-            registered: &found.registered,
-            forums: &forums,
-        };
-        let sent = Sent::of(&msg, mentions_bot, found.parent);
-        if !mentions_bot
-            && routed_task(
-                &routes,
-                incoming,
-                sent.author_id,
-                sent.channel_id,
-                sent.parent_id,
-            )
-            .is_err()
-        {
-            return;
-        }
-        let early_route = route_for(&routes, sent);
-        let channel = msg.channel_id;
-        let task = strip_mention(&msg.content, bot_id);
-        let Some(turn) = self
-            .take_turn(msg, task, mentions_bot, early_route.as_ref())
-            .await
-        else {
+        let Some((item, early_route)) = accept(self, msg, bot_id).await else {
             return;
         };
-        let (msg, task, mentions_bot) = (&turn.msg, &turn.task, turn.mentions_bot);
+        let channel = item.msg().channel_id;
+        let Some(turn) = self.take_turn(item, early_route.as_ref()).await else {
+            return;
+        };
+        let (msg, task, mentions_bot) = (turn.msg(), turn.task(), turn.mentions_bot());
         // Looked up again on purpose: while this message waited, the run
         // ahead of it held the lock and may have registered or unregistered
         // the channel, and in a batch `msg` is the batch's last message. A
@@ -415,7 +368,7 @@ impl Handler {
                     allowlisted: true,
                     author_is_bot: msg.author.bot,
                     mentions_bot,
-                    text: task.clone(),
+                    text: task.to_string(),
                 };
                 let Some(route) = self.unrouted(msg, facts).await else {
                     return;
@@ -442,7 +395,7 @@ impl Handler {
                 return;
             }
         }
-        let follow_up = match msg.referenced_message.as_deref().filter(|_| turn.single) {
+        let follow_up = match msg.referenced_message.as_deref().filter(|_| turn.single()) {
             Some(parent) if parent.author.id == bot_id && !is_reset_for(task, mentions_bot) => {
                 let content = if parent.content.is_empty() {
                     // The gateway may leave the quoted message's content out.
@@ -498,23 +451,17 @@ impl Handler {
     /// message.
     async fn take_turn(
         &self,
-        msg: Message,
-        task: String,
-        mentions_bot: bool,
+        item: TurnItem<DiscordIntake>,
         route: Option<&ChannelRoute>,
     ) -> Option<Turn<Message>> {
         // Unbatched, the lock serializes registering a channel too, not
         // only its runs.
-        let channel = msg.channel_id;
+        let channel = item.msg().channel_id;
         conversation::take_turn(
             &self.batches,
             &self.platform,
             &channel.to_string(),
-            TurnItem {
-                msg,
-                task,
-                mentions_bot,
-            },
+            item,
             turn_policy(route),
         )
         .await
@@ -526,13 +473,19 @@ impl TurnNotes for Discord {
     const PLATFORM: Platform = Platform::Discord;
     type Message = Message;
     type Note = Message;
+    type Intake = DiscordIntake;
 
-    async fn say(&self, at: &Message, text: &str) -> Option<Message> {
-        send_one(&self.http, at, text).await
+    /// Bot-written notes go out as written: every post turns mentions off.
+    fn escape(text: &str) -> String {
+        text.to_string()
     }
 
-    async fn update(&self, _at: &Message, note: &Message, text: &str) {
-        edit(&self.http, Some(note), text).await
+    async fn say(&self, at: &Message, text: &Escaped<Self>) -> Option<Message> {
+        send_one(&self.http, at, text.as_str()).await
+    }
+
+    async fn update(&self, _at: &Message, note: &Message, text: &Escaped<Self>) {
+        edit(&self.http, Some(note), text.as_str()).await
     }
 
     async fn remove(&self, _at: &Message, note: &Message) {
@@ -572,12 +525,12 @@ impl ChatPlatform for Discord {
         )
     }
 
-    async fn post_status(&self, at: &Message, status: &str) -> Option<Message> {
-        send_one(&self.http, at, status).await
+    async fn post_status(&self, at: &Message, status: &Escaped<Self>) -> Option<Message> {
+        send_one(&self.http, at, status.as_str()).await
     }
 
-    async fn edit_status(&self, _at: &Message, note: &Message, status: &str) {
-        edit(&self.http, Some(note), status).await
+    async fn edit_status(&self, _at: &Message, note: &Message, status: &Escaped<Self>) {
+        edit(&self.http, Some(note), status.as_str()).await
     }
 
     async fn delete_status(&self, _at: &Message, note: &Message) -> bool {
@@ -607,9 +560,9 @@ impl ChatPlatform for Discord {
     }
 
     /// New replies notify.
-    async fn post_answer(&self, at: &Message, parts: Vec<String>) {
+    async fn post_answer(&self, at: &Message, parts: Vec<Escaped<Self>>) {
         for part in parts {
-            send_one(&self.http, at, &part).await;
+            send_one(&self.http, at, part.as_str()).await;
         }
     }
 
@@ -621,6 +574,111 @@ impl ChatPlatform for Discord {
         (at.channel_id, route.channel_id)
     }
 }
+
+/// Discord's intake: the only module that can make [`DiscordIntake`], so
+/// the only place a Discord message becomes a [`TurnItem`].
+mod intake {
+    use super::*;
+    use crate::conversation::IntakeKey;
+
+    /// Discord's intake key ([`IntakeKey`]); the private field keeps every
+    /// other module from making one.
+    pub struct DiscordIntake(());
+
+    impl IntakeKey for DiscordIntake {
+        type Message = Message;
+    }
+
+    /// Discord's intake: text a person did not type here, the shared
+    /// [`conversation::intake`] rule (bots, allow-list, ordinary, notes),
+    /// the mention rule and, for a plain message, its route
+    /// ([`routed_task`]); then [`conversation::admit`]. Also returns the
+    /// route found before the lock, for how the message waits.
+    pub(super) async fn accept(
+        handler: &Handler,
+        msg: Message,
+        bot_id: u64,
+    ) -> Option<(TurnItem<DiscordIntake>, Option<ChannelRoute>)> {
+        // Before anything else: text that a person did not type here.
+        if not_typed_here(&msg) {
+            return None;
+        }
+        let mentions_bot = msg.mentions.iter().any(|user| user.id == bot_id);
+        let incoming = Incoming::new(
+            handler
+                .config
+                .discord
+                .allowed_user_ids
+                .contains(&msg.author.id),
+            msg.author.bot,
+            is_ordinary(msg.kind),
+            mentions_bot,
+            &strip_mention(&msg.content, bot_id),
+        );
+        // Dropped here without a trace: the text is never logged or kept.
+        if conversation::intake(incoming, Some(false)).is_err() {
+            return None;
+        }
+        if !mentions_bot && !handler.platform.mention_free {
+            return None;
+        }
+        // The route is looked up before the lock: a plain message counts
+        // only under a mention-free route, and nothing (not even "not
+        // queued") is posted in a channel without one.
+        let found = handler.lookup(&msg).await;
+        let forums = handler.platform.kinds.forums();
+        let routes = Routes {
+            config: &handler.config.discord,
+            registered: &found.registered,
+            forums: &forums,
+        };
+        let sent = Sent::of(&msg, mentions_bot, found.parent);
+        if !mentions_bot
+            && routed_task(
+                &routes,
+                incoming,
+                sent.author_id,
+                sent.channel_id,
+                sent.parent_id,
+            )
+            .is_err()
+        {
+            return None;
+        }
+        let early_route = route_for(&routes, sent);
+        let task = strip_mention(&msg.content, bot_id);
+        // The gateway delivers a message once: a resumed session replays
+        // only the events it missed.
+        let facts = Admission {
+            allowlisted: incoming.allowlisted,
+            from_bot: incoming.from_bot,
+            first_delivery: true,
+        };
+        let item = conversation::admit(DiscordIntake(()), facts, msg, task, mentions_bot)?;
+        Some((item, early_route))
+    }
+
+    /// A message handed straight to the flow by a test, past intake.
+    #[cfg(test)]
+    pub(crate) fn admitted(
+        msg: Message,
+        task: &str,
+        mentions_bot: bool,
+    ) -> TurnItem<DiscordIntake> {
+        conversation::admit(
+            DiscordIntake(()),
+            conversation::ADMITTED,
+            msg,
+            task.to_string(),
+            mentions_bot,
+        )
+        .expect("every fact passes")
+    }
+}
+
+#[cfg(test)]
+pub(crate) use intake::admitted;
+use intake::{DiscordIntake, accept};
 
 /// How messages under this route wait for their turn. They are batched
 /// while a run goes only under a mention-free route (mentions there

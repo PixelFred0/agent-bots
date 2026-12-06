@@ -2,6 +2,7 @@
 //! removes its messages and writes them in its own format. Core answers a
 //! message on it ([`super::Conversations::answer`]).
 
+use std::marker::PhantomData;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,8 +20,10 @@ use crate::executor::{Job, Progress};
 /// decision, resets, the job, saving the run reference as soon as the
 /// executor reports it, follow-up directives, the footer's notes and the
 /// failure texts. A platform owns its connection (it runs as a
-/// [`crate::source::Source`]) and hands each accepted message to
-/// [`super::Conversations::answer`].
+/// [`crate::source::Source`]) and hands each message its intake accepted
+/// ([`super::admit`]) to [`super::Conversations::answer`]. It posts only
+/// [`Escaped`] text, which core makes from the platform's own escaping and
+/// rendering functions.
 ///
 /// A route kind that is not request and answer, such as an assistant bridge
 /// with a mailbox in and out, is a `Source` of its own and does not
@@ -38,14 +41,15 @@ pub trait ChatPlatform: TurnNotes + Send + Sync + 'static {
 
     /// The status message, in the platform's format: text from outside
     /// (the project name, the agent's latest words) escaped as it needs.
+    /// Core turns it into [`Escaped`] ([`Escaped::status`]) to post.
     fn status(&self, view: &StatusView<'_>) -> String;
 
     /// Posts a status written by [`Self::status`]; the note to edit and
     /// delete it by, when one was posted.
-    async fn post_status(&self, at: &Self::Message, status: &str) -> Option<Self::Note>;
+    async fn post_status(&self, at: &Self::Message, status: &Escaped<Self>) -> Option<Self::Note>;
 
     /// Replaces the status with another written by [`Self::status`].
-    async fn edit_status(&self, at: &Self::Message, note: &Self::Note, status: &str);
+    async fn edit_status(&self, at: &Self::Message, note: &Self::Note, status: &Escaped<Self>);
 
     /// Deletes the status once the run ended; `false` (logged) when it
     /// stays, and core then edits it to its final state.
@@ -53,11 +57,12 @@ pub trait ChatPlatform: TurnNotes + Send + Sync + 'static {
 
     /// The answer as the messages to post, in order, with the footer on the
     /// last: the answer is the agent's text or a failure text, and is
-    /// escaped as the platform needs.
+    /// escaped as the platform needs. Core turns the parts into [`Escaped`]
+    /// ([`Escaped::answer`]) to post.
     fn answer_parts(&self, answer: &str, footer: &FooterView<'_>) -> Vec<String>;
 
     /// Posts the parts from [`Self::answer_parts`] in order.
-    async fn post_answer(&self, at: &Self::Message, parts: Vec<String>);
+    async fn post_answer(&self, at: &Self::Message, parts: Vec<Escaped<Self>>);
 
     /// Shows that the bot is busy while the run goes, from when the status
     /// is posted until the answer is: as long as the returned guard lives.
@@ -114,4 +119,68 @@ pub struct FooterView<'a> {
     pub notes: StatusNotes,
     /// What a follow-up directive became, in the agent's words: escape it.
     pub follow_up: Option<&'a str>,
+}
+
+/// Text in platform `P`'s own format, ready to post there: the only text
+/// the shared flow hands a platform to post ([`TurnNotes::say`],
+/// [`ChatPlatform::post_status`], [`ChatPlatform::post_answer`] and the
+/// edits). Every constructor runs the platform's own escaping or rendering
+/// function ([`TurnNotes::escape`], [`ChatPlatform::status`],
+/// [`ChatPlatform::answer_parts`]) on what it is given, so raw text cannot
+/// be posted through the flow, and text escaped for one platform cannot be
+/// posted on another. The field and [`Escaped::new`] are private to this
+/// module.
+pub struct Escaped<P> {
+    text: String,
+    platform: PhantomData<fn() -> P>,
+}
+
+impl<P> Escaped<P> {
+    /// Private: every public constructor escapes first.
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            platform: PhantomData,
+        }
+    }
+
+    /// The text to post, as the platform wrote it.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+}
+
+impl<P: TurnNotes> Escaped<P> {
+    /// A bot-written note, escaped by [`TurnNotes::escape`].
+    pub fn note(text: &str) -> Self {
+        Self::new(P::escape(text))
+    }
+}
+
+impl<P: ChatPlatform> Escaped<P> {
+    /// The status message, as [`ChatPlatform::status`] writes it.
+    pub fn status(platform: &P, view: &StatusView<'_>) -> Self {
+        Self::new(platform.status(view))
+    }
+
+    /// The answer's parts, as [`ChatPlatform::answer_parts`] writes them.
+    pub fn answer(platform: &P, answer: &str, footer: &FooterView<'_>) -> Vec<Self> {
+        platform
+            .answer_parts(answer, footer)
+            .into_iter()
+            .map(Self::new)
+            .collect()
+    }
+}
+
+impl<P> PartialEq for Escaped<P> {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl<P> std::fmt::Debug for Escaped<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.text.fmt(f)
+    }
 }

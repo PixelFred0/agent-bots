@@ -16,8 +16,9 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::api::{MAX_RETRY_WAIT, SlackApi, retry_after};
-use super::handler::{Ignored, Mention, SeenEvents, first_delivery, mention_from};
+use super::handler::{Ignored, SeenEvents, SlackIntake, accept_event};
 use crate::config::SlackConfig;
+use crate::conversation::TurnItem;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SocketMessage {
@@ -101,10 +102,11 @@ impl Connector for TlsConnector {
     }
 }
 
-/// Does the work for one mention; called on its own task, after the ack.
+/// Does the work for one mention that passed intake ([`accept_event`]); called on
+/// its own task, after the ack.
 #[async_trait]
 pub trait MentionHandler: Send + Sync + 'static {
-    async fn handle(&self, mention: Mention);
+    async fn handle(&self, mention: TurnItem<SlackIntake>);
 }
 
 /// How a socket session ended.
@@ -252,16 +254,13 @@ impl SocketMode {
     }
 
     fn dispatch(&self, kind: &str, payload: &Value) {
-        match mention_from(kind, payload, &self.config, &self.bot_user) {
+        match accept_event(kind, payload, &self.config, &self.bot_user, &self.seen) {
             Ok(mention) => {
-                // Slack's own redeliveries: by event id, and by channel and ts.
-                if !first_delivery(&mut self.seen.lock().unwrap(), &mention) {
-                    eprintln!("slack: event delivered again, ignored");
-                    return;
-                }
                 let handler = self.handler.clone();
                 tokio::spawn(async move { handler.handle(mention).await });
             }
+            // Slack's own redeliveries: by event id, and by channel and ts.
+            Err(Ignored::Redelivered) => eprintln!("slack: event delivered again, ignored"),
             Err(Ignored::NotAllowlisted) => eprintln!("slack: mention from a user not allowed"),
             Err(Ignored::WrongTeam) => eprintln!("slack: event from another workspace ignored"),
             Err(_) => {}

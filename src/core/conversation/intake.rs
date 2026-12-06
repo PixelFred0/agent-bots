@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use super::Platform;
+use super::{Platform, TurnItem};
 use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
 use crate::executor::Job;
 use crate::followup;
@@ -116,6 +116,68 @@ pub fn intake(message: Incoming, require_mention: Option<bool>) -> Result<(), Ig
     }
     Ok(())
 }
+
+/// A platform's intake key: a type whose value only the platform's intake
+/// module can make (a private field), so only that module can [`admit`] a
+/// message. Each platform names its key as [`TurnNotes::Intake`], and the
+/// [`TurnItem`]s it answers carry it, so a key made elsewhere, or another
+/// platform's, does not fit.
+///
+/// [`TurnNotes::Intake`]: super::TurnNotes::Intake
+pub trait IntakeKey {
+    /// The platform's incoming message.
+    type Message;
+}
+
+/// What a platform's intake found out about a message, each fact stated
+/// where the platform checked it. [`admit`] lets a message into the answer
+/// flow only when every one of them holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Admission {
+    /// The author is on the platform's allow-list.
+    pub allowlisted: bool,
+    /// The author is a bot, an app, another agent or the bot itself.
+    pub from_bot: bool,
+    /// Not a redelivery of a message already taken on.
+    pub first_delivery: bool,
+}
+
+/// The end of a platform's intake, after its allow-list, channel, bot/self
+/// and de-duplication checks: a message whose stated facts all pass becomes
+/// a [`TurnItem`], the only value [`take_turn`] and
+/// [`Conversations::answer`] take. The only constructor of a `TurnItem`
+/// (its fields are private to the conversation module), and callable only
+/// with the platform's intake key, which only its intake module can make.
+///
+/// [`take_turn`]: super::take_turn
+/// [`Conversations::answer`]: super::Conversations::answer
+pub fn admit<K: IntakeKey>(
+    _key: K,
+    facts: Admission,
+    msg: K::Message,
+    task: String,
+    mentions_bot: bool,
+) -> Option<TurnItem<K>> {
+    let Admission {
+        allowlisted,
+        from_bot,
+        first_delivery,
+    } = facts;
+    (allowlisted && !from_bot && first_delivery).then_some(TurnItem {
+        msg,
+        task,
+        mentions_bot,
+    })
+}
+
+/// Every fact passes: for a test that hands a message straight to the flow
+/// (with its platform's key, made in the platform's intake module).
+#[cfg(test)]
+pub const ADMITTED: Admission = Admission {
+    allowlisted: true,
+    from_bot: false,
+    first_delivery: true,
+};
 
 /// Whether a message resets the conversation. With a mention, the first
 /// word `new` does (`@bot new <task>`); without one, only a message that is

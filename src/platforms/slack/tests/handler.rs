@@ -724,7 +724,7 @@ async fn fresh_channels_start_a_new_run_for_every_mention() {
             &config,
         )
         .unwrap();
-        bot.handle(mention).await;
+        bot.handle(admitted(mention)).await;
     }
     let jobs = executor.jobs.lock().unwrap();
     assert!(jobs.iter().all(|job| job.continue_from.is_none()));
@@ -760,14 +760,14 @@ async fn a_stored_run_from_another_project_or_invalid_is_not_continued() {
     let mention = |ts: &str, text: &str| {
         filter(&envelope("e", ts, mention_event(text, ts)), &config).unwrap()
     };
-    bot.handle(mention("1.1", "task")).await;
+    bot.handle(admitted(mention("1.1", "task"))).await;
     assert_eq!(executor.jobs.lock().unwrap()[0].continue_from, None);
     // A planted flag-like reference is refused, not run.
     store.raw_execute(
         "UPDATE conversations SET reference = ?1 WHERE platform = 'slack'",
         "--flag",
     );
-    bot.handle(mention("1.2", "task")).await;
+    bot.handle(admitted(mention("1.2", "task"))).await;
     assert_eq!(executor.jobs.lock().unwrap().len(), 1);
     let last = api.posts.lock().unwrap().last().unwrap()["text"].clone();
     assert!(
@@ -777,7 +777,7 @@ async fn a_stored_run_from_another_project_or_invalid_is_not_continued() {
         "{last}"
     );
     // ... and `new` still resets it.
-    bot.handle(mention("1.3", "new task")).await;
+    bot.handle(admitted(mention("1.3", "new task"))).await;
     assert_eq!(executor.jobs.lock().unwrap()[1].continue_from, None);
 }
 
@@ -801,7 +801,7 @@ async fn a_status_that_cannot_be_deleted_shows_its_final_state_and_the_answer_st
     let bot = bot_with(api.clone(), Arc::new(FakeExecutor::default()));
     let config = slack_config(Some(TEAM), ConversationMode::Continue);
     let mention = filter(&envelope("e", "Ev1", mention_event("task", "1.1")), &config).unwrap();
-    bot.handle(mention).await;
+    bot.handle(admitted(mention)).await;
     let updates = api.updates.lock().unwrap().clone();
     let last = updates.last().expect("a final status edit");
     assert_eq!(last["ts"], json!("1700000000.000001"));
@@ -903,7 +903,10 @@ async fn the_queued_note_is_escaped_like_every_other_note() {
     let notes = &bot.platform;
     let mention = at("next", "1.1");
     notes.say_queued(&mention).await.unwrap();
-    notes.say(&mention, "a & <b> > c").await.unwrap();
+    notes
+        .say(&mention, &Escaped::note("a & <b> > c"))
+        .await
+        .unwrap();
     assert_eq!(texts(&api), [QUEUED_NOTE, "a &amp; &lt;b&gt; &gt; c"]);
 }
 
@@ -917,7 +920,7 @@ async fn a_second_message_is_told_it_is_queued_and_runs_after_the_first() {
     let bot = Arc::new(bot_with(api.clone(), executor.clone()));
     let first = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(at("first", "1.1")).await }
+        async move { bot.handle(admitted(at("first", "1.1"))).await }
     });
     executor.started.notified().await;
     // Saved while the run is still going: a restart now keeps it.
@@ -928,7 +931,7 @@ async fn a_second_message_is_told_it_is_queued_and_runs_after_the_first() {
 
     let second = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(at("second", "1.2")).await }
+        async move { bot.handle(admitted(at("second", "1.2"))).await }
     });
     until("the queued note", || {
         texts(&api).iter().any(|t| t == QUEUED_NOTE)
@@ -990,19 +993,19 @@ async fn messages_during_a_run_in_a_mention_free_channel_become_one_run() {
         let bot = Arc::new(free_bot(api.clone(), executor.clone()));
         let first = tokio::spawn({
             let bot = bot.clone();
-            async move { bot.handle(free("first", "1.1", thread)).await }
+            async move { bot.handle(admitted(free("first", "1.1", thread))).await }
         });
         executor.started.notified().await;
         let leader = tokio::spawn({
             let bot = bot.clone();
-            async move { bot.handle(free("one", "1.2", thread)).await }
+            async move { bot.handle(admitted(free("one", "1.2", thread))).await }
         });
         until("the queued note", || {
             texts(&api).iter().any(|t| t == QUEUED_NOTE)
         })
         .await;
-        bot.handle(free("two", "1.3", thread)).await;
-        bot.handle(free(&format!("<@{BOT}> three"), "1.4", thread))
+        bot.handle(admitted(free("two", "1.3", thread))).await;
+        bot.handle(admitted(free(&format!("<@{BOT}> three"), "1.4", thread)))
             .await;
         let updates = api.updates.lock().unwrap().clone();
         let counts: Vec<&str> = updates
@@ -1058,19 +1061,19 @@ async fn new_in_a_slack_batch_drops_what_came_before_with_one_notice() {
     let bot = Arc::new(free_bot(api.clone(), executor.clone()));
     let first = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(free("first", "1.1", None)).await }
+        async move { bot.handle(admitted(free("first", "1.1", None))).await }
     });
     executor.started.notified().await;
     let leader = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(free("old idea", "1.2", None)).await }
+        async move { bot.handle(admitted(free("old idea", "1.2", None))).await }
     });
     until("the queued note", || {
         texts(&api).iter().any(|t| t == QUEUED_NOTE)
     })
     .await;
-    bot.handle(free("new", "1.3", None)).await;
-    bot.handle(free("fresh task", "1.4", None)).await;
+    bot.handle(admitted(free("new", "1.3", None))).await;
+    bot.handle(admitted(free("fresh task", "1.4", None))).await;
     executor.release.notify_one();
     first.await.unwrap();
     leader.await.unwrap();
@@ -1098,23 +1101,23 @@ async fn a_full_batch_in_a_mention_free_channel_is_answered_with_the_full_queue_
     let bot = Arc::new(free_bot(api.clone(), executor.clone()));
     let first = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(free("first", "1.1", None)).await }
+        async move { bot.handle(admitted(free("first", "1.1", None))).await }
     });
     executor.started.notified().await;
     let leader = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(free("m0", "2.0", None)).await }
+        async move { bot.handle(admitted(free("m0", "2.0", None))).await }
     });
     until("the queued note", || {
         texts(&api).iter().any(|t| t == QUEUED_NOTE)
     })
     .await;
     for n in 1..conversation::MAX_WAITING {
-        bot.handle(free(&format!("m{n}"), &format!("2.{n}"), None))
+        bot.handle(admitted(free(&format!("m{n}"), &format!("2.{n}"), None)))
             .await;
     }
     let posts_before = texts(&api).len();
-    bot.handle(free("late", "3.0", None)).await;
+    bot.handle(admitted(free("late", "3.0", None))).await;
     let posts = api.posts.lock().unwrap().clone();
     assert_eq!(posts.len(), posts_before + 1);
     let told = posts.last().unwrap();
@@ -1145,12 +1148,12 @@ async fn a_queued_note_that_cannot_be_deleted_shows_that_its_run_started() {
     let bot = Arc::new(bot_with(api.clone(), executor.clone()));
     let first = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(at("first", "1.1")).await }
+        async move { bot.handle(admitted(at("first", "1.1"))).await }
     });
     executor.started.notified().await;
     let second = tokio::spawn({
         let bot = bot.clone();
-        async move { bot.handle(at("second", "1.2")).await }
+        async move { bot.handle(admitted(at("second", "1.2"))).await }
     });
     until("the queued note", || {
         texts(&api).iter().any(|t| t == QUEUED_NOTE)
@@ -1176,8 +1179,9 @@ async fn new_says_a_new_conversation_started_only_when_context_was_dropped() {
     let api = FakeApi::new(SOCKET_URL);
     let executor = Arc::new(GateExecutor::default());
     let bot = bot_with(api.clone(), executor.clone());
-    bot.handle(at("first", "1.1")).await;
-    bot.handle(at("New tests fail in CI", "1.2")).await;
+    bot.handle(admitted(at("first", "1.1"))).await;
+    bot.handle(admitted(at("New tests fail in CI", "1.2")))
+        .await;
     let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(jobs[1].continue_from, None);
     assert!(jobs[1].prompt.starts_with("Template: tests fail in CI\n"));
@@ -1189,7 +1193,7 @@ async fn new_says_a_new_conversation_started_only_when_context_was_dropped() {
     );
     // Nothing stored: nothing dropped, nothing said.
     bot.store.clear_conversation("slack", CHANNEL).unwrap();
-    bot.handle(at("new start", "1.3")).await;
+    bot.handle(admitted(at("new start", "1.3"))).await;
     let answer = texts(&api).last().unwrap().clone();
     assert!(!answer.contains(NEW_CONVERSATION_NOTE), "{answer}");
 }
@@ -1199,7 +1203,7 @@ async fn a_store_that_cannot_write_does_not_stop_runs_or_reset() {
     let api = FakeApi::new(SOCKET_URL);
     let executor = Arc::new(GateExecutor::default());
     let bot = bot_with(api.clone(), executor.clone());
-    bot.handle(at("first", "1.1")).await;
+    bot.handle(admitted(at("first", "1.1"))).await;
     assert_eq!(stored_reference(&bot).as_deref(), Some("ref-1"));
     bot.store.raw_batch(
         "CREATE TRIGGER no_insert BEFORE INSERT ON conversations BEGIN SELECT RAISE(ABORT, 'disk full'); END;
@@ -1208,7 +1212,7 @@ async fn a_store_that_cannot_write_does_not_stop_runs_or_reset() {
     );
 
     // The same run continues: nothing to write, no warning.
-    bot.handle(at("second", "1.2")).await;
+    bot.handle(admitted(at("second", "1.2"))).await;
     assert_eq!(
         executor.jobs.lock().unwrap()[1].continue_from.as_deref(),
         Some("ref-1")
@@ -1218,10 +1222,10 @@ async fn a_store_that_cannot_write_does_not_stop_runs_or_reset() {
     assert!(!answer.contains(NOT_SAVED_NOTE), "{answer}");
 
     // `new` alone: the row stays, but this process forgets it.
-    bot.handle(at("new", "1.3")).await;
+    bot.handle(admitted(at("new", "1.3"))).await;
     assert_eq!(texts(&api).last().unwrap(), FORGOTTEN_NOT_SAVED);
     assert_eq!(stored_reference(&bot).as_deref(), Some("ref-1"));
-    bot.handle(at("third", "1.4")).await;
+    bot.handle(admitted(at("third", "1.4"))).await;
     assert_eq!(executor.jobs.lock().unwrap()[2].continue_from, None);
     let answer = texts(&api).last().unwrap().clone();
     println!("answer when the store cannot save: {answer}");
@@ -1232,7 +1236,7 @@ async fn a_store_that_cannot_write_does_not_stop_runs_or_reset() {
     );
 
     // `new <task>` with a failing delete still starts fresh, and says so.
-    bot.handle(at("new fourth", "1.5")).await;
+    bot.handle(admitted(at("new fourth", "1.5"))).await;
     assert_eq!(executor.jobs.lock().unwrap()[3].continue_from, None);
     let answer = texts(&api).last().unwrap().clone();
     assert!(
@@ -1244,7 +1248,7 @@ async fn a_store_that_cannot_write_does_not_stop_runs_or_reset() {
     // The disk has room again: a reset that is saved drops the marker.
     bot.store
         .raw_batch("DROP TRIGGER no_insert; DROP TRIGGER no_update; DROP TRIGGER no_delete;");
-    bot.handle(at("new", "1.6")).await;
+    bot.handle(admitted(at("new", "1.6"))).await;
     assert_eq!(stored_reference(&bot), None);
     assert!(!bot.locks().is_forgotten(PLATFORM, CHANNEL));
 }
