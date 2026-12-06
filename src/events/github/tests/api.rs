@@ -71,17 +71,15 @@ async fn probe_gh_child_env() {
 
 #[test]
 fn gh_child_process_does_not_see_the_discord_token() {
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "github::tests::probe_gh_child_env",
-            "--ignored",
-            "--quiet",
-        ])
-        .env(executor::DISCORD_TOKEN_VAR, "secret-token")
-        .status()
-        .unwrap();
-    assert!(status.success(), "DISCORD_TOKEN leaked to gh child process");
+    let probe = crate::test_support::probe::run(
+        "events::github::tests::api::probe_gh_child_env",
+        &[(executor::DISCORD_TOKEN_VAR, "secret-token")],
+    );
+    assert!(
+        probe.passed,
+        "DISCORD_TOKEN leaked to gh child process\n{}\n{}",
+        probe.stdout, probe.stderr
+    );
 }
 
 #[test]

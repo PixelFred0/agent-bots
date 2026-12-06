@@ -90,17 +90,17 @@ mod env_tests {
 
     #[test]
     fn child_processes_do_not_see_any_bot_token() {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.args([
-            "--exact",
-            "core::secrets::env_tests::probe_child_env",
-            "--ignored",
-            "--quiet",
-        ]);
-        for var in SECRET_ENV_VARS.iter().chain(COOKOUT_TEST_VARS) {
-            command.env(var, "secret-token");
-        }
-        let status = command.status().unwrap();
-        assert!(status.success(), "a token leaked to a child process");
+        let env: Vec<(&str, &str)> = SECRET_ENV_VARS
+            .iter()
+            .chain(COOKOUT_TEST_VARS)
+            .map(|var| (*var, "secret-token"))
+            .collect();
+        let probe =
+            crate::test_support::probe::run("core::secrets::env_tests::probe_child_env", &env);
+        assert!(
+            probe.passed,
+            "a token leaked to a child process\n{}\n{}",
+            probe.stdout, probe.stderr
+        );
     }
 }

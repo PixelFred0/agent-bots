@@ -112,6 +112,35 @@ impl GhClient for FakeGh {
     }
 }
 
+/// `gh` that must not be asked for the default branch: for a tick that
+/// should use the branch an earlier tick cached. A fetch panics, because
+/// the watch loop would only log the error a fake could return.
+struct CachedDefaultBranch(FakeGh);
+
+#[async_trait]
+impl GhClient for CachedDefaultBranch {
+    async fn default_branch(&self, repo: &str) -> anyhow::Result<String> {
+        panic!("the default branch of {repo} was fetched again instead of read from the cache")
+    }
+
+    async fn list_failed_runs(&self, repo: &str, branch: &str) -> anyhow::Result<Vec<WorkflowRun>> {
+        self.0.list_failed_runs(repo, branch).await
+    }
+
+    async fn failed_run_log(
+        &self,
+        repo: &str,
+        run_id: u64,
+        attempt: u32,
+    ) -> anyhow::Result<String> {
+        self.0.failed_run_log(repo, run_id, attempt).await
+    }
+
+    async fn list_open_issues(&self, repo: &str) -> anyhow::Result<Vec<Issue>> {
+        self.0.list_open_issues(repo).await
+    }
+}
+
 struct RecordingExecutor {
     reply: String,
     reference: Option<String>,
@@ -168,7 +197,7 @@ fn runner(executor: Arc<dyn Executor>) -> ProactiveRunner {
 }
 
 /// A source asking `gh` for nothing but `watch`.
-fn source(gh: FakeGh, watch: &GithubWatch) -> GithubSource {
+fn source(gh: impl GhClient + 'static, watch: &GithubWatch) -> GithubSource {
     GithubSource::with_client(Box::new(gh), vec![watch.clone()])
 }
 
@@ -196,7 +225,7 @@ async fn watcher(
 /// `executor` running the jobs.
 async fn tick(
     watcher: &mut Watcher<GithubSource>,
-    gh: FakeGh,
+    gh: impl GhClient + 'static,
     executor: Arc<dyn Executor>,
     poster: &dyn Poster,
     now: DateTime<Utc>,

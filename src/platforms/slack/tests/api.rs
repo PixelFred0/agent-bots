@@ -43,6 +43,19 @@ pub(in crate::platforms::slack) struct FakeApi {
     /// Reject the post attempt with this index (0-based) with a 429.
     pub(in crate::platforms::slack) limit_attempt: Mutex<Option<(usize, Duration)>>,
     pub(in crate::platforms::slack) fail_delete: std::sync::atomic::AtomicBool,
+    /// Every accepted post, edit and delete, in order, with tokio's time.
+    pub(in crate::platforms::slack) log: Mutex<Vec<(tokio::time::Instant, Call)>>,
+}
+
+/// A Web API request the fake accepted.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::platforms::slack) enum Call {
+    /// A post's text.
+    Post(String),
+    /// An edit's text.
+    Update(String),
+    /// A delete's ts.
+    Delete(String),
 }
 
 /// Time that moves only when someone sleeps.
@@ -69,6 +82,17 @@ impl FakeApi {
         *api.url.lock().unwrap() = url.into();
         Arc::new(api)
     }
+
+    fn record(&self, call: Call) {
+        self.log
+            .lock()
+            .unwrap()
+            .push((tokio::time::Instant::now(), call));
+    }
+}
+
+fn text_of(body: &Value) -> String {
+    body["text"].as_str().unwrap_or_default().to_string()
 }
 
 #[async_trait]
@@ -102,11 +126,13 @@ impl SlackApi for FakeApi {
             }
             .into());
         }
+        self.record(Call::Post(text_of(&body)));
         let mut posts = self.posts.lock().unwrap();
         posts.push(body);
         Ok(format!("1700000000.{:06}", posts.len()))
     }
     async fn update(&self, body: Value) -> anyhow::Result<()> {
+        self.record(Call::Update(text_of(&body)));
         self.updates.lock().unwrap().push(body);
         Ok(())
     }
@@ -114,6 +140,7 @@ impl SlackApi for FakeApi {
         if self.fail_delete.load(Ordering::SeqCst) {
             anyhow::bail!("chat.delete failed: cant_delete_message");
         }
+        self.record(Call::Delete(ts.into()));
         self.deletes.lock().unwrap().push(ts.into());
         Ok(())
     }

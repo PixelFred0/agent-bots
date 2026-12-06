@@ -255,6 +255,23 @@ async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
     .await;
     assert_eq!(watcher.watch().default_branch.as_deref(), Some("main"));
 
+    // A later tick lists runs on the cached branch without fetching it
+    // again, and does not report the same run twice.
+    tick(
+        &mut watcher,
+        CachedDefaultBranch(FakeGh {
+            default_branch: REPO_VIEW_FIXTURE,
+            runs_json: RUN_LIST_FIXTURE,
+            issues_json: "[]",
+            failed_log: "",
+        }),
+        executor.clone(),
+        &poster,
+        utc("2026-12-01T00:32:00Z"),
+    )
+    .await;
+    assert_eq!(watcher.watch().default_branch.as_deref(), Some("main"));
+
     let posted = poster.messages.into_inner().unwrap();
     let messages: Vec<String> = posted.iter().map(|msg| msg.discord.clone()).collect();
     let slack_messages: Vec<Vec<String>> = posted.iter().map(|msg| msg.slack.clone()).collect();
