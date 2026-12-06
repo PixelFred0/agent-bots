@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::ExecutorKind;
-use crate::executor::{Executor, Job, ProgressSender, RunOutput};
+use crate::config::{Config, ExecutorKind};
+use crate::conversation::{Batches, ConversationLocks};
+use crate::executor::{Executor, Executors, Job, ProgressSender, RunOutput};
 use crate::platforms::cookout::board::Board;
+use crate::store::Store;
 use crate::test_support::fake_board::{FakeBoard, Reply, Seen, refused};
 
 pub(in crate::platforms::cookout) const AGENT: &str = "owner/shop";
@@ -62,7 +64,7 @@ pub(in crate::platforms::cookout) fn item(reasons: &[&str], message: Value) -> V
     })
 }
 
-fn parse(item: Value) -> InboxItem {
+pub(in crate::platforms::cookout) fn parse(item: Value) -> InboxItem {
     serde_json::from_value(item).unwrap()
 }
 
@@ -192,39 +194,57 @@ pub(in crate::platforms::cookout) struct Fixture {
     pub(in crate::platforms::cookout) executor: Arc<FakeExecutor>,
     pub(in crate::platforms::cookout) store: Arc<Store>,
     pub(in crate::platforms::cookout) bot: Arc<AgentBot>,
+    /// What the fake board holds, to change while a test runs.
+    pub(in crate::platforms::cookout) state: Arc<Mutex<State>>,
 }
 
 pub(in crate::platforms::cookout) async fn fixture(
     state: State,
     executor: FakeExecutor,
 ) -> Fixture {
-    let (board, _) = start_board(state).await;
+    let (board, state) = start_board(state).await;
     let executor = Arc::new(executor);
     let executors: Executors =
         HashMap::from([(ExecutorKind::T3, executor.clone() as Arc<dyn Executor>)]);
     let store = Arc::new(Store::open_in_memory().unwrap());
-    let config = config();
-    let cookout = config.cookout.clone().unwrap();
-    let bot = Arc::new(AgentBot {
-        config,
-        agent: cookout.agents[0].clone(),
-        allowed: Arc::new(cookout.allowed_humans),
-        client: board.client(),
-        executors: Arc::new(executors),
-        store: store.clone(),
-        batches: Batches::new(Arc::new(ConversationLocks::default())),
-        ledger: Mutex::new(Ledger::default()),
-    });
+    let bot = bot_on(board.client(), executors, store.clone());
     Fixture {
         board,
         executor,
         store,
         bot,
+        state,
     }
 }
 
+/// The test agent's bot as the source builds it, posting with `client`.
+pub(in crate::platforms::cookout) fn bot_on(
+    client: Client,
+    executors: Executors,
+    store: Arc<Store>,
+) -> Arc<AgentBot> {
+    let config = config();
+    let cookout = config.cookout.clone().unwrap();
+    Arc::new(AgentBot {
+        config,
+        executors: Arc::new(executors),
+        store,
+        batches: Batches::new(Arc::new(ConversationLocks::default())),
+        platform: Cookout {
+            agent: cookout.agents[0].clone(),
+            allowed: Arc::new(cookout.allowed_humans),
+            client,
+            ledger: Mutex::new(Ledger::default()),
+        },
+    })
+}
+
 impl Fixture {
-    fn requests(&self, method: &str, path: &str) -> Vec<(usize, Value)> {
+    pub(in crate::platforms::cookout) fn requests(
+        &self,
+        method: &str,
+        path: &str,
+    ) -> Vec<(usize, Value)> {
         self.board
             .seen()
             .into_iter()

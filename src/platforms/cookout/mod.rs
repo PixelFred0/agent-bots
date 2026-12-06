@@ -14,10 +14,11 @@
 //! no queued note and no live status message.
 //!
 //! `api` speaks the board's HTTP API and `connection` its event stream;
-//! `handler` turns a mention of a configured agent into a run and posts the
-//! answer as a reply; `board` holds each agent's client, shared with
-//! proactive posts (schedules and watches whose destination is the board);
-//! `text` writes for the board and `render` writes the footer.
+//! `handler` hands a mention of a configured agent to the shared answer flow
+//! (`core::conversation`), and is cookout's side of it (`ChatPlatform`);
+//! `board` holds each agent's client, shared with proactive posts (schedules
+//! and watches whose destination is the board); `text` writes for the board
+//! and `render` writes the footer.
 
 pub mod api;
 pub mod board;
@@ -43,7 +44,7 @@ use crate::store::Store;
 use api::{Client, Error as ClientError, IdentityKind};
 use board::Board;
 use connection::StreamConfig;
-use handler::{AgentBot, Ledger};
+use handler::{AgentBot, Cookout, Ledger};
 
 pub(crate) use render::render_footer;
 /// Each agent's key, in `[[cookout.agent]]` order, from the variables their
@@ -113,13 +114,15 @@ impl CookoutSource {
             check_identity(&client, &agent.name).await?;
             bots.push(Arc::new(AgentBot {
                 config: self.config.clone(),
-                agent: agent.clone(),
-                allowed: allowed.clone(),
-                client,
                 executors: self.executors.clone(),
                 store: self.store.clone(),
                 batches: Batches::new(self.locks.clone()),
-                ledger: Mutex::new(Ledger::default()),
+                platform: Cookout {
+                    agent: agent.clone(),
+                    allowed: allowed.clone(),
+                    client,
+                    ledger: Mutex::new(Ledger::default()),
+                },
             }));
         }
         Ok(bots)

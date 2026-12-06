@@ -1,9 +1,10 @@
 //! One agent on the board: [`AgentBot`] holds its event stream, takes on
-//! each mention once ([`Ledger`]), runs it and posts the answer.
+//! each mention once ([`Ledger`]) and answers it through the shared flow,
+//! with [`Cookout`] as the platform.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::watch;
@@ -12,13 +13,12 @@ use super::api::{Client, InboxItem, MAX_TEXT_CHARS, MessageId};
 use super::board::{self, conversation_key};
 use super::connection::{StopReason, StreamConfig, StreamEvent};
 use super::render::render_footer;
-use crate::config::{Config, ConversationMode, CookoutAgent};
+use crate::config::{CookoutAgent, ExecutorKind};
 use crate::conversation::{
-    self, Batches, ConversationLocks, Decision, Platform, StatusNotes, Turn, TurnItem, TurnNotes,
-    TurnPolicy, decide_message, is_reset_for, project_name,
+    self, ChatPlatform, Conversations, FooterView, Platform, StatusView, TurnItem, TurnNotes,
+    TurnPolicy,
 };
-use crate::executor::{Executors, Progress};
-use crate::store::{Conversation, Store, valid_reference};
+use crate::executor::Job;
 
 const PLATFORM: Platform = Platform::Cookout;
 
@@ -110,32 +110,30 @@ pub(super) struct At {
     message: MessageId,
 }
 
-/// One agent on the board: its stream, its mentions and their runs.
-pub(super) struct AgentBot {
-    pub(super) config: Arc<Config>,
+/// One agent on the board: how its mentions are answered ([`Cookout`]), and
+/// the conversations they continue. Its stream runs in [`AgentBot::watch`].
+pub(super) type AgentBot = Conversations<Cookout>;
+
+/// cookout's side of a conversation, for one agent: its client, who may
+/// start a run, and which mentions it has taken on. Nothing is said while a
+/// mention waits and there is no status message (the board cannot edit a
+/// message); a note and the answer are plain replies in the mention's
+/// thread, acknowledged once posted.
+pub(super) struct Cookout {
     pub(super) agent: CookoutAgent,
     pub(super) allowed: Arc<Vec<String>>,
     pub(super) client: Client,
-    pub(super) executors: Arc<Executors>,
-    pub(super) store: Arc<Store>,
-    /// Never filled: cookout runs are unbatched. Holds the conversation
-    /// locks, shared with the other adapters and the follow-up source.
-    pub(super) batches: Batches<TurnItem<At>, ()>,
     pub(super) ledger: Mutex<Ledger>,
 }
 
-/// cookout's side of [`conversation::take_turn`]: a note is a plain reply,
-/// and nothing is said while a mention waits (it cannot be edited later).
-struct CookoutNotes<'a>(&'a AgentBot);
-
 #[async_trait]
-impl TurnNotes for CookoutNotes<'_> {
+impl TurnNotes for Cookout {
     const PLATFORM: Platform = PLATFORM;
     type Message = At;
     type Note = ();
 
     async fn say(&self, at: &At, text: &str) -> Option<()> {
-        self.0.reply(at, &[text.to_string()]).await.then_some(())
+        self.reply(at, &[hint(text)]).await.then_some(())
     }
 
     async fn say_queued(&self, _at: &At) -> Option<()> {
@@ -147,8 +145,73 @@ impl TurnNotes for CookoutNotes<'_> {
     async fn remove(&self, _at: &At, _note: &()) {}
 }
 
+#[async_trait]
+impl ChatPlatform for Cookout {
+    type Route = CookoutAgent;
+
+    /// Never used: no status is posted, so none is edited.
+    const STATUS_EDIT_EVERY: Duration = Duration::from_secs(60);
+
+    fn log_run(&self, at: &At, executor: ExecutorKind, job: &Job) {
+        eprintln!(
+            "cookout {}: mention {} in thread {}: running {executor} in {}{}",
+            self.agent.name,
+            at.message,
+            at.thread,
+            job.project.display(),
+            if job.continue_from.is_some() {
+                " (continuing)"
+            } else {
+                ""
+            }
+        );
+    }
+
+    fn status(&self, _view: &StatusView<'_>) -> String {
+        String::new()
+    }
+
+    async fn post_status(&self, _at: &At, _status: &str) -> Option<()> {
+        None
+    }
+
+    async fn edit_status(&self, _at: &At, _note: &(), _status: &str) {}
+
+    async fn delete_status(&self, _at: &At, _note: &()) -> bool {
+        true
+    }
+
+    /// The footer names the project; the board defuses mentions when the
+    /// parts are posted.
+    fn answer_parts(&self, answer: &str, footer: &FooterView<'_>) -> Vec<String> {
+        let footer = render_footer(
+            footer.executor,
+            footer.project,
+            footer.elapsed,
+            footer.progress,
+        ) + &footer.notes.suffix();
+        crate::core::text::split_with_footer(answer, &footer, MAX_TEXT_CHARS)
+    }
+
+    async fn post_answer(&self, at: &At, parts: Vec<String>) {
+        self.reply(at, &parts).await;
+    }
+
+    fn run_failed(&self, err: &anyhow::Error, continuing: bool) -> String {
+        eprintln!("cookout {}: run failed: {err:#}", self.agent.name);
+        format!(
+            "The run failed: {err}{}",
+            if continuing {
+                ". Mention me with `new <task>` to start a fresh run."
+            } else {
+                ""
+            }
+        )
+    }
+}
+
 /// Why a mention starts nothing, for the log line.
-fn refusal_for(bot: &AgentBot, item: &InboxItem) -> Option<&'static str> {
+fn refusal_for(bot: &Cookout, item: &InboxItem) -> Option<&'static str> {
     let author = &item.message.author;
     if author.name == bot.agent.name {
         Some("the agent itself")
@@ -192,14 +255,8 @@ fn hint(text: &str) -> String {
 }
 
 impl AgentBot {
-    /// The conversation locks, shared with the other adapters and the
-    /// follow-up source.
-    fn locks(&self) -> &Arc<ConversationLocks> {
-        self.batches.locks()
-    }
-
     fn name(&self) -> &str {
-        &self.agent.name
+        &self.platform.agent.name
     }
 
     /// Follows the event stream until it stops for good or shutdown.
@@ -208,7 +265,7 @@ impl AgentBot {
         mut shutdown: watch::Receiver<bool>,
         config: StreamConfig,
     ) {
-        let mut stream = self.client.events_with(config);
+        let mut stream = self.platform.client.events_with(config);
         loop {
             let event = tokio::select! {
                 event = stream.next() => Some(event),
@@ -242,7 +299,7 @@ impl AgentBot {
 
     /// Reads the inbox, for what arrived while no stream was open.
     async fn read_inbox(self: &Arc<Self>) {
-        match self.client.inbox().await {
+        match self.platform.client.inbox().await {
             Ok(inbox) => {
                 for item in inbox.items {
                     self.handle_item(item);
@@ -263,23 +320,49 @@ impl AgentBot {
         }
         let id = item.message.id;
         let thread = item.message.thread_id();
-        if !self.ledger.lock().unwrap().claim(thread, id) {
+        if !self.platform.ledger.lock().unwrap().claim(thread, id) {
             return;
         }
         let bot = self.clone();
         tokio::spawn(async move {
-            if let Some(who) = refusal_for(&bot, &item) {
+            if let Some(who) = refusal_for(&bot.platform, &item) {
                 eprintln!(
                     "cookout {}: mention {id} from {who} starts nothing",
                     bot.name()
                 );
-                bot.finish(thread, id).await;
+                bot.platform.finish(thread, id).await;
                 return;
             }
-            bot.answer(item).await;
+            bot.answer_mention(item).await;
         });
     }
 
+    /// Runs a mention from an allowed human and replies with the answer
+    /// (see [`Conversations::answer`]). Each mention queues on its own.
+    async fn answer_mention(&self, item: InboxItem) {
+        let at = At {
+            channel: item.message.channel.clone(),
+            thread: item.message.thread_id(),
+            message: item.message.id,
+        };
+        let agent = &self.platform.agent;
+        // Two agents may answer in one thread: each has its own conversation.
+        let key = conversation_key(&agent.name, at.thread);
+        let task = strip_mention(&item.message.text, &agent.name);
+        let item = TurnItem {
+            msg: at,
+            task,
+            mentions_bot: true,
+        };
+        let policy = TurnPolicy {
+            batching: false,
+            when_full: Some(conversation::QUEUE_FULL_NOTE),
+        };
+        self.answer(&key, item, agent, policy).await;
+    }
+}
+
+impl Cookout {
     /// Marks the mention answered and acknowledges what no unfinished
     /// mention of the thread holds back.
     async fn finish(&self, thread: MessageId, id: MessageId) {
@@ -289,15 +372,18 @@ impl AgentBot {
                 Ok(_) => self.ledger.lock().unwrap().acked(id),
                 // Still unread on the board, and still claimed here.
                 Err(err) => {
-                    eprintln!("cookout {}: could not acknowledge {id}: {err}", self.name())
+                    eprintln!(
+                        "cookout {}: could not acknowledge {id}: {err}",
+                        self.agent.name
+                    )
                 }
             }
         }
     }
 
-    /// Posts `parts` as replies in the mention's thread, then acknowledges the
-    /// mention once no earlier one of the thread is unfinished. Returns whether every part was posted; the mention stays
-    /// unread otherwise.
+    /// Posts `parts` as replies in the mention's thread, then acknowledges
+    /// the mention once no earlier one of the thread is unfinished. Returns
+    /// whether every part was posted; the mention stays unread otherwise.
     async fn reply(&self, at: &At, parts: &[String]) -> bool {
         let mut seen = (at.message != at.thread).then_some(at.message);
         for (i, part) in parts.iter().enumerate() {
@@ -306,7 +392,7 @@ impl AgentBot {
             {
                 eprintln!(
                     "cookout {}: part {} of {} of the reply to {} was not posted: {err}",
-                    self.name(),
+                    self.agent.name,
                     i + 1,
                     parts.len(),
                     at.message
@@ -316,241 +402,6 @@ impl AgentBot {
         }
         self.finish(at.thread, at.message).await;
         true
-    }
-
-    async fn store_call<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Store) -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || f(&store)).await?
-    }
-
-    /// Saves the conversation's run; returns whether it was saved.
-    async fn remember(&self, key: &str, run: Conversation) -> bool {
-        if !self.store.is_open() {
-            return true;
-        }
-        let (id, project) = (key.to_string(), self.agent.project.clone());
-        match self
-            .store_call(move |store| {
-                store.set_conversation(PLATFORM.store_name(), &id, &run, &project)
-            })
-            .await
-        {
-            Ok(()) => {
-                self.locks().saved(PLATFORM, key);
-                true
-            }
-            Err(err) => {
-                eprintln!("cookout: could not save conversation {key}: {err:#}");
-                false
-            }
-        }
-    }
-
-    /// Forgets the conversation's run: `Ok(true)` when one was stored.
-    async fn clear(&self, key: &str) -> anyhow::Result<bool> {
-        if !self.store.is_open() {
-            self.locks().forget(PLATFORM, key);
-            return Ok(false);
-        }
-        let id = key.to_string();
-        let result = self
-            .store_call(move |store| store.clear_conversation(PLATFORM.store_name(), &id))
-            .await;
-        match &result {
-            Ok(_) => self.locks().saved(PLATFORM, key),
-            Err(err) => {
-                eprintln!("cookout: could not reset conversation {key}: {err:#}");
-                self.locks().forget(PLATFORM, key);
-            }
-        }
-        result
-    }
-
-    /// Runs a mention from an allowed human and replies with the answer.
-    async fn answer(&self, item: InboxItem) {
-        let at = At {
-            channel: item.message.channel.clone(),
-            thread: item.message.thread_id(),
-            message: item.message.id,
-        };
-        // Two agents may answer in one thread: each has its own conversation.
-        let key = conversation_key(&self.agent.name, at.thread);
-        let task = strip_mention(&item.message.text, &self.agent.name);
-        let item = TurnItem {
-            msg: at.clone(),
-            task,
-            mentions_bot: true,
-        };
-        let Some(Turn {
-            guard: _guard,
-            msg: at,
-            task,
-            mentions_bot,
-            ..
-        }) = conversation::take_turn(
-            &self.batches,
-            &CookoutNotes(self),
-            &key,
-            item,
-            TurnPolicy {
-                batching: false,
-                when_full: Some(conversation::QUEUE_FULL_NOTE),
-            },
-        )
-        .await
-        else {
-            // The queue was full and the reply says so.
-            return;
-        };
-        let route = &self.agent;
-
-        let memory_off = !self.store.is_open();
-        let stored = if is_reset_for(&task, mentions_bot)
-            || memory_off
-            || route.conversation == ConversationMode::Fresh
-            || self.locks().is_forgotten(PLATFORM, &key)
-        {
-            Ok(None)
-        } else {
-            let (id, project) = (key.clone(), route.project.clone());
-            self.store_call(move |store| store.conversation(PLATFORM.store_name(), &id, &project))
-                .await
-        };
-        let stored = match stored {
-            Ok(stored) => stored,
-            Err(err) => {
-                let text = format!("Cannot read conversation: {err}. Send @bot new <task>.");
-                self.reply(&at, &[hint(&text)]).await;
-                return;
-            }
-        };
-        let (task, continuation, reset) =
-            match decide_message(route, &task, mentions_bot, None, stored.as_ref()) {
-                Decision::Run {
-                    task,
-                    continuation,
-                    reset,
-                } => (task, continuation, reset),
-                Decision::Reset => {
-                    let text = match self.clear(&key).await {
-                        Ok(_) => {
-                            "Conversation forgotten. Mention me with a task to start a new run."
-                        }
-                        Err(_) => conversation::FORGOTTEN_NOT_SAVED,
-                    };
-                    self.reply(&at, &[text.to_string()]).await;
-                    return;
-                }
-                Decision::Refuse(reason) => {
-                    self.reply(&at, &[hint(reason)]).await;
-                    return;
-                }
-            };
-        let mut notes = StatusNotes {
-            memory_off,
-            ..StatusNotes::default()
-        };
-        if reset {
-            match self.clear(&key).await {
-                Ok(existed) => notes.new_conversation = existed,
-                Err(_) => {
-                    notes.new_conversation = true;
-                    notes.not_saved = true;
-                }
-            }
-        }
-        let kind = route.executor;
-        let Some(executor) = self.executors.get(&kind).cloned() else {
-            self.reply(&at, &[format!("No `{kind}` executor is available.")])
-                .await;
-            return;
-        };
-        let mut saved = stored
-            .filter(|stored| continuation.as_ref() == Some(stored))
-            .map(|stored| stored.reference);
-        let job = conversation::job_for(&self.config, route, &task, continuation, PLATFORM);
-        eprintln!(
-            "cookout {}: mention {} in thread {}: running {kind} in {}{}",
-            self.name(),
-            at.message,
-            at.thread,
-            job.project.display(),
-            if job.continue_from.is_some() {
-                " (continuing)"
-            } else {
-                ""
-            }
-        );
-
-        let started = Instant::now();
-        let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
-        let run = executor.run(&job, &progress_tx);
-        tokio::pin!(run);
-        let result = loop {
-            tokio::select! {
-                result = &mut run => break result,
-                Ok(()) = progress_rx.changed() => {
-                    // Saved as soon as the executor knows it, so a restart
-                    // during the run does not lose the conversation.
-                    let reference = progress_rx.borrow().reference.clone();
-                    if let Some(reference) = reference.filter(|r| valid_reference(r))
-                        && saved.as_deref() != Some(reference.as_str())
-                    {
-                        let run = Conversation { executor: kind, reference: reference.clone() };
-                        if self.remember(&key, run).await {
-                            saved = Some(reference);
-                        } else {
-                            notes.not_saved = true;
-                        }
-                    }
-                }
-            }
-        };
-        let progress = progress_rx.borrow().clone();
-        let elapsed = started.elapsed();
-
-        let answer = match result {
-            Ok(out) => {
-                let reference = out
-                    .reference
-                    .filter(|r| valid_reference(r))
-                    .or(job.continue_from.clone());
-                if let Some(new) = reference
-                    && saved.as_deref() != Some(new.as_str())
-                {
-                    let run = Conversation {
-                        executor: kind,
-                        reference: new,
-                    };
-                    if !self.remember(&key, run).await {
-                        notes.not_saved = true;
-                    }
-                }
-                if out.reply.trim().is_empty() {
-                    "(the agent gave no answer)".to_string()
-                } else {
-                    out.reply
-                }
-            }
-            Err(err) => {
-                eprintln!("cookout {}: run failed: {err:#}", self.name());
-                format!(
-                    "The run failed: {err}{}",
-                    if job.continue_from.is_some() {
-                        ". Mention me with `new <task>` to start a fresh run."
-                    } else {
-                        ""
-                    }
-                )
-            }
-        };
-        let footer =
-            render_footer(kind, &project_name(&job.project), elapsed, &progress) + &notes.suffix();
-        let parts = crate::core::text::split_with_footer(&answer, &footer, MAX_TEXT_CHARS);
-        self.reply(&at, &parts).await;
     }
 }
 
@@ -571,3 +422,8 @@ fn describe(reason: &StopReason) -> String {
 #[cfg(test)]
 #[path = "tests/handler.rs"]
 pub(super) mod tests;
+
+/// cookout's answer flow end to end through the fake board.
+#[cfg(test)]
+#[path = "tests/answer.rs"]
+mod answer_tests;

@@ -10,8 +10,8 @@ use super::{Route, StatusNotes, TurnNotes};
 use crate::config::ExecutorKind;
 use crate::executor::{Job, Progress};
 
-/// One chat platform's side of a conversation (Slack; cookout and Discord
-/// follow).
+/// One chat platform's side of a conversation (Slack and cookout; Discord
+/// follows).
 ///
 /// The notes part ([`TurnNotes`]: say, update and remove a note, all
 /// bot-written text the platform escapes) is what [`super::take_turn`]
@@ -59,6 +59,21 @@ pub trait ChatPlatform: TurnNotes + Send + Sync + 'static {
 
     /// Posts the parts from [`Self::answer_parts`] in order.
     async fn post_answer(&self, at: &Self::Message, parts: Vec<String>);
+
+    /// Logs that a run failed and returns what the user is told, before
+    /// [`Self::answer_parts`] writes it. `continuing`: the run continued a
+    /// stored one, so the text says how to start fresh.
+    fn run_failed(&self, err: &anyhow::Error, continuing: bool) -> String {
+        eprintln!("{}: run failed: {err:#}", Self::PLATFORM.store_name());
+        format!(
+            "The run failed: {err}{}",
+            if continuing {
+                ". Send @bot new <task> to start a fresh run."
+            } else {
+                ""
+            }
+        )
+    }
 }
 
 /// What the status message shows.
@@ -75,6 +90,8 @@ pub struct StatusView<'a> {
 /// What the answer's footer shows.
 pub struct FooterView<'a> {
     pub executor: ExecutorKind,
+    /// The project's folder name.
+    pub project: &'a str,
     pub elapsed: Duration,
     pub progress: &'a Progress,
     pub notes: StatusNotes,

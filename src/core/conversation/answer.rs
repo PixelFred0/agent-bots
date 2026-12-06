@@ -9,13 +9,13 @@ use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
 
 use super::{
-    Batches, ChatPlatform, ConversationLocks, Decision, FORGOTTEN_NOT_SAVED, FooterView, Route,
-    StatusNotes, StatusView, Turn, TurnItem, TurnPolicy, decide_message, is_reset_for, job_for,
-    project_name, take_turn,
+    Batches, ChatPlatform, ConversationLocks, Decision, FORGOTTEN_NOT_SAVED, FooterView, Platform,
+    Route, StatusNotes, StatusView, Turn, TurnItem, TurnPolicy, decide_message, is_reset_for,
+    job_for, project_name, take_turn,
 };
 use crate::config::{Config, ConversationMode};
 use crate::executor::{Executors, Progress};
-use crate::followup;
+use crate::followup::{self, FollowUpsConfig};
 use crate::store::{Conversation, Store, valid_reference};
 
 /// The conversations on one chat platform: what every platform's answer
@@ -29,6 +29,24 @@ pub struct Conversations<P: ChatPlatform> {
     /// source).
     pub batches: Batches<TurnItem<P::Message>, P::Note>,
     pub platform: P,
+}
+
+/// Strips a follow-up directive from the answer's last line and stores it
+/// (see [`followup::after_answer_on`]), on the blocking pool. Not generic:
+/// every platform shares one copy of the task, also one that never takes
+/// this path (cookout).
+async fn follow_up_after_answer(
+    store: Arc<Store>,
+    platform: Platform,
+    settings: FollowUpsConfig,
+    origin: followup::Origin,
+    reply: String,
+) -> anyhow::Result<followup::Handled> {
+    let now = chrono::Utc::now().timestamp();
+    Ok(tokio::task::spawn_blocking(move || {
+        followup::after_answer_on(platform, &settings, &store, &origin, &reply, now)
+    })
+    .await?)
 }
 
 impl<P: ChatPlatform> Conversations<P> {
@@ -171,7 +189,8 @@ impl<P: ChatPlatform> Conversations<P> {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                // Without a status message there is nothing to edit.
+                _ = tick.tick(), if status.is_some() => {
                     let text = status_text(&progress_rx.borrow(), None);
                     if text != shown && let Some(note) = &status {
                         platform.edit_status(&msg, note, &text).await;
@@ -224,21 +243,14 @@ impl<P: ChatPlatform> Conversations<P> {
                         reference,
                         project: route.project().to_path_buf(),
                     };
-                    let settings = self.config.follow_ups.clone();
-                    let reply = out.reply;
-                    let now = chrono::Utc::now().timestamp();
-                    let handled = self
-                        .store_call(move |store| {
-                            Ok(followup::after_answer_on(
-                                P::PLATFORM,
-                                &settings,
-                                store,
-                                &origin,
-                                &reply,
-                                now,
-                            ))
-                        })
-                        .await;
+                    let handled = follow_up_after_answer(
+                        self.store.clone(),
+                        P::PLATFORM,
+                        self.config.follow_ups.clone(),
+                        origin,
+                        out.reply,
+                    )
+                    .await;
                     match handled {
                         Ok(handled) => {
                             part = handled.part;
@@ -258,22 +270,13 @@ impl<P: ChatPlatform> Conversations<P> {
                     reply
                 }
             }
-            Err(err) => {
-                eprintln!("{name}: run failed: {err:#}");
-                format!(
-                    "The run failed: {err}{}",
-                    if job.continue_from.is_some() {
-                        ". Send @bot new <task> to start a fresh run."
-                    } else {
-                        ""
-                    }
-                )
-            }
+            Err(err) => platform.run_failed(&err, job.continue_from.is_some()),
         };
         let parts = platform.answer_parts(
             &answer,
             &FooterView {
                 executor: kind,
+                project: &project,
                 elapsed,
                 progress: &progress,
                 notes,
