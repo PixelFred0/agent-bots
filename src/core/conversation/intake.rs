@@ -191,6 +191,7 @@ pub fn is_reset_for(task: &str, mentions_bot: bool) -> bool {
 }
 
 /// Whether a message is the `unregister` command: only with a mention.
+#[cfg(feature = "discord")]
 pub fn is_unregister_for(task: &str, mentions_bot: bool) -> bool {
     mentions_bot && crate::platforms::discord::register::is_unregister(task)
 }

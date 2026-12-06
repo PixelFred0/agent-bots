@@ -9,6 +9,7 @@ fn with_sentry(body: &str) -> String {
 const SENTRY_WATCH: &str =
     "[[sentry.watch]]\norg = \"example-org\"\nproject = \"example-project\"\nchannel_id = 1002";
 
+#[cfg(all(feature = "discord", feature = "github", feature = "sentry"))]
 #[test]
 fn rejects_two_watches_with_the_same_store_key() {
     let github = "[[github.watch]]\nrepo = \"owner/name\"\nchannel_id = 1002\nevents = [\"ci_failure\"]\nbranches = [\"main\"]\n\
@@ -25,6 +26,7 @@ fn rejects_two_watches_with_the_same_store_key() {
     Config::parse(&with_sentry(&other)).unwrap();
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[test]
 fn parses_sentry_watch_with_defaults() {
     let config = Config::parse(&with_sentry(SENTRY_WATCH)).unwrap();
@@ -47,6 +49,7 @@ fn parses_sentry_watch_with_defaults() {
     assert_eq!(watch.min_level, crate::events::sentry::SentryLevel::Fatal);
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[test]
 fn rejects_sentry_watch_on_non_claude_or_non_plan_channel() {
     let t3 = with_sentry(&SENTRY_WATCH.replace("1002", "1001"));

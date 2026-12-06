@@ -77,6 +77,38 @@ pub struct Config {
     pub cookout: Option<CookoutConfig>,
 }
 
+/// The config sections that need a cargo feature, named as the section is,
+/// and whether this build has it.
+const FEATURE_SECTIONS: &[(&str, bool)] = &[
+    ("discord", cfg!(feature = "discord")),
+    ("slack", cfg!(feature = "slack")),
+    ("cookout", cfg!(feature = "cookout")),
+    ("github", cfg!(feature = "github")),
+    ("sentry", cfg!(feature = "sentry")),
+    ("posthog", cfg!(feature = "posthog")),
+];
+
+/// Refuses a section whose platform or event source this build leaves out
+/// (`sections`: [`FEATURE_SECTIONS`]), so the config is never quietly
+/// ignored.
+fn check_features(
+    table: &toml::Table,
+    at: &Locator,
+    sections: &[(&str, bool)],
+) -> anyhow::Result<()> {
+    for (section, built) in sections {
+        if !built && table.contains_key(*section) {
+            bail!(
+                "{}: this agent-bots was built without the `{section}` feature, so it cannot \
+                 use [{section}]; build it with `--features {section}` (on by default) or \
+                 remove the section",
+                at.at(section, None, "")
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn default_true() -> bool {
     true
 }
@@ -137,10 +169,15 @@ impl Config {
         text: &str,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
-        config.discord_configured =
-            toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key("discord"));
         let at = Locator::new(text);
+        // Before the sections are read, so a section this build leaves out
+        // is refused by name, however it is written.
+        let table = toml::from_str::<toml::Table>(text).ok();
+        if let Some(table) = &table {
+            check_features(table, &at, FEATURE_SECTIONS)?;
+        }
+        let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
+        config.discord_configured = table.is_some_and(|table| table.contains_key("discord"));
         config.state_path = expand_home(&config.state_path)?;
         check_state_path(&config.state_path, &at.at("", None, "state_path"))?;
 

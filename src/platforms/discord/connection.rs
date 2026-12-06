@@ -303,7 +303,7 @@ impl Gateway {
                 } else {
                     failures.saturating_add(1)
                 };
-                crate::platforms::slack::backoff(
+                crate::core::http::backoff(
                     failures,
                     self.timing.backoff_base,
                     self.timing.backoff_max,

@@ -67,6 +67,7 @@ async fn poll_issues_at(
     jobs.iter().map(|job| job.title.clone()).collect()
 }
 
+#[cfg(feature = "cookout")]
 #[tokio::test]
 async fn a_watch_posts_to_a_cookout_channel_as_its_agent_and_mentions_nobody() {
     let t0 = utc("2026-12-01T10:00:00Z");
@@ -123,6 +124,7 @@ async fn a_watch_posts_to_a_cookout_channel_as_its_agent_and_mentions_nobody() {
     assert!(poster.slack_posts.lock().unwrap().is_empty());
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn after_a_restart_only_the_unseen_event_runs() {
     let dir = tempfile::tempdir().unwrap();
@@ -151,6 +153,7 @@ async fn after_a_restart_only_the_unseen_event_runs() {
     assert_eq!(ran, vec!["Issue #4: owner/name"]);
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn catch_up_after_a_restart_respects_the_cap_and_lists_the_skipped() {
     let dir = tempfile::tempdir().unwrap();
@@ -248,6 +251,7 @@ impl Executor for HangingExecutor {
     }
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn a_crash_during_a_run_leaves_the_unstarted_events_for_the_next_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -279,6 +283,7 @@ async fn a_crash_during_a_run_leaves_the_unstarted_events_for_the_next_start() {
     assert_eq!(ran, vec!["Issue #2: owner/name", "Issue #3: owner/name"]);
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn a_restart_picks_up_issues_listed_late_around_the_cutoff() {
     let dir = tempfile::tempdir().unwrap();
@@ -336,6 +341,7 @@ async fn poll_runs_at(
     executor.jobs.lock().unwrap().len()
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn a_run_started_before_the_cutoff_that_failed_after_it_is_reported_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -353,6 +359,7 @@ async fn a_run_started_before_the_cutoff_that_failed_after_it_is_reported_once()
     assert_eq!(poll_runs_at(&mut state, failed, at(33)).await, 0, "once");
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn each_failed_attempt_is_reported_once_whenever_it_happens() {
     let dir = tempfile::tempdir().unwrap();
@@ -403,6 +410,7 @@ async fn each_failed_attempt_is_reported_once_whenever_it_happens() {
     );
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn a_run_id_stored_by_an_older_build_counts_as_its_first_attempt() {
     let dir = tempfile::tempdir().unwrap();
@@ -449,6 +457,7 @@ fn ci_keys_round_trip_with_the_attempt() {
     assert_eq!(EventKey::from_stored("issue:9:2"), None);
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn without_a_store_a_watch_keeps_its_state_in_memory() {
     let dir = tempfile::tempdir().unwrap();
@@ -463,6 +472,7 @@ async fn without_a_store_a_watch_keeps_its_state_in_memory() {
     assert_eq!(poll_runs_at(&mut state, failed, at(6)).await, 0, "once");
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn an_attempt_that_started_long_ago_and_failed_now_is_reported() {
     let dir = tempfile::tempdir().unwrap();
@@ -490,6 +500,7 @@ async fn issue_rows_are_still_cleaned_up_after_25_hours() {
     assert!(seen.contains(&EventKey::CiFailure(7, 1)));
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn a_cutoff_in_the_future_does_not_stop_the_catch_up() {
     let dir = tempfile::tempdir().unwrap();

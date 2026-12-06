@@ -209,6 +209,7 @@ fn skipped_message_lists_ten_issues_with_sanitized_titles() {
     assert_eq!(crate::test_support::forgery::run_in(&msg), None, "{msg}");
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[tokio::test]
 async fn new_unresolved_issue_produces_one_job_and_one_message() {
     let transport = FakeTransport::new(vec![
@@ -271,6 +272,7 @@ async fn new_unresolved_issue_produces_one_job_and_one_message() {
     assert_eq!(executor.jobs.lock().unwrap().len(), 1);
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[tokio::test]
 async fn nothing_to_report_suppresses_the_message() {
     let transport = FakeTransport::new(vec![

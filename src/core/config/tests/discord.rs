@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(all(feature = "discord", feature = "slack"))]
 #[test]
 fn require_mention_defaults_by_channel_kind_and_can_be_set_everywhere() {
     let config = Config::parse(&sample()).unwrap();
@@ -67,6 +68,7 @@ fn require_mention_defaults_by_channel_kind_and_can_be_set_everywhere() {
     assert!(!err.contains("s3cret"), "{err}");
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn conversation_defaults_and_invalid_modes() {
     let config = Config::parse(&sample()).unwrap();
@@ -90,6 +92,7 @@ fn conversation_defaults_and_invalid_modes() {
     assert!(Config::parse(&text.replace("\"fresh\"", "\"unknown\"")).is_err());
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn missing_allowlist_means_nobody() {
     let text = format!(
@@ -100,6 +103,7 @@ fn missing_allowlist_means_nobody() {
     assert!(config.discord.allowed_user_ids.is_empty());
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn rejects_duplicate_channel() {
     let text = sample().replace("channel_id = 1002", "channel_id = 1001");
@@ -111,6 +115,7 @@ fn rejects_duplicate_channel() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn rejects_missing_project_folder() {
     let text = sample().replace(
@@ -125,6 +130,7 @@ fn rejects_missing_project_folder() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn rejects_worktree_on_claude_route() {
     let text = sample().replace(
@@ -139,6 +145,7 @@ fn rejects_worktree_on_claude_route() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn parses_and_checks_auto_register() {
     let with = |root: &str, executor: &str, extra: &str| {

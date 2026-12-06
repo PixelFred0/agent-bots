@@ -28,23 +28,32 @@ pub struct RecordingPoster {
 
 #[async_trait]
 impl Poster for RecordingPoster {
+    #[cfg_attr(
+        not(any(feature = "discord", feature = "slack", feature = "cookout")),
+        allow(unused_variables)
+    )]
     async fn post(&self, destination: &Destination, _label: &str, message: &Message) {
         match destination {
+            #[cfg(feature = "discord")]
             Destination::Discord(id) => self
                 .posts
                 .lock()
                 .unwrap()
                 .push((*id, super::proactive::discord(message))),
+            #[cfg(feature = "slack")]
             Destination::Slack(id) => self
                 .slack_posts
                 .lock()
                 .unwrap()
                 .push((id.clone(), super::proactive::slack(message))),
+            #[cfg(feature = "cookout")]
             Destination::Cookout { agent, channel } => self.cookout_posts.lock().unwrap().push((
                 agent.clone(),
                 channel.clone(),
                 super::proactive::cookout(message),
             )),
+            #[cfg(not(all(feature = "discord", feature = "slack", feature = "cookout")))]
+            _ => panic!("{destination} is not in this build"),
         }
     }
 }

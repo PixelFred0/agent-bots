@@ -69,6 +69,7 @@ async fn probe_gh_child_env() {
     assert_eq!(out, "unset");
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn gh_child_process_does_not_see_the_discord_token() {
     let probe = crate::test_support::probe::run(

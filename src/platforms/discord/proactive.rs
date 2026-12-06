@@ -23,10 +23,6 @@ use crate::core::text::split_with_footer;
 use crate::core::untrusted;
 use crate::executors::Progress;
 
-impl Platform {
-    pub const DISCORD: Platform = Platform::new("discord", "Discord", true);
-}
-
 /// Posts on Discord over REST only, so posts go out while the gateway is
 /// down.
 pub struct DiscordPosts {

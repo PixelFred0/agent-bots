@@ -140,6 +140,14 @@ mod env_tests {
     /// called with a lookup that records what it asks for. A new reader, or
     /// another `std::env::var` read, fails `every_env_read_is_checked_here`
     /// until it is added here.
+    // Calls every reader, so it needs every platform and source.
+    #[cfg(all(
+        feature = "discord",
+        feature = "slack",
+        feature = "cookout",
+        feature = "sentry",
+        feature = "posthog"
+    ))]
     #[test]
     fn every_credential_read_names_a_stripped_variable() {
         let dir = tempfile::tempdir().unwrap();
@@ -200,11 +208,11 @@ mod env_tests {
 
     /// The readers `every_credential_read_names_a_stripped_variable` calls.
     const CHECKED_READERS: &[&str] = &[
-        "platforms/discord/mod.rs: token_from_env",
-        "platforms/slack/mod.rs: tokens_from_env",
-        "platforms/cookout/mod.rs: keys_from_env",
-        "events/sentry/mod.rs: token_from_env",
-        "events/posthog/mod.rs: token_from_env",
+        "platforms/discord/source.rs: token_from_env",
+        "platforms/slack/source.rs: tokens_from_env",
+        "platforms/cookout/source.rs: keys_from_env",
+        "events/sentry/source.rs: token_from_env",
+        "events/posthog/source.rs: token_from_env",
     ];
 
     /// The production code outside test modules, file by file, relative

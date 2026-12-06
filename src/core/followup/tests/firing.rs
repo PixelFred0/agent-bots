@@ -1,5 +1,7 @@
 use super::*;
-use crate::test_support::proactive::{discord_fired, fire_discord, fire_slack};
+#[cfg(feature = "slack")]
+use crate::test_support::proactive::fire_slack;
+use crate::test_support::proactive::{discord_fired, fire_discord};
 
 #[tokio::test]
 async fn a_follow_up_that_does_not_match_its_conversation_is_dropped() {
@@ -97,6 +99,7 @@ async fn a_due_follow_up_runs_once_posts_and_may_schedule_again() {
     assert_eq!(firing.store.follow_up(PLATFORM, "11").unwrap(), None);
 }
 
+#[cfg(feature = "slack")]
 /// The review's probe: `@bot new` could not delete the conversation or
 /// its follow-up, so the rows survive; the follow-up must not fire.
 #[tokio::test]

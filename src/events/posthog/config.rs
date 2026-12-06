@@ -6,6 +6,7 @@ use anyhow::bail;
 use reqwest::Url;
 use serde::Deserialize;
 
+#[cfg(feature = "posthog")]
 use super::api::PosthogIssue;
 use crate::core::config::locate::Locator;
 use crate::core::config::{Config, Destination, ReadOnlyReason};
@@ -118,6 +119,7 @@ impl PosthogWatch {
     }
 
     /// Whether `issue`'s counts in the window make it big.
+    #[cfg(feature = "posthog")]
     pub fn qualifies(&self, issue: &PosthogIssue) -> bool {
         issue.occurrences >= self.min_occurrences || issue.users >= self.min_users
     }

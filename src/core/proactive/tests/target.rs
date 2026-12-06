@@ -54,6 +54,7 @@ fn runner(config: Config, store: Arc<Store>) -> ProactiveRunner {
         .with_store(store)
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_registered_channel_is_idle_until_it_registers_and_again_after_it_is_removed() {
     let dir = tempfile::tempdir().unwrap();
@@ -89,6 +90,7 @@ async fn a_registered_channel_is_idle_until_it_registers_and_again_after_it_is_r
     assert_eq!(presence, Presence::Missing);
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_config_channel_wins_over_a_registration_with_the_same_id() {
     let dir = tempfile::tempdir().unwrap();
@@ -119,6 +121,7 @@ async fn a_config_channel_wins_over_a_registration_with_the_same_id() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn event_runs_use_a_registered_channel_only_when_it_is_read_only_at_each_run() {
     let dir = tempfile::tempdir().unwrap();
@@ -189,6 +192,7 @@ impl crate::core::poll::EventHandler<u64> for Unregistering<'_> {
     }
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[tokio::test]
 async fn a_registration_removed_during_a_run_stops_the_rest_of_the_batch_unseen() {
     use crate::core::poll::{RunBudget, WatchStore, act_on_events_at};

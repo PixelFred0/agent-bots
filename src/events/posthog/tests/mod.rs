@@ -14,6 +14,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::Url;
 
 use super::*;
+use crate::core::config::Config;
 use crate::core::config::{ChannelRoute, ConversationMode, ExecutorKind};
 use crate::core::http::{HttpResponse, Request, Transport};
 use crate::core::poll::{self, StoredKey, Watcher};
@@ -23,6 +24,7 @@ use crate::executors::claude::config::PermissionMode;
 use crate::executors::{Executor, Job};
 use crate::executors::{ProgressSender, RunOutput};
 use crate::test_support::poll::{RecordingPoster, utc};
+use std::sync::Arc;
 
 const ID_A: &str = "01890000-0000-7000-8000-00000000000a";
 const ID_B: &str = "01890000-0000-7000-8000-00000000000b";

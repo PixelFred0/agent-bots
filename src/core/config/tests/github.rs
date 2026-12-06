@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn parses_github_watch_with_defaults() {
     let text = with_github(
@@ -23,6 +24,7 @@ events = ["ci_failure", "issue_opened"]
     assert_eq!(watch.branches, None);
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn rejects_github_watch_on_non_claude_or_non_plan_channel() {
     // Channel 1001 uses t3, not claude.

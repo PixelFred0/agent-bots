@@ -2,6 +2,14 @@
 
 use super::*;
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry",
+    feature = "posthog"
+))]
 #[test]
 fn no_error_quotes_a_value_from_the_file() {
     const TOKEN: &str = "xoxb-0000000000-SECRETVALUE";
@@ -66,6 +74,14 @@ fn no_error_quotes_a_value_from_the_file() {
     );
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry",
+    feature = "posthog"
+))]
 #[test]
 fn errors_name_table_key_and_line() {
     let text = full_config().replace("repo = \"owner/name\"", "repo = \"nope\"");
@@ -81,6 +97,7 @@ fn errors_name_table_key_and_line() {
     );
 }
 
+#[cfg(all(feature = "discord", feature = "slack"))]
 #[test]
 fn config_errors_name_the_key_and_line_but_never_the_value() {
     let secret = "xoxb-0000-EXAMPLE-SECRET";

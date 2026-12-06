@@ -104,6 +104,7 @@ async fn reported_store(dir: &tempfile::TempDir) {
     .await;
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[tokio::test]
 async fn poll_posthog_once_reads_a_read_only_file() {
     use std::os::unix::fs::PermissionsExt;
@@ -182,6 +183,7 @@ async fn poll_posthog_once_says_why_the_store_cannot_be_opened() {
     }
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[tokio::test]
 async fn poll_posthog_once_counts_an_unparsable_stored_id_as_the_daemon_logs_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -204,6 +206,7 @@ async fn poll_posthog_once_counts_an_unparsable_stored_id_as_the_daemon_logs_it(
     assert!(state.seen.contains(&IssueId::parse(ID_A).unwrap()));
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 /// The daemon uses a watch's stored cutoff only to know whether it has
 /// polled before; it does not skip an issue that was first seen before
 /// the cutoff. The flag agrees: both treat such an issue as new.

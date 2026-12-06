@@ -148,6 +148,7 @@ async fn old_rows_are_cleaned_up_in_the_store_and_in_memory() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_failing_store_does_not_stop_the_watch() {
     let dir = tempfile::tempdir().unwrap();

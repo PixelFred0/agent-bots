@@ -235,6 +235,7 @@ async fn outcome_of(result: fn() -> anyhow::Result<RunOutput>) -> (Outcome, Job)
     (outcome, executor.job.into_inner().unwrap().unwrap())
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_report_can_be_answered_like_any_bot_message() {
     let (outcome, job) = outcome_of(|| {
@@ -282,6 +283,7 @@ async fn the_sentinel_posts_nothing() {
     assert_eq!(outcome, Outcome::Silent);
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_failed_run_is_reported_with_its_error() {
     let (outcome, _) = outcome_of(|| Err(anyhow!("t3 is not running"))).await;
@@ -296,6 +298,7 @@ async fn a_failed_run_is_reported_with_its_error() {
     assert!(message.ends_with("\nt3 is not running"), "{message}");
 }
 
+#[cfg(feature = "discord")]
 /// A check-in reads text written by strangers; a footer copied from it
 /// into the answer must not decide where a reply goes.
 #[tokio::test]
@@ -335,6 +338,7 @@ async fn a_forged_footer_in_the_answer_is_not_a_run() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn an_empty_answer_is_posted_as_such() {
     let (outcome, _) = outcome_of(|| {

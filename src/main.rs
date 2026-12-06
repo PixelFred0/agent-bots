@@ -2,6 +2,21 @@
 //! comes due; a coding agent (T3 Code or Claude Code) works on the task in the
 //! mapped project, and the answer is posted in Discord (or Slack).
 
+// A build without every platform and event source (see the features in
+// Cargo.toml) leaves code only they use unused; the default build has them
+// all and keeps the dead-code lint.
+#![cfg_attr(
+    not(all(
+        feature = "discord",
+        feature = "slack",
+        feature = "cookout",
+        feature = "github",
+        feature = "sentry",
+        feature = "posthog"
+    )),
+    allow(dead_code, unused_imports)
+)]
+
 mod core;
 mod events;
 mod executors;
@@ -18,12 +33,18 @@ use tokio::task::JoinSet;
 
 use crate::core::config::Config;
 use crate::core::proactive::{ProactiveRunner, Source};
+#[cfg(feature = "github")]
 use crate::events::github::GithubSource;
+#[cfg(feature = "posthog")]
 use crate::events::posthog::PosthogSource;
 use crate::events::schedule::ScheduleSource;
+#[cfg(feature = "sentry")]
 use crate::events::sentry::SentrySource;
+#[cfg(feature = "cookout")]
 use crate::platforms::cookout::CookoutSource;
+#[cfg(feature = "discord")]
 use crate::platforms::discord::DiscordSource;
+#[cfg(feature = "slack")]
 use crate::platforms::slack::SlackSource;
 
 const USAGE: &str =
@@ -99,30 +120,55 @@ async fn main() -> anyhow::Result<()> {
             return Ok(());
         }
         Command::PollGithubOnce { config } => {
-            let config = Config::load(&config)?;
-            return events::github::poll_once(&config).await;
+            #[cfg(not(feature = "github"))]
+            {
+                let _ = config;
+                return Err(not_built("github", "--poll-github-once"));
+            }
+            #[cfg(feature = "github")]
+            {
+                let config = Config::load(&config)?;
+                return events::github::poll_once(&config).await;
+            }
         }
         Command::PollSentryOnce { config } => {
-            let config = Config::load(&config)?;
-            if config.sentry.watch.is_empty() {
-                return events::sentry::poll_once(&config, String::new()).await;
+            #[cfg(not(feature = "sentry"))]
+            {
+                let _ = config;
+                return Err(not_built("sentry", "--poll-sentry-once"));
             }
-            let token = events::sentry::token_from_env(|var| std::env::var(var).ok())?;
-            return events::sentry::poll_once(&config, token).await;
+            #[cfg(feature = "sentry")]
+            {
+                let config = Config::load(&config)?;
+                if config.sentry.watch.is_empty() {
+                    return events::sentry::poll_once(&config, String::new()).await;
+                }
+                let token = events::sentry::token_from_env(|var| std::env::var(var).ok())?;
+                return events::sentry::poll_once(&config, token).await;
+            }
         }
         Command::PollPosthogOnce { config } => {
-            let config = Config::load(&config)?;
-            if config.posthog_watches().is_empty() {
-                return events::posthog::poll_once(&config, String::new()).await;
+            #[cfg(not(feature = "posthog"))]
+            {
+                let _ = config;
+                return Err(not_built("posthog", "--poll-posthog-once"));
             }
-            let token = events::posthog::token_from_env(|var| std::env::var(var).ok())?;
-            return events::posthog::poll_once(&config, token).await;
+            #[cfg(feature = "posthog")]
+            {
+                let config = Config::load(&config)?;
+                if config.posthog_watches().is_empty() {
+                    return events::posthog::poll_once(&config, String::new()).await;
+                }
+                let token = events::posthog::token_from_env(|var| std::env::var(var).ok())?;
+                return events::posthog::poll_once(&config, token).await;
+            }
         }
         Command::Serve { config } => (config, None),
         Command::RunSchedule { config, name } => (config, Some(name)),
     };
 
     let config = Arc::new(Config::load(&config_path)?);
+    #[cfg(feature = "sentry")]
     let sentry_token = if config.sentry.watch.is_empty() {
         None
     } else {
@@ -130,6 +176,7 @@ async fn main() -> anyhow::Result<()> {
             std::env::var(var).ok()
         })?)
     };
+    #[cfg(feature = "posthog")]
     let posthog_token = if config.posthog_watches().is_empty() {
         None
     } else {
@@ -137,6 +184,7 @@ async fn main() -> anyhow::Result<()> {
             std::env::var(var).ok()
         })?)
     };
+    #[cfg(feature = "slack")]
     let slack_tokens = if config.slack.is_some() {
         Some(platforms::slack::tokens_from_env(|var| {
             std::env::var(var).ok()
@@ -144,12 +192,14 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
+    #[cfg(feature = "cookout")]
     let cookout_keys = config
         .cookout
         .as_ref()
         .map(|cookout| platforms::cookout::keys_from_env(cookout, |var| std::env::var(var).ok()))
         .transpose()?;
     // Without a [discord] table the bot runs only its other sources.
+    #[cfg(feature = "discord")]
     let token = if config.discord_configured {
         Some(platforms::discord::token_from_env(|var| {
             std::env::var(var).ok()
@@ -164,9 +214,11 @@ async fn main() -> anyhow::Result<()> {
     // Shared so a follow-up or a proactive post never runs beside a user's run
     // in its conversation.
     let locks = Arc::new(core::conversation::ConversationLocks::default());
+    #[cfg(feature = "slack")]
     let slack_api = slack_tokens.map(platforms::slack::web_api).transpose()?;
     // One client per cookout agent, shared by the adapter (which holds each
     // agent's only event stream) and proactive posts.
+    #[cfg(feature = "cookout")]
     let cookout_board = match (&config.cookout, cookout_keys) {
         (Some(cookout), Some(keys)) => Some(Arc::new(platforms::cookout::board::Board::new(
             cookout, keys,
@@ -175,17 +227,22 @@ async fn main() -> anyhow::Result<()> {
     };
     // One client for every proactive post: Discord over REST, Slack over the
     // Web API, so they go out even while a gateway or socket is down.
+    let proactive = ProactiveRunner::new(config.clone(), executors.clone());
+    // Without [discord] no destination can be a Discord channel (config load
+    // refuses one), so the empty token is never sent.
+    #[cfg(feature = "discord")]
+    let proactive = proactive.with_platform(platforms::discord::DiscordPosts::new(
+        token.as_deref().unwrap_or_default(),
+    ));
+    #[cfg(feature = "slack")]
+    let proactive = proactive.with_platform(platforms::slack::SlackPosts::new(
+        slack_api.as_ref().map(|(_, paced)| paced.clone()),
+    ));
+    #[cfg(feature = "cookout")]
+    let proactive =
+        proactive.with_platform(platforms::cookout::CookoutPosts::new(cookout_board.clone()));
     let proactive = Arc::new(
-        // Without [discord] no destination can be a Discord channel (config
-        // load refuses one), so the empty token is never sent.
-        ProactiveRunner::new(config.clone(), executors.clone())
-            .with_platform(platforms::discord::DiscordPosts::new(
-                token.as_deref().unwrap_or_default(),
-            ))
-            .with_platform(platforms::slack::SlackPosts::new(
-                slack_api.as_ref().map(|(_, paced)| paced.clone()),
-            ))
-            .with_platform(platforms::cookout::CookoutPosts::new(cookout_board.clone()))
+        proactive
             .with_store(store.clone())
             .with_locks(locks.clone()),
     );
@@ -198,6 +255,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(keep_reopening(store.clone()));
     }
 
+    #[cfg(feature = "discord")]
     if token.is_some() && config.discord.allowed_user_ids.is_empty() {
         eprintln!("warning: discord.allowed_user_ids is empty, so the bot will ignore everyone");
     }
@@ -206,6 +264,7 @@ async fn main() -> anyhow::Result<()> {
     if !config.schedules.is_empty() {
         sources.push(Box::new(ScheduleSource::new(proactive.clone())));
     }
+    #[cfg(feature = "github")]
     if !config.github.watch.is_empty() {
         sources.push(Box::new(core::poll::WatchLoop::new(
             GithubSource::new(&config),
@@ -213,6 +272,7 @@ async fn main() -> anyhow::Result<()> {
             store.clone(),
         )));
     }
+    #[cfg(feature = "sentry")]
     if let Some(sentry_token) = sentry_token {
         sources.push(Box::new(core::poll::WatchLoop::new(
             SentrySource::new(&config, sentry_token)?,
@@ -220,6 +280,7 @@ async fn main() -> anyhow::Result<()> {
             store.clone(),
         )));
     }
+    #[cfg(feature = "posthog")]
     if let Some(posthog_token) = posthog_token {
         sources.push(Box::new(core::poll::WatchLoop::new(
             PosthogSource::new(&config, posthog_token)?,
@@ -234,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
             locks.clone(),
         )));
     }
+    #[cfg(feature = "slack")]
     if let Some((api, paced)) = slack_api {
         if config
             .slack
@@ -254,6 +316,9 @@ async fn main() -> anyhow::Result<()> {
     // Turns true at shutdown, so cookout closes its streams cleanly; the
     // sender sees when every receiver is gone.
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    #[cfg(not(feature = "cookout"))]
+    drop(shutdown_rx);
+    #[cfg(feature = "cookout")]
     if let Some(board) = cookout_board {
         if config
             .cookout
@@ -273,6 +338,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         drop(shutdown_rx);
     }
+    #[cfg(feature = "discord")]
     if let Some(token) = token {
         sources.push(Box::new(DiscordSource::new(
             token, config, executors, store, locks,
@@ -307,6 +373,16 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// The error for a command-line mode whose event source this build leaves
+/// out.
+#[cfg(not(all(feature = "github", feature = "sentry", feature = "posthog")))]
+fn not_built(feature: &str, flag: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{flag} needs the `{feature}` feature, and this agent-bots was built without it; build \
+         it with `--features {feature}` (on by default)"
+    )
 }
 
 /// Tries to open a store that could not be opened, every

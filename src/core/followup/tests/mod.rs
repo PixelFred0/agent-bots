@@ -1,6 +1,7 @@
 //! The follow-up tests, by topic; the fixtures they share are here.
 
 mod directive;
+#[cfg(feature = "discord")]
 mod firing;
 mod plan;
 

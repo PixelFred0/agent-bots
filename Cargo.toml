@@ -20,8 +20,23 @@ serde_json = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 toml = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "io-util", "time", "signal"] }
-tokio-tungstenite = { version = "0.21", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# WebSocket client for the Discord gateway and Slack Socket Mode.
+tokio-tungstenite = { version = "0.21", default-features = false, features = ["connect", "rustls-tls-webpki-roots"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+
+# One feature per chat platform and per event source, all on by default.
+# Schedules, follow-ups and the executors are always built. A build without
+# a feature refuses, at startup, a config that uses its section, naming the
+# feature. Every platform's and source's credential variables are still
+# removed from child processes. See CONTRIBUTING.md.
+[features]
+default = ["discord", "slack", "cookout", "github", "sentry", "posthog"]
+discord = ["dep:tokio-tungstenite", "dep:futures-util"]
+slack = ["dep:tokio-tungstenite", "dep:futures-util"]
+cookout = []
+github = []
+sentry = []
+posthog = []
 
 [dev-dependencies]
 tempfile = "3"

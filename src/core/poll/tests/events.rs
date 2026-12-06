@@ -40,6 +40,7 @@ impl EventHandler<u64> for CountingHandler {
     }
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn act_on_events_runs_up_to_the_cap_and_lists_the_rest_once() {
     let poster = RecordingPoster::default();
@@ -65,6 +66,7 @@ async fn act_on_events_runs_up_to_the_cap_and_lists_the_rest_once() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn poll_failure_notice_is_posted_once_after_30_minutes() {
     let poster = RecordingPoster::default();

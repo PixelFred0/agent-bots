@@ -6,6 +6,7 @@ fn with_schedule(body: &str) -> String {
     format!("{}\n[[schedules]]\n{body}\n", sample())
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn parses_schedules() {
     let text = with_schedule(
@@ -17,11 +18,13 @@ fn parses_schedules() {
     assert_eq!(config.schedules[1].target, Destination::Discord(1002));
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn no_schedules_is_fine() {
     assert!(Config::parse(&sample()).unwrap().schedules.is_empty());
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn rejects_schedule_for_an_unconfigured_channel() {
     let text = with_schedule("name = \"m\"\nchannel_id = 9999\nat = \"08:00\"\nprompt = \"x\"");
@@ -29,6 +32,7 @@ fn rejects_schedule_for_an_unconfigured_channel() {
     assert!(err.contains("not listed under discord.channels"), "{err}");
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn rejects_duplicate_schedule_names() {
     let one = "name = \"m\"\nchannel_id = 1001\nat = \"08:00\"\nprompt = \"x\"";

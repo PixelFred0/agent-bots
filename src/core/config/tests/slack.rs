@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(all(feature = "discord", feature = "slack"))]
 #[test]
 fn a_mention_free_slack_channel_needs_the_workspace_id() {
     let channels = format!(
@@ -28,11 +29,13 @@ fn a_mention_free_slack_channel_needs_the_workspace_id() {
     assert!(Config::parse(&mentions_only).is_ok());
 }
 
+#[cfg(all(feature = "discord", feature = "slack"))]
 #[test]
 fn no_slack_table_means_no_slack() {
     assert!(Config::parse(&sample()).unwrap().slack.is_none());
 }
 
+#[cfg(all(feature = "discord", feature = "slack"))]
 #[test]
 fn parses_slack_with_defaults() {
     let text = with_slack(&format!(

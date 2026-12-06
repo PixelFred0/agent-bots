@@ -61,6 +61,7 @@ fn the_watch_key_comes_from_config_values() {
     assert_eq!(watch_key(&w), "example-org/example-project/production");
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[tokio::test]
 async fn an_issue_seen_before_a_restart_does_not_run_again() {
     let dir = tempfile::tempdir().unwrap();

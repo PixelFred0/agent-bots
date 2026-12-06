@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
 use crate::core::config::ChannelRoute;
+use crate::core::config::Config;
 use crate::core::config::Destination;
 use crate::core::config::ExecutorKind;
 use crate::core::poll;
@@ -22,6 +23,7 @@ use crate::core::store::Store;
 use crate::executors::claude::config::PermissionMode;
 use crate::executors::{Executor, Job};
 use crate::executors::{ProgressSender, RunOutput};
+use std::collections::HashSet;
 
 const REPO_VIEW_FIXTURE: &str = r#"{
         "defaultBranchRef": {

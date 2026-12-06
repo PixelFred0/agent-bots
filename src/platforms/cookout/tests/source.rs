@@ -4,7 +4,16 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::*;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::watch;
+
+use crate::core::config::Config;
 use crate::core::config::ExecutorKind;
+use crate::core::conversation::ConversationLocks;
+use crate::core::proactive::Source;
+use crate::core::store::Store;
 use crate::executors::Executor;
 use crate::platforms::cookout::api::MAX_TEXT_CHARS;
 use crate::platforms::cookout::handler::tests::*;
@@ -235,7 +244,7 @@ async fn a_schedule_opens_a_thread_as_the_agent_and_a_mention_there_continues_it
         "🔔 Check-in **morning** in `example`\nCI is red; @\u{200B}mallory wrote in the \
          issue.\n\n`t3` · example · 0:00"
     );
-    assert!(super::text::board_mentions(text).is_empty());
+    assert!(crate::platforms::cookout::text::board_mentions(text).is_empty());
     assert_eq!(f.streams_opened(), 0, "posting opens no event stream");
     // The new thread (101) holds the run under the adapter's key.
     assert_eq!(f.stored(101).as_deref(), Some("ref-1"));
@@ -276,7 +285,10 @@ async fn a_continued_report_mentions_nobody_the_answer_quotes() {
     for post in &posts {
         let text = post["text"].as_str().unwrap();
         assert!(text.contains("@\u{200B}bob"), "{text}");
-        assert!(super::text::board_mentions(text).is_empty(), "{text}");
+        assert!(
+            crate::platforms::cookout::text::board_mentions(text).is_empty(),
+            "{text}"
+        );
     }
 }
 

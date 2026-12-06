@@ -225,6 +225,7 @@ fn prompts_cap_untrusted_text_and_delimit_it() {
     assert!(prompt.len() < MAX_ISSUE_BODY_CHARS + 1500);
 }
 
+#[cfg(all(feature = "discord", feature = "slack"))]
 #[tokio::test]
 async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
     let gh = FakeGh {
@@ -326,6 +327,12 @@ async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
     );
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github"
+))]
 #[tokio::test]
 async fn nothing_to_report_suppresses_github_event_message() {
     let gh = FakeGh {

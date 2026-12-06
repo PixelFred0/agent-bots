@@ -21,10 +21,6 @@ use crate::core::proactive::{
 use crate::core::store::FollowUp;
 use crate::executors::Progress;
 
-impl Platform {
-    pub const SLACK: Platform = Platform::new("slack", "Slack", true);
-}
-
 /// Posts on Slack over the Web API (paced), so posts go out while the
 /// socket is down.
 pub struct SlackPosts {

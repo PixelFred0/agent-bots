@@ -1,7 +1,8 @@
 //! The HTTP client settings every outside API call shares: HTTPS only, a
 //! timeout, a response size cap, and errors that name the path but never the
 //! full URL, a header or a token; and the one transport the event sources
-//! send their requests through.
+//! send their requests through; and the backoff a lost connection waits
+//! before it reconnects.
 
 use std::time::Duration;
 
@@ -9,6 +10,15 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use reqwest::Url;
 use reqwest::header::HeaderMap;
+
+/// The wait before reconnect attempt `attempt` (1 = first after a loss):
+/// doubling from `base`, capped at `max`, plus up to half again as jitter
+/// (`jitter` in 0..1), never more than `max` in all.
+pub fn backoff(attempt: u32, base: Duration, max: Duration, jitter: f64) -> Duration {
+    let doubled = base.saturating_mul(1u32 << attempt.saturating_sub(1).min(16));
+    let delay = doubled.min(max);
+    (delay + delay.mul_f64(jitter.clamp(0.0, 1.0) / 2.0)).min(max)
+}
 
 /// How a client may follow redirects.
 #[derive(Debug, Clone, Copy)]

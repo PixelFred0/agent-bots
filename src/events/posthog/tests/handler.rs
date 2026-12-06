@@ -68,6 +68,7 @@ fn total_untrusted_text_is_capped() {
     assert!(block.chars().count() <= MAX_UNTRUSTED_CHARS + "\n...[truncated]".len());
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[tokio::test]
 async fn an_issue_crossing_a_threshold_is_reported_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -111,6 +112,7 @@ async fn an_issue_crossing_a_threshold_is_reported_once() {
     assert!(again.jobs.is_empty() && again.posts.is_empty());
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[tokio::test]
 async fn the_first_poll_records_big_issues_without_a_run() {
     let dir = tempfile::tempdir().unwrap();
@@ -147,6 +149,7 @@ async fn a_restart_before_the_first_poll_still_takes_a_baseline() {
     assert!(first.jobs.is_empty());
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[tokio::test]
 async fn an_issue_reported_before_a_restart_is_not_reported_again_for_35_days() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,6 +183,7 @@ async fn an_issue_reported_before_a_restart_is_not_reported_again_for_35_days() 
     assert_eq!(reported.jobs.len(), 1);
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[tokio::test]
 async fn the_cap_runs_the_biggest_and_lists_the_rest_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -215,6 +219,7 @@ async fn the_cap_runs_the_biggest_and_lists_the_rest_once() {
     assert!(next.jobs.is_empty() && next.posts.is_empty());
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[tokio::test]
 async fn nothing_to_report_suppresses_the_message() {
     let dir = tempfile::tempdir().unwrap();

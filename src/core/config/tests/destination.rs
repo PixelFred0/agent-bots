@@ -19,6 +19,13 @@ fn with_auto_register(text: &str) -> String {
     )
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry"
+))]
 #[test]
 fn every_entry_takes_exactly_one_of_channel_id_and_slack_channel_id() {
     let schedule = |target: &str| {
@@ -78,6 +85,12 @@ fn every_entry_takes_exactly_one_of_channel_id_and_slack_channel_id() {
     }
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "github",
+    feature = "sentry"
+))]
 #[test]
 fn a_slack_target_needs_slack_its_channel_and_for_events_a_read_only_executor() {
     let entry = "[[schedules]]\nname = \"m\"\nslack_channel_id = \"C0EXAMPLE99\"\nat = \"08:00\"\nprompt = \"x\"\n";
@@ -120,6 +133,7 @@ fn a_slack_target_needs_slack_its_channel_and_for_events_a_read_only_executor() 
     Config::parse(&(with_slack_channel("claude") + &sentry)).unwrap();
 }
 
+#[cfg(all(feature = "discord", feature = "github", feature = "sentry"))]
 #[test]
 fn an_unlisted_discord_channel_is_accepted_only_with_auto_register() {
     let schedule =

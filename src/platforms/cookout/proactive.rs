@@ -16,10 +16,6 @@ use crate::core::proactive::{
     Body, Message, NO_ANSWER, Part, PostContext, ProactivePlatform, Rich, RunReport, TargetRoute,
 };
 
-impl Platform {
-    pub const COOKOUT: Platform = Platform::new("cookout", "cookout", false);
-}
-
 /// Posts on the cookout board through the agents' clients, shared with the
 /// adapter.
 pub struct CookoutPosts {
