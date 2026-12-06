@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use super::connection::{EventStream, StreamConfig};
-use crate::http;
+use crate::core::http;
 
 /// How long a plain call may take.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);

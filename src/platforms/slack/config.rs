@@ -48,7 +48,7 @@ pub struct SlackChannel {
     pub require_mention: bool,
 }
 
-impl crate::conversation::Route for SlackChannel {
+impl crate::core::conversation::Route for SlackChannel {
     fn project(&self) -> &Path {
         &self.project
     }

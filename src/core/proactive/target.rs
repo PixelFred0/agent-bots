@@ -6,8 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::ProactiveRunner;
-use crate::config::{Config, Destination, ExecutorKind};
-use crate::conversation::Route;
+use crate::core::config::{Config, Destination, ExecutorKind};
+use crate::core::conversation::Route;
 use crate::executors::claude::config::PermissionMode;
 
 /// The route a target runs under, as the platform that owns the
@@ -46,7 +46,7 @@ pub fn read_only_problem(config: &Config, executor: ExecutorKind) -> Option<Stri
 }
 
 /// Resolves a watch's target again right before each event's run
-/// ([`crate::poll::Recheck`]): the route must still be there, pass the
+/// ([`crate::core::poll::Recheck`]): the route must still be there, pass the
 /// read-only rule and name the same project and executor.
 pub struct TargetRecheck<'a> {
     pub runner: &'a ProactiveRunner,
@@ -55,7 +55,7 @@ pub struct TargetRecheck<'a> {
 }
 
 #[async_trait]
-impl crate::poll::Recheck for TargetRecheck<'_> {
+impl crate::core::poll::Recheck for TargetRecheck<'_> {
     async fn still_valid(&self, route: &(dyn Route + Sync)) -> bool {
         let mut presence = Presence::Ready;
         self.runner

@@ -20,10 +20,10 @@ use std::hash::Hash;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 
-use crate::config::Destination;
-use crate::conversation::Route;
+use crate::core::config::Destination;
+use crate::core::conversation::Route;
+use crate::core::proactive::{Message, Outcome, ProactiveRunner, Rich};
 use crate::core::untrusted::defuse_bot_markers;
-use crate::source::{Message, Outcome, ProactiveRunner, Rich};
 
 pub use budget::*;
 pub use event_source::*;

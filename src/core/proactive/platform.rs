@@ -8,10 +8,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 
 use super::{Message, TargetRoute};
-use crate::config::{Config, Destination};
-use crate::conversation::{ConversationLocks, Escaped, Platform};
-use crate::followup::FollowUpMessage;
-use crate::store::{FollowUp, Store};
+use crate::core::config::{Config, Destination};
+use crate::core::conversation::{ConversationLocks, Escaped, Platform};
+use crate::core::followup::FollowUpMessage;
+use crate::core::store::{FollowUp, Store};
 
 /// What a platform's proactive side may use: the config, the store (when
 /// one is open, registrations and conversations are read and written
@@ -96,7 +96,7 @@ pub trait ProactivePlatform: Send + Sync + Sized + 'static {
     /// platform that reads no run from posted text. Tests use it to check
     /// that no outside text can name a run.
     #[cfg(test)]
-    fn run_in(&self, _text: &str) -> Option<Option<(crate::config::ExecutorKind, String)>> {
+    fn run_in(&self, _text: &str) -> Option<Option<(crate::core::config::ExecutorKind, String)>> {
         None
     }
 
@@ -175,7 +175,7 @@ pub trait ProactivePosting: Send + Sync {
     #[cfg(test)]
     fn render(&self, message: &Message) -> Vec<String>;
     #[cfg(test)]
-    fn run_in(&self, text: &str) -> Option<Option<(crate::config::ExecutorKind, String)>>;
+    fn run_in(&self, text: &str) -> Option<Option<(crate::core::config::ExecutorKind, String)>>;
     fn fires_follow_ups(&self, config: &Config) -> bool;
     fn check_follow_up_key(&self, key: &str) -> anyhow::Result<()>;
     fn follow_up_place(&self, follow_up: &FollowUp) -> bool;
@@ -222,7 +222,7 @@ impl<P: ProactivePlatform> ProactivePosting for P {
         ProactivePlatform::render(self, message)
     }
     #[cfg(test)]
-    fn run_in(&self, text: &str) -> Option<Option<(crate::config::ExecutorKind, String)>> {
+    fn run_in(&self, text: &str) -> Option<Option<(crate::core::config::ExecutorKind, String)>> {
         ProactivePlatform::run_in(self, text)
     }
     fn fires_follow_ups(&self, config: &Config) -> bool {

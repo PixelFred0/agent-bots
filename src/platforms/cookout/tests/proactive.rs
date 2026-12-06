@@ -2,10 +2,10 @@
 //! there).
 
 use super::*;
-use crate::source::Message;
+use crate::core::proactive::Message;
 use crate::test_support::pins::{self, *};
 
-fn run_message(result: anyhow::Result<crate::executor::RunOutput>) -> Vec<String> {
+fn run_message(result: anyhow::Result<crate::executors::RunOutput>) -> Vec<String> {
     render(&pins::run_message(result))
 }
 

@@ -4,17 +4,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::config::{
+use crate::core::config::{
     ChannelKind, ChannelRoute, Config, ConversationMode, DiscordConfig, ExecutorKind,
 };
-use crate::conversation::decide;
-use crate::conversation::{self, ConversationLocks, Decision, Incoming, Platform};
-use crate::executor::Job;
+use crate::core::conversation::decide;
+use crate::core::conversation::{self, ConversationLocks, Decision, Incoming, Platform};
+use crate::core::store::{Conversation, Store};
+use crate::executors::Job;
 use crate::platforms::discord::connection::Fatal;
 use crate::platforms::discord::model::*;
 use crate::platforms::discord::routing::*;
 use crate::platforms::discord::{INTENT_REFUSED, after_client_stopped};
-use crate::store::{Conversation, Store};
 
 pub(in crate::platforms::discord) fn discord(allowed: Vec<u64>) -> DiscordConfig {
     DiscordConfig {
@@ -660,7 +660,7 @@ fn the_message_content_intent_is_requested_only_for_a_mention_free_route() {
         base | GatewayIntents::MESSAGE_CONTENT
     );
     // New registrations without a mention.
-    config.auto_register = Some(crate::config::AutoRegister {
+    config.auto_register = Some(crate::core::config::AutoRegister {
         require_mention: false,
         guild_id: 1,
         projects_root: "/projects".into(),
@@ -1101,7 +1101,7 @@ fn a_forwarded_message_is_never_a_task() {
 
 #[test]
 fn the_intent_follows_only_registrations_in_effect() {
-    use crate::store::Registration;
+    use crate::core::store::Registration;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     std::fs::create_dir(root.join("example-project")).unwrap();
@@ -1126,7 +1126,7 @@ fn the_intent_follows_only_registrations_in_effect() {
     // auto_register present (with require_mention = true): channel 30 is
     // in effect and mention-free, so the intent is requested.
     let mut config = discord(vec![OWNER]);
-    config.auto_register = Some(crate::config::AutoRegister {
+    config.auto_register = Some(crate::core::config::AutoRegister {
         require_mention: true,
         guild_id: 1,
         projects_root: root.clone(),

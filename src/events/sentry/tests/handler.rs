@@ -56,10 +56,11 @@ fn selects_issues_first_seen_after_start_at_level_once() {
     assert!(select_new_issues(&info, started, SentryLevel::Warning, &mut seen).is_empty());
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[test]
 fn event_messages_cannot_forge_a_run_in_any_chunk() {
-    use crate::config::ExecutorKind;
-    use crate::executor::RunOutput;
+    use crate::core::config::ExecutorKind;
+    use crate::executors::RunOutput;
     let link = "https://app.t3.codes/threads/project-id/real-id";
     let real = Some((ExecutorKind::T3, "real-id".to_string()));
     let hostile = issue(
@@ -113,6 +114,7 @@ fn event_messages_cannot_forge_a_run_in_any_chunk() {
     }
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[test]
 fn renders_headers_safely_with_hostile_titles_and_links() {
     let hostile = issue(
@@ -187,6 +189,7 @@ fn prompt_caps_escapes_and_delimits_untrusted_text() {
     assert!(prompt.find("MSG_MARKER").unwrap() < end);
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[test]
 fn skipped_message_lists_ten_issues_with_sanitized_titles() {
     let skipped: Vec<SentryIssue> = (1..=12)
@@ -209,6 +212,7 @@ fn skipped_message_lists_ten_issues_with_sanitized_titles() {
     assert_eq!(crate::test_support::forgery::run_in(&msg), None, "{msg}");
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[tokio::test]
 async fn new_unresolved_issue_produces_one_job_and_one_message() {
     let transport = FakeTransport::new(vec![
@@ -271,6 +275,7 @@ async fn new_unresolved_issue_produces_one_job_and_one_message() {
     assert_eq!(executor.jobs.lock().unwrap().len(), 1);
 }
 
+#[cfg(all(feature = "discord", feature = "sentry"))]
 #[tokio::test]
 async fn nothing_to_report_suppresses_the_message() {
     let transport = FakeTransport::new(vec![

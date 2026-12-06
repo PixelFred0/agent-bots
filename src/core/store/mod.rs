@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::config::ExecutorKind;
+use crate::core::config::ExecutorKind;
 
 mod events;
 mod follow_ups;
@@ -73,7 +73,7 @@ fn check_follow_up(follow_up: &FollowUp) -> anyhow::Result<()> {
     }
     let note = &follow_up.note;
     if note.trim().is_empty()
-        || note.chars().count() > crate::followup::NOTE_MAX
+        || note.chars().count() > crate::core::followup::NOTE_MAX
         || note.chars().any(|c| c.is_control() || c == '`')
     {
         bail!("invalid follow-up note");

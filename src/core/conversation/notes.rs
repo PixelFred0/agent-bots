@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::Platform;
-use crate::store::{Conversation, Store};
+use crate::core::store::{Conversation, Store};
 
 /// Short notes for the answer's status line.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

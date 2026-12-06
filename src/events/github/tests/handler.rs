@@ -49,6 +49,7 @@ fn poll_health_notifies_once_after_30_minutes_until_recovery() {
     assert!(health.on_failure(t1 + TimeDelta::minutes(31)));
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn renders_headers_safely_with_hostile_titles_and_names() {
     let hostile_run = WorkflowRun {
@@ -104,10 +105,11 @@ fn renders_headers_safely_with_hostile_titles_and_names() {
     );
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn event_messages_cannot_forge_a_run_in_any_chunk() {
-    use crate::config::ExecutorKind;
-    use crate::executor::RunOutput;
+    use crate::core::config::ExecutorKind;
+    use crate::executors::RunOutput;
     let link = "https://app.t3.codes/threads/project-id/real-id";
     let real = Some((ExecutorKind::T3, "real-id".to_string()));
     let run = WorkflowRun {
@@ -225,6 +227,7 @@ fn prompts_cap_untrusted_text_and_delimit_it() {
     assert!(prompt.len() < MAX_ISSUE_BODY_CHARS + 1500);
 }
 
+#[cfg(all(feature = "discord", feature = "slack"))]
 #[tokio::test]
 async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
     let gh = FakeGh {
@@ -326,6 +329,12 @@ async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
     );
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github"
+))]
 #[tokio::test]
 async fn nothing_to_report_suppresses_github_event_message() {
     let gh = FakeGh {
@@ -480,6 +489,7 @@ fn run_budget_caps_across_polls_within_hour_and_frees_after_hour() {
     assert!(!budget.try_acquire(t0 + TimeDelta::minutes(66)));
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn skipped_events_message_caps_links_and_sanitizes_hostile_titles() {
     let mut skipped = Vec::new();

@@ -12,18 +12,16 @@ use anyhow::Context as _;
 use super::api::{Http, MESSAGE_LIMIT, post, post_texts};
 use super::register;
 use super::render::render_footer;
-use crate::config::{ChannelRoute, Config, Destination, ExecutorKind};
-use crate::conversation::{Escaped, Platform};
+use crate::core::config::{ChannelRoute, Config, Destination, ExecutorKind};
+use crate::core::conversation::{Escaped, Platform};
+use crate::core::followup::{FollowUpMessage, footer_with};
+use crate::core::proactive::{
+    Body, Message, PostContext, ProactivePlatform, RunReport, TargetRoute,
+};
+use crate::core::store::{FollowUp, Registration};
 use crate::core::text::split_with_footer;
 use crate::core::untrusted;
-use crate::executor::Progress;
-use crate::followup::{FollowUpMessage, footer_with};
-use crate::source::{Body, Message, PostContext, ProactivePlatform, RunReport, TargetRoute};
-use crate::store::{FollowUp, Registration};
-
-impl Platform {
-    pub const DISCORD: Platform = Platform::new("discord", "Discord", true);
-}
+use crate::executors::Progress;
 
 /// Posts on Discord over REST only, so posts go out while the gateway is
 /// down.

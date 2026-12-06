@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::*;
-use crate::config::{Config, Destination, ExecutorKind};
-use crate::executor::{ProgressSender, RunOutput};
-use crate::poll::EventJob;
-use crate::store::Registration;
+use crate::core::config::{Config, Destination, ExecutorKind};
+use crate::core::poll::EventJob;
+use crate::core::store::Registration;
+use crate::executors::{ProgressSender, RunOutput};
 use crate::test_support::poll::RecordingPoster;
 
 const REGISTERED: u64 = 2002;
@@ -183,6 +183,7 @@ fn post_texts(poster: RecordingPoster) -> Vec<String> {
     posts.into_iter().map(|(_, text)| text).collect()
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn an_event_run_never_uses_a_target_that_is_not_read_only() {
     for (executor, mode) in [
@@ -251,6 +252,14 @@ channel_id = {REGISTERED}
     )
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry",
+    feature = "posthog"
+))]
 #[tokio::test]
 async fn a_configured_target_that_is_not_read_only_is_refused_too() {
     for (executor, mode) in [
@@ -294,6 +303,7 @@ async fn a_configured_target_that_is_not_read_only_is_refused_too() {
     assert_eq!(jobs[0].project, world.root.join("example-project"));
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn runs_stop_at_the_cap_and_one_notice_lists_the_rest() {
     let world = world(ExecutorKind::Claude);
@@ -333,6 +343,7 @@ async fn runs_stop_at_the_cap_and_one_notice_lists_the_rest() {
     assert!(post_texts(poster).is_empty());
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn an_event_runs_once_however_often_it_is_listed() {
     let world = world(ExecutorKind::Claude);
@@ -351,6 +362,7 @@ async fn an_event_runs_once_however_often_it_is_listed() {
     assert_eq!(recording.titles(), vec!["event 1", "event 2"]);
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_target_that_stops_being_read_only_mid_batch_runs_nothing_more() {
     let world = world(ExecutorKind::Claude);
@@ -391,6 +403,7 @@ async fn a_target_that_stops_being_read_only_mid_batch_runs_nothing_more() {
     assert_eq!(quiet.titles(), vec!["event 2"]);
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_baseline_source_records_its_first_poll_without_runs() {
     let world = world(ExecutorKind::Claude);

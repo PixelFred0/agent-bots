@@ -8,10 +8,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::{Route, StatusNotes, TurnNotes};
-use crate::config::ExecutorKind;
-use crate::executor::{Job, Progress};
-use crate::followup::FollowUpMessage;
-use crate::source::{Message, ProactivePlatform};
+use crate::core::config::ExecutorKind;
+use crate::core::followup::FollowUpMessage;
+use crate::core::proactive::{Message, ProactivePlatform};
+use crate::executors::{Job, Progress};
 
 /// One chat platform's side of a conversation (Discord, Slack and cookout).
 ///
@@ -22,7 +22,7 @@ use crate::source::{Message, ProactivePlatform};
 /// decision, resets, the job, saving the run reference as soon as the
 /// executor reports it, follow-up directives, the footer's notes and the
 /// failure texts. A platform owns its connection (it runs as a
-/// [`crate::source::Source`]) and hands each message its intake accepted
+/// [`crate::core::proactive::Source`]) and hands each message its intake accepted
 /// ([`super::admit`]) to [`super::Conversations::answer`]. It posts only
 /// [`Escaped`] text, which core makes from the platform's own escaping and
 /// rendering functions.

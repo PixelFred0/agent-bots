@@ -54,6 +54,30 @@ The codebase is organized into four areas under `src/`:
 For the traits, boundaries, and invariants connecting these modules, see
 `docs/architecture.md`.
 
+## Features
+
+Each chat platform and event source is a cargo feature named after its folder
+and its config section: `discord`, `slack`, `cookout`, `github`, `sentry` and
+`posthog`. All are on by default. Schedules, follow-ups and both executors are
+always built. A smaller build leaves the others out:
+
+```sh
+cargo build --release --no-default-features --features slack
+```
+
+A build without a feature refuses, at startup, a config that has that section,
+and names the feature. Every platform's and source's credential variables are
+still removed from child processes. Inside a folder, `mod.rs` holds what every
+build needs (the `config` module, the credential variables and the platform's
+name); `source.rs` and the other modules are built only with the feature. A
+test that needs a platform or source other than its own is marked
+`#[cfg(feature = "...")]`. CI runs `cargo clippy` with no features and with
+each feature alone; run the same before a PR that touches more than one folder:
+
+```sh
+for f in "" discord slack cookout github sentry posthog; do cargo clippy --all-targets --locked --no-default-features --features "$f" -- -D warnings || break; done
+```
+
 ## Pull requests
 
 - Keep PRs small and focused on one concern.

@@ -10,6 +10,7 @@ fn with_posthog(body: &str) -> String {
     format!("{}\n{POSTHOG}{body}\n", sample())
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[test]
 fn parses_posthog_watch_with_defaults_and_overrides() {
     let config = Config::parse(&with_posthog(POSTHOG_WATCH)).unwrap();
@@ -39,6 +40,7 @@ fn parses_posthog_watch_with_defaults_and_overrides() {
     );
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[test]
 fn rejects_posthog_watch_on_non_claude_or_non_plan_channel() {
     let t3 = with_posthog(&POSTHOG_WATCH.replace("1002", "1001"));
@@ -52,6 +54,7 @@ fn rejects_posthog_watch_on_non_claude_or_non_plan_channel() {
     assert!(err.contains("plan"), "{err}");
 }
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[test]
 fn rejects_the_same_posthog_project_watched_twice() {
     let twice = format!("{POSTHOG_WATCH}\n{POSTHOG_WATCH}");

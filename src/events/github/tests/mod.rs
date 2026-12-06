@@ -9,19 +9,21 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 
 use super::*;
-use crate::config::ChannelRoute;
-use crate::config::Destination;
-use crate::config::ExecutorKind;
-use crate::executor::{Executor, Job};
-use crate::executor::{ProgressSender, RunOutput};
+use crate::core::config::ChannelRoute;
+use crate::core::config::Config;
+use crate::core::config::Destination;
+use crate::core::config::ExecutorKind;
+use crate::core::poll;
+use crate::core::poll::{PollHealth, Poster, RunBudget, Watcher, partition_by_budget};
+use crate::core::proactive::{Message, ProactiveRunner, SILENCE_SENTINEL};
+use crate::core::store::Store;
 use crate::executors::claude::config::PermissionMode;
-use crate::poll;
-use crate::poll::{PollHealth, Poster, RunBudget, Watcher, partition_by_budget};
-use crate::source::{Message, ProactiveRunner, SILENCE_SENTINEL};
-use crate::store::Store;
+use crate::executors::{Executor, Job};
+use crate::executors::{ProgressSender, RunOutput};
+use std::collections::HashSet;
 
 const REPO_VIEW_FIXTURE: &str = r#"{
         "defaultBranchRef": {
@@ -185,7 +187,7 @@ fn runner(executor: Arc<dyn Executor>) -> ProactiveRunner {
     config.discord.channels = vec![ChannelRoute {
         require_mention: Some(true),
         channel_id: 1002,
-        conversation: crate::config::ConversationMode::Continue,
+        conversation: crate::core::config::ConversationMode::Continue,
         project: PathBuf::from(PROJECT),
         executor: ExecutorKind::Claude,
         worktree: None,

@@ -52,7 +52,7 @@ pub struct CookoutAgent {
     pub worktree: Option<String>,
 }
 
-impl crate::conversation::Route for CookoutAgent {
+impl crate::core::conversation::Route for CookoutAgent {
     fn project(&self) -> &Path {
         &self.project
     }

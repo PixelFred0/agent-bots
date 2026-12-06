@@ -6,10 +6,10 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
+use crate::core::poll;
+use crate::core::proactive::{Rich, SILENCE_SENTINEL};
 use crate::core::untrusted::{self, UntrustedBlock, cap_head, cap_tail, sanitize_header_field};
 use crate::events::{EventJob, EventSource, WatchSettings};
-use crate::poll;
-use crate::source::{Rich, SILENCE_SENTINEL};
 
 use super::api::{GH_LIST_LIMIT, GhClient, Issue, WorkflowRun};
 use super::config::{GithubEventKind, GithubWatch};

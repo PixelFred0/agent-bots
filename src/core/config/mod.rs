@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::events::github::{MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
 use crate::executors::claude::config::ClaudeConfig;
 use crate::executors::t3::config::T3Config;
-use crate::github::{MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
 
 use self::checks::check_state_path;
 pub(crate) use self::checks::{ReadOnlyReason, check_branch};
@@ -68,13 +68,45 @@ pub struct Config {
     pub posthog: Option<PosthogConfig>,
     /// Follow-ups the agent schedules for itself; see `followup.rs`.
     #[serde(default)]
-    pub follow_ups: crate::followup::FollowUpsConfig,
+    pub follow_ups: crate::core::followup::FollowUpsConfig,
     /// Slack over Socket Mode; absent means no Slack connection.
     #[serde(default)]
     pub slack: Option<SlackConfig>,
     /// A cookout board; absent means no cookout connection.
     #[serde(default)]
     pub cookout: Option<CookoutConfig>,
+}
+
+/// The config sections that need a cargo feature, named as the section is,
+/// and whether this build has it.
+const FEATURE_SECTIONS: &[(&str, bool)] = &[
+    ("discord", cfg!(feature = "discord")),
+    ("slack", cfg!(feature = "slack")),
+    ("cookout", cfg!(feature = "cookout")),
+    ("github", cfg!(feature = "github")),
+    ("sentry", cfg!(feature = "sentry")),
+    ("posthog", cfg!(feature = "posthog")),
+];
+
+/// Refuses a section whose platform or event source this build leaves out
+/// (`sections`: [`FEATURE_SECTIONS`]), so the config is never quietly
+/// ignored.
+fn check_features(
+    table: &toml::Table,
+    at: &Locator,
+    sections: &[(&str, bool)],
+) -> anyhow::Result<()> {
+    for (section, built) in sections {
+        if !built && table.contains_key(*section) {
+            bail!(
+                "{}: this agent-bots was built without the `{section}` feature, so it cannot \
+                 use [{section}]; build it with `--features {section}` (on by default) or \
+                 remove the section",
+                at.at(section, None, "")
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn default_true() -> bool {
@@ -137,10 +169,15 @@ impl Config {
         text: &str,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
-        config.discord_configured =
-            toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key("discord"));
         let at = Locator::new(text);
+        // Before the sections are read, so a section this build leaves out
+        // is refused by name, however it is written.
+        let table = toml::from_str::<toml::Table>(text).ok();
+        if let Some(table) = &table {
+            check_features(table, &at, FEATURE_SECTIONS)?;
+        }
+        let mut config: Config = toml::from_str(text).map_err(|err| toml_error(text, &err))?;
+        config.discord_configured = table.is_some_and(|table| table.contains_key("discord"));
         config.state_path = expand_home(&config.state_path)?;
         check_state_path(&config.state_path, &at.at("", None, "state_path"))?;
 
@@ -276,7 +313,7 @@ impl Config {
                 &at,
                 &here,
                 watch.destination_fields(),
-                &crate::github::READ_ONLY,
+                &crate::events::github::READ_ONLY,
             )?;
         }
 

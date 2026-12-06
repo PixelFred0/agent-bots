@@ -17,8 +17,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::api::{MAX_RETRY_WAIT, SlackApi, retry_after};
 use super::handler::{Ignored, SeenEvents, SlackIntake, accept_event};
-use crate::config::SlackConfig;
-use crate::conversation::TurnItem;
+use crate::core::config::SlackConfig;
+use crate::core::conversation::TurnItem;
+use crate::core::http::backoff;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SocketMessage {
@@ -120,15 +121,6 @@ enum SessionEnd {
         hello: bool,
         retry_after: Option<Duration>,
     },
-}
-
-/// The wait before reconnect attempt `attempt` (1 = first after a loss):
-/// doubling from `base`, capped at `max`, plus up to half again as jitter
-/// (`jitter` in 0..1), never more than `max` in all.
-pub fn backoff(attempt: u32, base: Duration, max: Duration, jitter: f64) -> Duration {
-    let doubled = base.saturating_mul(1u32 << attempt.saturating_sub(1).min(16));
-    let delay = doubled.min(max);
-    (delay + delay.mul_f64(jitter.clamp(0.0, 1.0) / 2.0)).min(max)
 }
 
 /// The wait before the next connection: none after a refresh, else the

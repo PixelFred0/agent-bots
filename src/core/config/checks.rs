@@ -9,8 +9,8 @@ use super::{
     Config, Destination, DestinationFields, ExecutorKind, destination, valid_cookout_channel,
     valid_slack_id,
 };
-use crate::github::validate_branch;
-use crate::source::read_only_problem;
+use crate::core::proactive::read_only_problem;
+use crate::events::github::validate_branch;
 
 /// [`validate_branch`] without its message, which quotes the value.
 pub(crate) fn check_branch(branch: &str, place: &str) -> anyhow::Result<()> {

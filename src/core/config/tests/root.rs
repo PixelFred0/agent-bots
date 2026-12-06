@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[cfg(feature = "discord")]
 #[test]
 fn state_path_may_not_sit_in_home_or_a_root() {
     for path in ["~/state.db", "/state.db", "state.db"] {
@@ -14,6 +15,7 @@ fn state_path_may_not_sit_in_home_or_a_root() {
     Config::parse(&text).unwrap();
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn parses_full_example() {
     let config = Config::parse(&sample()).unwrap();
@@ -33,6 +35,7 @@ fn parses_full_example() {
     assert_eq!(config.render_prompt("fix it"), "From Discord:\nfix it");
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn the_shipped_example_config_parses() {
     let text = std::fs::read_to_string(format!("{}/agent-bots.example.toml", repo_dir()))
@@ -43,6 +46,7 @@ fn the_shipped_example_config_parses() {
     assert!(!config.schedules.is_empty());
 }
 
+#[cfg(feature = "discord")]
 #[test]
 fn rejects_template_without_placeholder() {
     let text = sample().replace("{task}", "task");
@@ -76,4 +80,57 @@ fn expands_home() {
         expand_home(Path::new("/abs")).unwrap(),
         PathBuf::from("/abs")
     );
+}
+
+#[test]
+fn a_section_whose_feature_is_not_built_is_refused_by_name() {
+    let text = "prompt_template = \"{task}\"\n\n[slack]\napp_id = \"x\"\n\n\
+                [[github.watch]]\nrepo = \"owner/name\"\n";
+    let table: toml::Table = toml::from_str(text).unwrap();
+    let at = Locator::new(text);
+    let built = |off: &str| -> Vec<(&str, bool)> {
+        FEATURE_SECTIONS
+            .iter()
+            .map(|&(section, _)| (section, section != off))
+            .collect()
+    };
+
+    let err = check_features(&table, &at, &built("slack"))
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "slack (line 3): this agent-bots was built without the `slack` feature, so it cannot \
+         use [slack]; build it with `--features slack` (on by default) or remove the section"
+    );
+    let err = check_features(&table, &at, &built("github"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("without the `github` feature") && err.contains("[github]"),
+        "{err}"
+    );
+    // A section the config does not use may be left out of the build.
+    check_features(&table, &at, &built("discord")).unwrap();
+    check_features(&table, &at, &built("")).unwrap();
+}
+
+#[test]
+fn this_build_refuses_exactly_the_sections_it_leaves_out() {
+    for &(section, built) in FEATURE_SECTIONS {
+        let text = format!("prompt_template = \"{{task}}\"\n[{section}]\n");
+        match Config::parse(&text) {
+            Err(err) if !built => {
+                let err = format!("{err:#}");
+                assert!(
+                    err.contains(&format!("without the `{section}` feature")),
+                    "{err}"
+                );
+            }
+            // Built: whatever the empty section's own checks say, never
+            // the feature error.
+            Err(err) => assert!(!format!("{err:#}").contains("feature"), "{err:#}"),
+            Ok(_) => assert!(built, "[{section}] was accepted without its feature"),
+        }
+    }
 }

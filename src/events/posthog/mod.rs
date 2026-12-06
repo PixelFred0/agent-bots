@@ -24,22 +24,21 @@
 //! `--poll-posthog-once` hook. The token and the source are here; core runs
 //! the watches.
 
+#[cfg(feature = "posthog")]
 pub mod api;
 pub mod config;
+#[cfg(feature = "posthog")]
 mod dry_run;
+#[cfg(feature = "posthog")]
 mod handler;
 
-use std::sync::Arc;
-
-use anyhow::{Context, bail};
-
-use crate::config::Config;
-use crate::core::secrets::SecretEnv;
-
-pub use api::*;
+#[cfg(feature = "posthog")]
+mod source;
 pub use config::*;
-pub use dry_run::*;
-pub use handler::*;
+#[cfg(feature = "posthog")]
+pub use source::*;
+
+use crate::core::secrets::SecretEnv;
 
 /// The PostHog personal API key's variable.
 pub const TOKEN_VAR: &str = "POSTHOG_API_KEY";
@@ -50,49 +49,5 @@ pub const SECRET_ENV: SecretEnv = SecretEnv {
     prefix: None,
 };
 
-/// The key from `POSTHOG_API_KEY`, through `lookup` so tests need not touch
-/// the process environment.
-pub fn token_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
-    match lookup(TOKEN_VAR) {
-        Some(token) if !token.trim().is_empty() => Ok(token.trim().to_string()),
-        _ => bail!(
-            "[[posthog.watch]] is configured but {} is not set; export a PostHog personal API \
-             key with the read-only scope error_tracking:read in that variable (it is never read \
-             from the config file)",
-            TOKEN_VAR
-        ),
-    }
-}
-
-/// The source that polls every `[[posthog.watch]]` entry; core runs it
-/// ([`crate::poll::WatchLoop`]).
-pub struct PosthogSource {
-    client: PosthogClient,
-    watches: Vec<PosthogWatch>,
-}
-
-impl PosthogSource {
-    pub fn new(config: &Config, token: String) -> anyhow::Result<Self> {
-        Ok(Self::with_client(
-            client_for(config, token)?,
-            config.posthog_watches().to_vec(),
-        ))
-    }
-
-    fn with_client(client: PosthogClient, watches: Vec<PosthogWatch>) -> Self {
-        Self { client, watches }
-    }
-}
-
-fn client_for(config: &Config, token: String) -> anyhow::Result<PosthogClient> {
-    let base_url = config
-        .posthog
-        .as_ref()
-        .map(|p| p.base_url.as_str())
-        .context("[posthog] is not configured")?;
-    let base = validate_base_url(base_url)?;
-    Ok(PosthogClient::new(Arc::new(real_transport(token)?), base))
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "posthog"))]
 mod tests;

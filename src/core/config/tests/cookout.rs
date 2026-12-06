@@ -18,6 +18,7 @@ fn cookout_error(text: &str) -> String {
     format!("{:#}", parse_cookout(text).unwrap_err())
 }
 
+#[cfg(all(feature = "discord", feature = "cookout"))]
 #[test]
 fn a_config_without_a_discord_table_runs_without_discord() {
     assert!(parse_cookout(&sample()).unwrap().discord_configured);
@@ -37,11 +38,13 @@ fn a_config_without_a_discord_table_runs_without_discord() {
     assert!(err.contains("not listed under discord.channels"), "{err}");
 }
 
+#[cfg(all(feature = "discord", feature = "cookout"))]
 #[test]
 fn no_cookout_table_means_no_cookout() {
     assert!(parse_cookout(&sample()).unwrap().cookout.is_none());
 }
 
+#[cfg(all(feature = "discord", feature = "cookout"))]
 #[test]
 fn a_cookout_table_with_agents_parses() {
     let text = with_cookout(
@@ -63,6 +66,8 @@ fn a_cookout_table_with_agents_parses() {
     assert_eq!(agent.worktree.as_deref(), Some("main"));
 }
 
+#[cfg(feature = "cookout")]
+#[cfg(all(feature = "discord", feature = "cookout"))]
 #[test]
 fn cookout_config_errors_name_the_place_and_no_value() {
     let agent = cookout_agent("owner/shop", "COOKOUT_KEY_SHOP", "");
@@ -191,6 +196,12 @@ fn with_cookout_entry(executor: &str, entry: &str) -> String {
 
 const COOKOUT_TARGET: &str = "cookout_agent = \"owner/shop\"\ncookout_channel = \"ops-2\"\n";
 
+#[cfg(all(
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry",
+    feature = "posthog"
+))]
 #[test]
 fn schedules_and_watches_take_a_cookout_agent_and_channel() {
     let shop = Destination::Cookout {
@@ -214,6 +225,14 @@ fn schedules_and_watches_take_a_cookout_agent_and_channel() {
     assert_eq!(config.posthog_watches()[0].destination(), shop);
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry",
+    feature = "posthog"
+))]
 #[test]
 fn cookout_destination_errors_name_the_place_and_no_value() {
     let schedule = |target: &str| {

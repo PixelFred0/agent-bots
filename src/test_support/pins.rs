@@ -4,9 +4,9 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::ExecutorKind;
-use crate::executor::{Progress, RunOutput};
-use crate::source::Rich;
+use crate::core::config::ExecutorKind;
+use crate::core::proactive::Rich;
+use crate::executors::{Progress, RunOutput};
 
 pub const EXECUTOR: ExecutorKind = ExecutorKind::T3;
 pub const ELAPSED: Duration = Duration::from_secs(75);
@@ -65,9 +65,9 @@ pub const FIRED_PART: &str = "⏰ follow-up in 2h: check <it> & @shop";
 pub const FIRED_ERROR: &str = "exit 1:\n  <!here> broke & @shop";
 
 /// The proactive message of a run that ended with `result`.
-pub fn run_message(result: anyhow::Result<RunOutput>) -> crate::source::Message {
-    crate::source::Message {
-        body: crate::source::Body::Run(crate::source::RunReport {
+pub fn run_message(result: anyhow::Result<RunOutput>) -> crate::core::proactive::Message {
+    crate::core::proactive::Message {
+        body: crate::core::proactive::Body::Run(crate::core::proactive::RunReport {
             header: header(),
             failed_header: failed_header(),
             executor: EXECUTOR,
@@ -81,8 +81,8 @@ pub fn run_message(result: anyhow::Result<RunOutput>) -> crate::source::Message 
 }
 
 /// A fired follow-up with an answer, or with an error.
-pub fn fired(failed: bool) -> crate::followup::FollowUpMessage {
-    crate::followup::FollowUpMessage {
+pub fn fired(failed: bool) -> crate::core::followup::FollowUpMessage {
+    crate::core::followup::FollowUpMessage {
         project: PROJECT.into(),
         executor: EXECUTOR,
         progress: progress(),
@@ -91,7 +91,7 @@ pub fn fired(failed: bool) -> crate::followup::FollowUpMessage {
         outcome: if failed {
             Err(FIRED_ERROR.into())
         } else {
-            Ok(crate::followup::Handled {
+            Ok(crate::core::followup::Handled {
                 body: FIRED_BODY.into(),
                 part: Some(FIRED_PART.into()),
             })

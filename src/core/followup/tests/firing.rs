@@ -1,5 +1,7 @@
 use super::*;
-use crate::test_support::proactive::{discord_fired, fire_discord, fire_slack};
+#[cfg(feature = "slack")]
+use crate::test_support::proactive::fire_slack;
+use crate::test_support::proactive::{discord_fired, fire_discord};
 
 #[tokio::test]
 async fn a_follow_up_that_does_not_match_its_conversation_is_dropped() {
@@ -97,6 +99,7 @@ async fn a_due_follow_up_runs_once_posts_and_may_schedule_again() {
     assert_eq!(firing.store.follow_up(PLATFORM, "11").unwrap(), None);
 }
 
+#[cfg(feature = "slack")]
 /// The review's probe: `@bot new` could not delete the conversation or
 /// its follow-up, so the rows survive; the follow-up must not fire.
 #[tokio::test]
@@ -106,7 +109,7 @@ async fn a_reset_the_store_could_not_write_stops_the_follow_up() {
     plant(&firing.store, &row(T0));
     firing
         .locks
-        .forget(crate::conversation::Platform::DISCORD, "11");
+        .forget(crate::core::conversation::Platform::DISCORD, "11");
     assert_eq!(
         fire_discord(&firing, row(T0)).await.unwrap(),
         Fired::Dropped("the conversation was reset".into())
@@ -129,7 +132,7 @@ async fn a_reset_the_store_could_not_write_stops_the_follow_up() {
     firing.store.set_follow_up("slack", &slack).unwrap();
     firing
         .locks
-        .forget(crate::conversation::Platform::SLACK, thread);
+        .forget(crate::core::conversation::Platform::SLACK, thread);
     assert_eq!(
         fire_slack(&firing, slack).await.unwrap(),
         Fired::Dropped("the conversation was reset".into())
@@ -236,7 +239,7 @@ async fn a_registered_route_is_checked_again_before_firing() {
     let project = root_path.join("example");
     std::fs::create_dir(&project).unwrap();
     let mut config = enabled();
-    config.discord.auto_register = Some(crate::config::AutoRegister {
+    config.discord.auto_register = Some(crate::core::config::AutoRegister {
         require_mention: true,
         guild_id: 1,
         projects_root: root_path.clone(),
@@ -250,7 +253,7 @@ async fn a_registered_route_is_checked_again_before_firing() {
         .store
         .register_channel(
             PLATFORM,
-            &crate::store::Registration {
+            &crate::core::store::Registration {
                 channel_id: 20,
                 project: project.clone(),
                 executor: ExecutorKind::T3,

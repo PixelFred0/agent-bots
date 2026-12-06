@@ -7,10 +7,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest::Url;
 
+use crate::core::poll;
+use crate::core::proactive::{Rich, SILENCE_SENTINEL};
 use crate::core::untrusted::{UntrustedBlock, cap_head, clean_link, sanitize_header_field};
 use crate::events::{EventJob, EventSource, WatchSettings};
-use crate::poll;
-use crate::source::{Rich, SILENCE_SENTINEL};
 
 use super::SentrySource;
 use super::api::{LatestEvent, SentryClient, SentryIssue};

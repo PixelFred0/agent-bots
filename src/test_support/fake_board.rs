@@ -8,7 +8,8 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::cookout::api::Client;
+#[cfg(feature = "cookout")]
+use crate::platforms::cookout::api::Client;
 
 /// The agent key every fake-board client uses.
 pub const KEY: &str = "ak_test_secret_123";
@@ -71,6 +72,7 @@ impl FakeBoard {
         Self { url, seen }
     }
 
+    #[cfg(feature = "cookout")]
     pub fn client(&self) -> Client {
         Client::new(&self.url, KEY.into()).unwrap()
     }

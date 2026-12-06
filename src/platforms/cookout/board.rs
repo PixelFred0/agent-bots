@@ -11,7 +11,7 @@
 
 use super::api::{Client, Error as ClientError, IdentityKind, MessageId, NewMessage, PostOutcome};
 use super::text;
-use crate::config::CookoutConfig;
+use crate::core::config::CookoutConfig;
 
 /// How often one reply is sent again after `thread_moved` before giving up.
 const MAX_THREAD_MOVES: usize = 5;

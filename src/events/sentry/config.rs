@@ -6,9 +6,9 @@ use anyhow::bail;
 use reqwest::Url;
 use serde::Deserialize;
 
-use crate::config::{Config, Destination, ReadOnlyReason};
 use crate::core::config::locate::Locator;
-use crate::poll;
+use crate::core::config::{Config, Destination, ReadOnlyReason};
+use crate::core::poll;
 
 /// Default polling interval in seconds.
 pub const DEFAULT_POLL_SECS: u64 = 120;
@@ -92,11 +92,12 @@ pub struct SentryWatch {
 impl SentryWatch {
     /// Where the watch posts; the config load checked the fields.
     pub fn destination(&self) -> Destination {
-        crate::config::destination("", self.destination_fields()).expect("checked at config load")
+        crate::core::config::destination("", self.destination_fields())
+            .expect("checked at config load")
     }
 
-    pub fn destination_fields(&self) -> crate::config::DestinationFields<'_> {
-        crate::config::DestinationFields {
+    pub fn destination_fields(&self) -> crate::core::config::DestinationFields<'_> {
+        crate::core::config::DestinationFields {
             channel_id: self.channel_id,
             slack_channel_id: self.slack_channel_id.as_deref(),
             cookout_agent: self.cookout_agent.as_deref(),
@@ -196,7 +197,7 @@ const READ_ONLY: ReadOnlyReason = ReadOnlyReason {
 
 impl Config {
     pub(crate) fn validate_sentry(&self, at: &Locator) -> anyhow::Result<()> {
-        use crate::sentry;
+        use crate::events::sentry;
         if sentry::validate_base_url(&self.sentry.base_url).is_err() {
             bail!(
                 "{} must be just https://host (no credentials, path or query)",

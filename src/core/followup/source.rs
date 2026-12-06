@@ -8,9 +8,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::{Clock, Fired, Firing, FollowUpsConfig, Timing, blocking, timing};
-use crate::conversation::{ConversationLocks, Platform};
-use crate::source::{ProactiveRunner, Source};
-use crate::store::{FollowUp, Store};
+use crate::core::conversation::{ConversationLocks, Platform};
+use crate::core::proactive::{ProactiveRunner, Source};
+use crate::core::store::{FollowUp, Store};
 
 /// How long the source sleeps at most between looks at the wall clock. A
 /// timer alone is not enough: timers stand still while the machine sleeps.

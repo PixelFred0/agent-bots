@@ -15,6 +15,6 @@ pub fn fake_command(dir: &Path, name: &str, body: &str) -> PathBuf {
 pub const HOSTILE_TASK: &str = "hi $(touch pwned) `touch pwned`; touch pwned && echo 'x' \"y\"";
 
 /// A progress channel nobody reads.
-pub fn progress() -> crate::executor::ProgressSender {
-    tokio::sync::watch::channel(crate::executor::Progress::default()).0
+pub fn progress() -> crate::executors::ProgressSender {
+    tokio::sync::watch::channel(crate::executors::Progress::default()).0
 }

@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
-use crate::store::{Conversation, Store};
+use crate::core::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
+use crate::core::store::{Conversation, Store};
 
 #[test]
 fn reset_markers_are_bounded_and_dropped_when_the_store_is_right_again() {
@@ -938,12 +938,15 @@ fn command_words_without_a_mention_need_the_whole_message() {
     // With a mention, as today: the first word.
     assert!(is_reset_for("new", true));
     assert!(is_reset_for("new fix the build", true));
+    #[cfg(feature = "discord")]
     assert!(is_unregister_for("unregister", true));
     // Without one: only the whole message `new`; a sentence that begins
     // with a command word stays a task; `unregister` never counts.
     assert!(is_reset_for("  New ", false));
     assert!(!is_reset_for("new tests are failing", false));
+    #[cfg(feature = "discord")]
     assert!(!is_unregister_for("unregister", false));
+    #[cfg(feature = "discord")]
     assert!(!is_unregister_for("Unregister the webhook", false));
 
     let route = TestRoute(PathBuf::from("/projects/example"));

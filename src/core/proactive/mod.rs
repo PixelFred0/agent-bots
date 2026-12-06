@@ -23,10 +23,10 @@ use std::sync::Arc;
 use anyhow::Context;
 use async_trait::async_trait;
 
-use crate::config::{Config, ExecutorKind};
-use crate::conversation::ConversationLocks;
-use crate::executor::{Executor, Executors};
-use crate::store::Store;
+use crate::core::config::{Config, ExecutorKind};
+use crate::core::conversation::ConversationLocks;
+use crate::core::store::Store;
+use crate::executors::{Executor, Executors};
 
 pub use message::*;
 pub use platform::*;

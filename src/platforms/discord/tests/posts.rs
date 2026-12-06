@@ -3,7 +3,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use super::*;
-use crate::config::ChannelKind;
+use crate::core::config::ChannelKind;
 use crate::platforms::discord::model::*;
 use crate::platforms::discord::routing::*;
 

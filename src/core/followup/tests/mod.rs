@@ -1,6 +1,7 @@
 //! The follow-up tests, by topic; the fixtures they share are here.
 
 mod directive;
+#[cfg(feature = "discord")]
 mod firing;
 mod plan;
 
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use chrono::NaiveDate;
 
 use super::*;
-use crate::executor::{Executor, ProgressSender, RunOutput};
+use crate::executors::{Executor, ProgressSender, RunOutput};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,10 +18,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 
-use crate::config::{ChannelRoute, Config};
-use crate::conversation::ConversationLocks;
-use crate::discord;
-use crate::executor::{Executors, Job};
+use crate::core::config::{ChannelRoute, Config};
+use crate::core::conversation::ConversationLocks;
+use crate::executors::{Executors, Job};
+use crate::platforms::discord;
 
 const H: i64 = 3600;
 /// 2026-01-05 12:00 UTC; tests read local time as UTC.

@@ -1,5 +1,5 @@
 //! Discord's REST API, the few calls the bot makes, over the shared reqwest
-//! client settings (`crate::http`): HTTPS only, no redirects, a timeout, a
+//! client settings (`crate::core::http`): HTTPS only, no redirects, a timeout, a
 //! capped body, errors that name the route but never a header or the token.
 //!
 //! The base URL is fixed to Discord's API; only tests can point a client
@@ -33,10 +33,10 @@ use tokio::time::Instant;
 
 use super::model::{Channel, ChannelType, Message};
 use super::proactive::DiscordPosts;
-use crate::config::{ChannelKind, DiscordConfig};
-use crate::conversation::{self, Escaped, Platform, one_line};
+use crate::core::config::{ChannelKind, DiscordConfig};
+use crate::core::conversation::{self, Escaped, Platform, one_line};
+use crate::core::http;
 use crate::core::text::split_message;
-use crate::http;
 
 /// Discord's API, version 10 (the current one,
 /// <https://discord.com/developers/docs/reference#api-versioning>).
@@ -446,7 +446,7 @@ fn discord_message(body: &str) -> String {
     }
     serde_json::from_str::<Error>(body)
         .map(|err| {
-            let line: String = crate::conversation::one_line(&err.message)
+            let line: String = crate::core::conversation::one_line(&err.message)
                 .chars()
                 .take(200)
                 .collect();

@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use super::{Action, Clock, DAY_SECS, Handled, Origin, after_answer_on, blocking, plan_on};
-use crate::config::{Config, ExecutorKind};
-use crate::conversation::{ConversationLocks, Route, project_name};
-use crate::executor::{Executors, Progress};
-use crate::source::{PostContext, ProactivePosting, is_silent};
-use crate::store::{Conversation, FollowUp, Store, valid_reference};
+use crate::core::config::{Config, ExecutorKind};
+use crate::core::conversation::{ConversationLocks, Route, project_name};
+use crate::core::proactive::{PostContext, ProactivePosting, is_silent};
+use crate::core::store::{Conversation, FollowUp, Store, valid_reference};
+use crate::executors::{Executors, Progress};
 
 /// A fired follow-up that has something to say, for its platform to render
-/// ([`crate::source::ProactivePlatform::render_follow_up`]).
+/// ([`crate::core::proactive::ProactivePlatform::render_follow_up`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowUpMessage {
     /// The project's folder name.

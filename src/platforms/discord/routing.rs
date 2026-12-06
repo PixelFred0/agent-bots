@@ -5,10 +5,12 @@ use std::collections::{HashMap, HashSet};
 
 use super::model::{GatewayIntents, Message, MessageFlags, MessageReferenceKind, MessageType};
 use super::render::reference_in_link;
-use crate::config::{ChannelKind, ChannelRoute, ConversationMode, DiscordConfig, ExecutorKind};
-use crate::conversation::{self, Incoming};
+use crate::core::config::{
+    ChannelKind, ChannelRoute, ConversationMode, DiscordConfig, ExecutorKind,
+};
+use crate::core::conversation::{self, Incoming};
+use crate::core::store::{Conversation, valid_reference};
 use crate::core::untrusted::BOT_LINK_MARKER;
-use crate::store::{Conversation, valid_reference};
 
 /// `GUILD_MESSAGES` delivers message events; Discord fills in `content` for
 /// messages that mention the bot without the privileged `MESSAGE_CONTENT`

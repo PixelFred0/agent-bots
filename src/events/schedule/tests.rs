@@ -5,11 +5,11 @@ use anyhow::anyhow;
 use chrono::{NaiveDateTime, TimeDelta};
 
 use super::*;
-use crate::config::ChannelRoute;
-use crate::config::ExecutorKind;
+use crate::core::config::ChannelRoute;
+use crate::core::config::ExecutorKind;
+use crate::core::proactive::is_silent;
 use crate::core::text::split_message;
-use crate::executor::{Executor, Job, ProgressSender, RunOutput};
-use crate::source::is_silent;
+use crate::executors::{Executor, Job, ProgressSender, RunOutput};
 
 fn schedule(body: &str) -> anyhow::Result<Schedule> {
     let text = format!("name = \"check\"\nchannel_id = 1\nprompt = \"look around\"\n{body}");
@@ -218,7 +218,7 @@ fn route() -> ChannelRoute {
     ChannelRoute {
         require_mention: Some(true),
         channel_id: 1,
-        conversation: crate::config::ConversationMode::Continue,
+        conversation: crate::core::config::ConversationMode::Continue,
         project: PathBuf::from("/code/my-app"),
         executor: ExecutorKind::T3,
         worktree: Some("main".into()),
@@ -235,6 +235,7 @@ async fn outcome_of(result: fn() -> anyhow::Result<RunOutput>) -> (Outcome, Job)
     (outcome, executor.job.into_inner().unwrap().unwrap())
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_report_can_be_answered_like_any_bot_message() {
     let (outcome, job) = outcome_of(|| {
@@ -282,6 +283,7 @@ async fn the_sentinel_posts_nothing() {
     assert_eq!(outcome, Outcome::Silent);
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn a_failed_run_is_reported_with_its_error() {
     let (outcome, _) = outcome_of(|| Err(anyhow!("t3 is not running"))).await;
@@ -296,6 +298,7 @@ async fn a_failed_run_is_reported_with_its_error() {
     assert!(message.ends_with("\nt3 is not running"), "{message}");
 }
 
+#[cfg(feature = "discord")]
 /// A check-in reads text written by strangers; a footer copied from it
 /// into the answer must not decide where a reply goes.
 #[tokio::test]
@@ -335,6 +338,7 @@ async fn a_forged_footer_in_the_answer_is_not_a_run() {
     );
 }
 
+#[cfg(feature = "discord")]
 #[tokio::test]
 async fn an_empty_answer_is_posted_as_such() {
     let (outcome, _) = outcome_of(|| {

@@ -8,7 +8,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use super::*;
-use crate::events::{posthog, sentry};
+#[cfg(feature = "posthog")]
+use crate::events::posthog;
+#[cfg(feature = "sentry")]
+use crate::events::sentry;
 
 const TOKEN: &str = "test-secret-token";
 
@@ -124,6 +127,7 @@ fn transport(settings: Settings) -> ReqwestTransport {
     ReqwestTransport::plain_http(TOKEN.into(), settings)
 }
 
+#[cfg(feature = "sentry")]
 #[tokio::test]
 async fn sentry_follows_a_redirect_on_its_host_but_not_to_another_host() {
     let elsewhere = Server::start(|_| ok("elsewhere")).await;
@@ -152,6 +156,7 @@ async fn sentry_follows_a_redirect_on_its_host_but_not_to_another_host() {
     assert!(elsewhere.seen().is_empty(), "{:?}", elsewhere.seen());
 }
 
+#[cfg(feature = "posthog")]
 #[tokio::test]
 async fn posthog_follows_no_redirect_at_all() {
     let configured = Server::start(|path| match path {
@@ -167,6 +172,7 @@ async fn posthog_follows_no_redirect_at_all() {
     assert_eq!(paths, ["/start"]);
 }
 
+#[cfg(all(feature = "sentry", feature = "posthog"))]
 /// Sentry's policy compares hosts only, so a redirect to another port on the
 /// configured host is followed; the token must not go along.
 #[tokio::test]
@@ -204,6 +210,7 @@ async fn the_token_goes_only_to_the_configured_host() {
     assert_eq!(seen.header("content-type"), Some("application/json"));
 }
 
+#[cfg(all(feature = "sentry", feature = "posthog"))]
 #[tokio::test]
 async fn a_body_over_the_cap_is_refused() {
     let server = Server::start(|path| match path {

@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
-use crate::config::ExecutorKind;
-use crate::executor::Progress;
+use crate::core::config::ExecutorKind;
+use crate::executors::Progress;
 use crate::platforms::slack::handler::tests::*;
 use crate::platforms::slack::render::{
     MESSAGE_LIMIT, answer_messages, message_body, render_footer,

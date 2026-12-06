@@ -15,7 +15,7 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use tokio::task::JoinSet;
 
-use crate::source::{Outcome, Presence, ProactiveRunner, Source};
+use crate::core::proactive::{Outcome, Presence, ProactiveRunner, Source};
 
 pub use config::*;
 pub use handler::*;

@@ -19,18 +19,18 @@ use super::routing::{
     Routes, Sent, effective_registrations, is_ordinary, not_typed_here, replied_run, route_for,
     routed_task, strip_mention,
 };
-use crate::config::{ChannelKind, ChannelRoute, ExecutorKind};
-use crate::conversation::{
+use crate::core::config::{ChannelKind, ChannelRoute, ExecutorKind};
+use crate::core::conversation::{
     self, Admission, Conversations, Escaped, FooterView, Incoming, Platform, StatusView, Turn,
     TurnItem, TurnNotes, TurnPolicy, is_reset_for,
 };
+use crate::core::followup;
+#[cfg(test)]
+use crate::core::store::Conversation;
 use crate::core::text::split_with_footer;
 use crate::core::untrusted::defuse_bot_markers;
-use crate::executor::Job;
-use crate::followup;
+use crate::executors::Job;
 use crate::platforms::ChatPlatform;
-#[cfg(test)]
-use crate::store::Conversation;
 
 /// Added to a registration notice when the channel takes plain messages but
 /// the bot started without the Message Content intent (decided at startup).
@@ -274,7 +274,7 @@ impl Handler {
 /// The shared job builder, as a Discord conversation uses it.
 #[cfg(test)]
 pub(crate) fn job_for(
-    config: &crate::config::Config,
+    config: &crate::core::config::Config,
     route: &ChannelRoute,
     task: &str,
     continuation: Option<Conversation>,
@@ -579,7 +579,7 @@ impl ChatPlatform for Discord {
 /// the only place a Discord message becomes a [`TurnItem`].
 mod intake {
     use super::*;
-    use crate::conversation::IntakeKey;
+    use crate::core::conversation::IntakeKey;
 
     /// Discord's intake key ([`IntakeKey`]); the private field keeps every
     /// other module from making one.

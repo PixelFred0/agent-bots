@@ -67,6 +67,14 @@ fn posthog(target: &str) -> String {
     )
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry",
+    feature = "posthog"
+))]
 #[test]
 fn each_source_keeps_its_read_only_error_text() {
     let t3 = "channel_id = 1001\n";
@@ -144,6 +152,14 @@ fn each_source_keeps_its_read_only_error_text() {
     }
 }
 
+#[cfg(all(
+    feature = "discord",
+    feature = "slack",
+    feature = "cookout",
+    feature = "github",
+    feature = "sentry",
+    feature = "posthog"
+))]
 #[test]
 fn read_only_targets_and_registered_channels_pass_at_load() {
     let auto_register = format!(

@@ -16,14 +16,14 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
-use crate::conversation::{self, Batches, Platform};
-use crate::executor::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
-use crate::followup;
+use crate::core::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
+use crate::core::conversation::{self, Batches, Platform};
+use crate::core::followup;
+use crate::core::store::{Conversation, Store};
+use crate::executors::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
 use crate::platforms::discord::api::{Http, KindState, MESSAGE_LIMIT};
 use crate::platforms::discord::model::Message;
 use crate::platforms::discord::register::GONE;
-use crate::store::{Conversation, Store};
 use crate::test_support::fake_board::{FakeBoard, Reply, Seen};
 use crate::test_support::forgery::FORGERY_ATTACKS;
 
