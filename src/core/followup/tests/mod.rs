@@ -13,16 +13,14 @@ use crate::executor::{Executor, ProgressSender, RunOutput};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 
 use crate::config::{ChannelRoute, Config};
 use crate::conversation::ConversationLocks;
-use crate::core::text::split_with_footer;
-use crate::discord::{self, MESSAGE_LIMIT};
-use crate::executor::{Executors, Job, Progress};
+use crate::discord;
+use crate::executor::{Executors, Job};
 
 const H: i64 = 3600;
 /// 2026-01-05 12:00 UTC; tests read local time as UTC.

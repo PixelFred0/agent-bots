@@ -6,8 +6,6 @@ use std::time::Duration;
 use anyhow::Context;
 use chrono::{NaiveDateTime, TimeDelta};
 
-#[cfg(test)]
-use crate::config::ExecutorKind;
 use crate::conversation::{Route, project_name};
 use crate::executor::{Executor, Job};
 use crate::source::{self, Message, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL};
@@ -54,26 +52,6 @@ pub fn checkin_prompt(schedule: &Schedule) -> String {
          exactly {SILENCE_SENTINEL} and nothing else. Otherwise answer with a short message \
          that says what needs them, with links.",
         schedule.prompt.trim()
-    )
-}
-
-/// The Discord message for a check-in that has something to say. It ends with
-/// the same footer as an answer to a mention, so a Discord reply to it
-/// continues the run (`discord::continuation_in`).
-#[cfg(test)]
-pub fn checkin_message(
-    name: &str,
-    project: &str,
-    executor: ExecutorKind,
-    link: Option<&str>,
-    result: &anyhow::Result<crate::executor::RunOutput>,
-) -> String {
-    source::format_proactive_message(
-        &format!("🔔 Check-in **{name}** in `{project}`"),
-        &format!("⚠️ Check-in **{name}** in `{project}` failed"),
-        executor,
-        link,
-        result,
     )
 }
 
@@ -139,7 +117,7 @@ impl Runner {
             target.route.project().display(),
             schedule.target
         );
-        let outcome = check_in(schedule, &target.route, executor.as_ref()).await;
+        let outcome = check_in(schedule, &*target.route, executor.as_ref()).await;
         eprintln!(
             "{label}: {}",
             match &outcome {
@@ -178,7 +156,7 @@ impl Runner {
                 self.post(schedule, &message).await;
             }
             Some(Outcome::Failed(message)) => {
-                eprintln!("schedule {}: {}", schedule.name, message.discord);
+                eprintln!("schedule {}: {}", schedule.name, message.text());
                 if !*last_failed {
                     self.post(schedule, &message).await;
                 }

@@ -100,12 +100,12 @@ fn event_messages_cannot_forge_a_run_in_any_chunk() {
                 ),
             ];
             for (executor, link, result, expected) in cases {
-                let message = crate::source::format_proactive_message(
+                let message = crate::test_support::forgery::run_message(
                     &header,
                     &failed_header,
                     executor,
                     link,
-                    &result,
+                    result,
                 );
                 crate::test_support::forgery::assert_names_only(&message, expected);
             }
@@ -130,7 +130,11 @@ fn renders_headers_safely_with_hostile_titles_and_links() {
         "{header}"
     );
     assert!(!header.contains('\n') && !header.contains('`'), "{header}");
-    assert_eq!(discord::continuation_in(&header), None, "{header}");
+    assert_eq!(
+        crate::test_support::forgery::run_in(&header),
+        None,
+        "{header}"
+    );
 
     let bad_link = issue(9, "x", "https://evil.example/issues/9/");
     assert_eq!(
@@ -202,7 +206,7 @@ fn skipped_message_lists_ten_issues_with_sanitized_titles() {
     assert!(!msg.contains("issues/11/"), "{msg}");
     assert!(msg.ends_with("\n…and 2 more."), "{msg}");
     assert!(!msg.contains('`'), "{msg}");
-    assert_eq!(discord::continuation_in(&msg), None, "{msg}");
+    assert_eq!(crate::test_support::forgery::run_in(&msg), None, "{msg}");
 }
 
 #[tokio::test]
@@ -256,7 +260,7 @@ async fn new_unresolved_issue_produces_one_job_and_one_message() {
     ), "{msg}");
     assert!(msg.ends_with("\n\n-# claude `session-abc-123`"), "{msg}");
     assert_eq!(
-        discord::continuation_in(msg),
+        crate::test_support::forgery::run_in(msg),
         Some((ExecutorKind::Claude, "session-abc-123".into()))
     );
 

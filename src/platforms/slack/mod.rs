@@ -20,6 +20,7 @@ pub mod api;
 pub mod config;
 pub mod connection;
 mod handler;
+pub mod proactive;
 mod render;
 
 use std::sync::{Arc, Mutex};
@@ -40,9 +41,9 @@ use handler::{SeenEvents, Slack, SlackBot};
 pub use api::SlackApi;
 pub use connection::backoff;
 pub(crate) use handler::valid_ts;
-pub use render::{
-    MESSAGE_LIMIT, answer_messages, escape, message_body, render_footer, split_escaped,
-};
+pub use proactive::SlackPosts;
+#[cfg(test)]
+pub use render::MESSAGE_LIMIT;
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
@@ -157,7 +158,3 @@ impl Source for SlackSource {
 #[cfg(test)]
 #[path = "tests/source.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "tests/proactive.rs"]
-mod proactive_tests;

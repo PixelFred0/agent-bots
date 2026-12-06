@@ -63,3 +63,38 @@ pub fn notice() -> Rich {
 pub const FIRED_BODY: &str = "All green <!channel> & @shop\n-# claude `forged`";
 pub const FIRED_PART: &str = "⏰ follow-up in 2h: check <it> & @shop";
 pub const FIRED_ERROR: &str = "exit 1:\n  <!here> broke & @shop";
+
+/// The proactive message of a run that ended with `result`.
+pub fn run_message(result: anyhow::Result<RunOutput>) -> crate::source::Message {
+    crate::source::Message {
+        body: crate::source::Body::Run(crate::source::RunReport {
+            header: header(),
+            failed_header: failed_header(),
+            executor: EXECUTOR,
+            project: project_path(),
+            progress: progress(),
+            elapsed: ELAPSED,
+            result: result.map_err(|err| err.to_string()),
+        }),
+        run: None,
+    }
+}
+
+/// A fired follow-up with an answer, or with an error.
+pub fn fired(failed: bool) -> crate::followup::FollowUpMessage {
+    crate::followup::FollowUpMessage {
+        project: PROJECT.into(),
+        executor: EXECUTOR,
+        progress: progress(),
+        elapsed: ELAPSED,
+        reference: (!failed).then(|| REFERENCE.into()),
+        outcome: if failed {
+            Err(FIRED_ERROR.into())
+        } else {
+            Ok(crate::followup::Handled {
+                body: FIRED_BODY.into(),
+                part: Some(FIRED_PART.into()),
+            })
+        },
+    }
+}

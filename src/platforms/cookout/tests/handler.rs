@@ -297,14 +297,10 @@ impl Fixture {
             HashMap::from([(ExecutorKind::T3, self.executor.clone() as Arc<dyn Executor>)]);
         let board = Board::from_clients(vec![(AGENT.into(), self.board.client())]);
         Arc::new(
-            crate::source::ProactiveRunner::new(
-                "not-a-token",
-                self.bot.config.clone(),
-                Arc::new(executors),
-            )
-            .with_cookout(Some(Arc::new(board)))
-            .with_store(self.store.clone())
-            .with_locks(self.bot.locks().clone()),
+            crate::test_support::proactive::runner(self.bot.config.clone(), Arc::new(executors))
+                .with_platform(crate::cookout::CookoutPosts::new(Some(Arc::new(board))))
+                .with_store(self.store.clone())
+                .with_locks(self.bot.locks().clone()),
         )
     }
 

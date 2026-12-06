@@ -17,7 +17,7 @@ fn renders_the_header_with_a_built_link_and_cleaned_title() {
     assert!(header.ends_with(&format!(
         " · <https://eu.posthog.com/project/12345/error_tracking/{ID_A}>"
     )));
-    assert_eq!(discord::continuation_in(&header), None);
+    assert_eq!(crate::test_support::forgery::run_in(&header), None);
     let mut nameless = issue(ID_A, 100, 1);
     nameless.name = String::new();
     nameless.description = "fallback text".into();

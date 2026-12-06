@@ -27,7 +27,8 @@ pub use firing::*;
 pub use plan::*;
 pub use source::*;
 
-/// The store's platform key for Discord conversations.
+/// The store's platform key for Discord conversations, in the tests.
+#[cfg(test)]
 const PLATFORM: &str = "discord";
 
 /// The marker that starts the directive line.
@@ -240,7 +241,7 @@ pub fn fired_prompt(note: &str) -> String {
 }
 
 /// Adds a follow-up part to the bot's footer. The run reference stays first,
-/// so `discord::continuation_in` still finds it.
+/// so a reply to it still continues the run.
 pub fn footer_with(footer: String, part: Option<&str>) -> String {
     match part {
         Some(part) => format!("{footer} · {part}"),
@@ -281,7 +282,7 @@ pub fn after_answer(
     answer: &str,
     now: i64,
 ) -> Handled {
-    after_answer_on(Platform::Discord, settings, store, origin, answer, now)
+    after_answer_on(Platform::DISCORD, settings, store, origin, answer, now)
 }
 
 /// [`after_answer`] for a conversation on `platform`. A Slack origin has 0

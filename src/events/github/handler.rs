@@ -144,7 +144,7 @@ pub fn skipped_events_message(
     max_runs_per_hour: usize,
     skipped: &[GithubEvent],
 ) -> String {
-    skipped_events_rich(repo, max_runs_per_hour, skipped).discord()
+    skipped_events_rich(repo, max_runs_per_hour, skipped).markdown()
 }
 
 /// The skipped-events notice, for any platform.
@@ -224,11 +224,11 @@ fn sanitize_github_url(url: &str) -> Option<String> {
 }
 
 pub fn ci_failure_header(repo: &str, run: &WorkflowRun) -> String {
-    ci_failure_line("🚨 CI failed", repo, run).discord()
+    ci_failure_line("🚨 CI failed", repo, run).markdown()
 }
 
 pub fn issue_opened_header(repo: &str, issue: &Issue) -> String {
-    issue_line("📝 New issue", repo, issue).discord()
+    issue_line("📝 New issue", repo, issue).markdown()
 }
 
 /// Builds the read-only triage prompt for a failed CI workflow run.

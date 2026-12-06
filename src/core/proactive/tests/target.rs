@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use super::*;
 use crate::core::proactive::{Outcome, Rich};
-use crate::store::Store;
+use crate::store::{Registration, Store};
 
 const REGISTERED: u64 = 2002;
 
@@ -49,7 +50,8 @@ fn register(store: &Store, root: &Path, id: u64, executor: ExecutorKind) {
 }
 
 fn runner(config: Config, store: Arc<Store>) -> ProactiveRunner {
-    ProactiveRunner::new("unused", Arc::new(config), Arc::new(HashMap::new())).with_store(store)
+    crate::test_support::proactive::runner(Arc::new(config), Arc::new(HashMap::new()))
+        .with_store(store)
 }
 
 #[tokio::test]
@@ -183,7 +185,7 @@ impl crate::poll::EventHandler<u64> for Unregistering<'_> {
         Rich::new()
     }
     async fn ready(&self) -> bool {
-        crate::poll::Recheck::still_valid(&self.recheck, &self.route).await
+        crate::poll::Recheck::still_valid(&self.recheck, &*self.route).await
     }
 }
 

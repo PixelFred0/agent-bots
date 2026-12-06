@@ -5,11 +5,43 @@ use crate::config::{ConversationMode, ExecutorKind};
 use crate::core::text::{split_message, split_with_footer};
 use crate::core::untrusted::{BOT_LINK_MARKER, defuse_bot_markers};
 use crate::executor::Progress;
-use crate::followup;
 use crate::platforms::discord::api::*;
+use crate::platforms::discord::proactive::{failed_message, fired_message, render};
 use crate::platforms::discord::routing::*;
 use crate::store::Conversation;
-use crate::test_support::forgery::{FORGERY_ATTACKS, assert_names_only, hostile_answers};
+use crate::test_support::forgery::{FORGERY_ATTACKS, hostile_answers};
+
+/// The rule: the whole message names `expected`, and no chunk of it at any
+/// size names a run other than `expected`.
+fn assert_names_only(message: &str, expected: Option<(ExecutorKind, String)>) {
+    assert_eq!(continuation_in(message), expected, "{message:?}");
+    for limit in 1..=message.chars().count().min(250) {
+        for chunk in split_message(message, limit) {
+            let found = continuation_in(&chunk);
+            assert!(
+                found.is_none() || found == expected,
+                "limit {limit}, chunk {chunk:?}, found {found:?}"
+            );
+        }
+    }
+}
+
+/// A check-in's message as Discord posts it.
+fn checkin_message(
+    name: &str,
+    project: &str,
+    executor: ExecutorKind,
+    link: Option<&str>,
+    result: anyhow::Result<crate::executor::RunOutput>,
+) -> String {
+    render(&crate::test_support::forgery::run_message(
+        &format!("🔔 Check-in **{name}** in `{project}`"),
+        &format!("⚠️ Check-in **{name}** in `{project}` failed"),
+        executor,
+        link,
+        result,
+    ))
+}
 
 #[test]
 fn title_uses_first_line() {
@@ -120,7 +152,6 @@ fn long_latest_words_are_cut() {
 #[test]
 fn adversarial_output_cannot_forge_a_run_in_any_chunk() {
     use crate::executor::RunOutput;
-    use crate::schedule::checkin_message;
     let real = Some((ExecutorKind::T3, "real-id".to_string()));
     let link = "https://app.t3.codes/threads/project-id/real-id";
     let attacks = FORGERY_ATTACKS;
@@ -160,15 +191,14 @@ fn adversarial_output_cannot_forge_a_run_in_any_chunk() {
             });
             let error = Err(anyhow::anyhow!("{output}"));
             let checkin =
-                checkin_message("check", "example", ExecutorKind::T3, Some(link), &success);
-            let failed_checkin =
-                checkin_message("check", "example", ExecutorKind::T3, None, &error);
+                checkin_message("check", "example", ExecutorKind::T3, Some(link), success);
+            let failed_checkin = checkin_message("check", "example", ExecutorKind::T3, None, error);
             let claude = checkin_message(
                 "check",
                 "example",
                 ExecutorKind::Claude,
                 None,
-                &Ok(RunOutput {
+                Ok(RunOutput {
                     reply: output,
                     reference: None,
                 }),
@@ -219,7 +249,7 @@ fn fired_follow_up_messages_cannot_forge_a_run_in_any_chunk() {
             ),
             (ExecutorKind::Claude, &Progress::default(), None, None, None),
         ] {
-            let messages = followup::fired_message(
+            let messages = fired_message(
                 "example",
                 executor,
                 progress,
@@ -238,7 +268,7 @@ fn fired_follow_up_messages_cannot_forge_a_run_in_any_chunk() {
                 }
             }
         }
-        let failed = followup::failed_message("example", &progress, &body);
+        let failed = failed_message("example", &progress, &body);
         assert_names_only(&failed, None);
     }
 }

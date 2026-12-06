@@ -11,6 +11,7 @@ pub mod config;
 pub mod connection;
 mod handler;
 pub mod model;
+pub mod proactive;
 pub mod register;
 mod render;
 mod routing;
@@ -31,11 +32,11 @@ use handler::{Discord, Handler};
 use model::GatewayIntents;
 use routing::{configured_forums, effective_registrations, intents};
 
-pub use api::{Http, MESSAGE_LIMIT, post, post_texts};
+pub use api::Http;
+pub use proactive::DiscordPosts;
 // Reached from outside only by tests (follow-up jobs, forgery checks).
 #[cfg(test)]
 pub(crate) use handler::job_for;
-pub use render::render_footer;
 #[cfg(test)]
 pub use routing::continuation_in;
 
@@ -97,7 +98,7 @@ impl Source for DiscordSource {
         let loaded = if self.store.is_open() {
             let (store, config) = (self.store.clone(), self.config.clone());
             tokio::task::spawn_blocking(move || {
-                let stored = store.registrations_with_mention(Platform::Discord.store_name())?;
+                let stored = store.registrations_with_mention(Platform::DISCORD.store_name())?;
                 anyhow::Ok(effective_registrations(
                     &config.discord,
                     register::load_routes_with_mention(&config.discord, &stored),
@@ -152,7 +153,3 @@ impl Source for DiscordSource {
         after_client_stopped(gateway.run(&on_event).await).await
     }
 }
-
-#[cfg(test)]
-#[path = "tests/proactive.rs"]
-mod proactive_tests;

@@ -5,4 +5,5 @@ pub mod fake_board;
 pub mod forgery;
 pub mod pins;
 pub mod poll;
+pub mod proactive;
 pub mod probe;

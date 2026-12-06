@@ -940,7 +940,7 @@ fn two_plain_messages_start_then_continue_in_a_mention_free_channel_only() {
             &route,
             &task,
             continuation,
-            Platform::Discord,
+            Platform::DISCORD,
         );
         if !continuing {
             // The run the executor would report back.

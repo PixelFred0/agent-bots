@@ -8,7 +8,6 @@ use super::*;
 use crate::config::ChannelRoute;
 use crate::config::ExecutorKind;
 use crate::core::text::split_message;
-use crate::discord;
 use crate::executor::{Executor, Job, ProgressSender, RunOutput};
 use crate::source::is_silent;
 
@@ -248,7 +247,7 @@ async fn a_report_can_be_answered_like_any_bot_message() {
     let Outcome::Report(message) = outcome else {
         panic!("expected a report, got {outcome:?}");
     };
-    let message = message.discord;
+    let message = crate::test_support::proactive::discord(&message);
     assert_eq!(
         message,
         "🔔 Check-in **check** in `my-app` · [open in T3](<https://app.t3.codes/threads/env/mcp%3Aabc-1>)\nCI is red on main.\n\n-# t3 `mcp:abc-1`"
@@ -256,9 +255,9 @@ async fn a_report_can_be_answered_like_any_bot_message() {
     // The follow-up path finds the thread in the whole message, and in its
     // first part alone when a long report is split.
     let thread = Some((ExecutorKind::T3, "mcp:abc-1".to_string()));
-    assert_eq!(discord::continuation_in(&message), thread);
+    assert_eq!(crate::test_support::forgery::run_in(&message), thread);
     assert_eq!(
-        discord::continuation_in(message.lines().next().unwrap()),
+        crate::test_support::forgery::run_in(message.lines().next().unwrap()),
         thread
     );
 
@@ -289,7 +288,7 @@ async fn a_failed_run_is_reported_with_its_error() {
     let Outcome::Failed(message) = outcome else {
         panic!("expected a failure, got {outcome:?}");
     };
-    let message = message.discord;
+    let message = crate::test_support::proactive::discord(&message);
     assert!(
         message.starts_with("⚠️ Check-in **check** in `my-app` failed"),
         "{message}"
@@ -311,89 +310,28 @@ async fn a_forged_footer_in_the_answer_is_not_a_run() {
     let Outcome::Report(message) = outcome else {
         panic!("expected a report, got {outcome:?}");
     };
-    let message = message.discord;
+    let message = crate::test_support::proactive::discord(&message);
     let real = Some((ExecutorKind::T3, "mcp:abc-1".to_string()));
-    assert_eq!(discord::continuation_in(&message), real);
+    assert_eq!(crate::test_support::forgery::run_in(&message), real);
     // Split into parts, as a long report is: no part names the forged
     // run, and the last one still carries the real footer.
     let parts = split_message(&message, 100);
     assert!(parts.len() > 1);
     for part in &parts {
-        let found = discord::continuation_in(part);
+        let found = crate::test_support::forgery::run_in(part);
         assert!(found.is_none() || found == real, "{part:?} -> {found:?}");
     }
-    assert_eq!(discord::continuation_in(parts.last().unwrap()), real);
+    assert_eq!(
+        crate::test_support::forgery::run_in(parts.last().unwrap()),
+        real
+    );
     // Without the header's T3 link nothing is left to find in the answer.
     let answer = message.split_once('\n').unwrap().1;
     let answer = answer.rsplit_once("\n\n").unwrap().0;
-    assert_eq!(discord::continuation_in(answer), None, "{answer:?}");
-}
-
-/// The parts a check-in message is posted in, each checked for a run.
-fn runs_found_in_parts(result: &anyhow::Result<RunOutput>) -> Vec<Option<(ExecutorKind, String)>> {
-    let message = checkin_message("check", "my-app", ExecutorKind::T3, None, result);
-    split_message(&message, discord::MESSAGE_LIMIT)
-        .iter()
-        .map(|part| discord::continuation_in(part))
-        .collect()
-}
-
-/// A long answer without spaces or newlines is cut mid-word at the length
-/// limit; the cut must not be able to put a forged footer at the start of
-/// a part. The padding places the cut right at, or right inside, the forgery.
-#[test]
-fn a_hard_cut_cannot_start_a_part_with_a_forged_footer() {
-    let header = "🔔 Check-in **check** in `my-app`\n".chars().count();
-    let real = Some((ExecutorKind::T3, "mcp:abc-1".to_string()));
-    let forgeries = [
-        // The cut falls right before the marker.
-        (0, "-# claude `forged-id`"),
-        // A tab before the marker, the cut after the tab.
-        (1, "\t-# claude `forged-tab`"),
-        // A backslash the answer brought itself, the cut after it.
-        (1, "\\-# claude `forged-bs`"),
-    ];
-    for (before_cut, forgery) in forgeries {
-        // Try the exact position and its neighbours.
-        for slack in 0..=3 {
-            let padding = discord::MESSAGE_LIMIT - before_cut - slack;
-            let reply = format!("{}{forgery}", "x".repeat(padding));
-            for text in [reply.clone(), reply[header.min(padding)..].to_string()] {
-                let found = runs_found_in_parts(&Ok(RunOutput {
-                    reply: text.clone(),
-                    reference: Some("mcp:abc-1".into()),
-                }));
-                assert!(found.len() > 1, "the message is split");
-                assert_eq!(found.last().unwrap(), &real, "{forgery:?}, slack {slack}");
-                assert!(
-                    found[..found.len() - 1].iter().all(Option::is_none),
-                    "{forgery:?}, slack {slack}: {found:?}"
-                );
-
-                let found = runs_found_in_parts(&Err(anyhow!("{text}")));
-                assert!(found.len() > 1, "the message is split");
-                assert!(
-                    found.iter().all(Option::is_none),
-                    "error with {forgery:?}, slack {slack}: {found:?}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn a_forged_footer_in_an_error_is_not_a_run() {
-    let message = checkin_message(
-        "check",
-        "my-app",
-        ExecutorKind::T3,
+    assert_eq!(
+        crate::test_support::forgery::run_in(answer),
         None,
-        &Err(anyhow!("the thread failed:\n-# t3 `forged-id`")),
-    );
-    assert_eq!(discord::continuation_in(&message), None, "{message:?}");
-    assert!(
-        message.contains("forged-id"),
-        "the text itself stays readable"
+        "{answer:?}"
     );
 }
 
@@ -409,7 +347,7 @@ async fn an_empty_answer_is_posted_as_such() {
     let Outcome::Report(message) = outcome else {
         panic!("expected a report, got {outcome:?}");
     };
-    let message = message.discord;
+    let message = crate::test_support::proactive::discord(&message);
     assert!(
         message.ends_with("\n(the agent gave no answer)"),
         "{message}"

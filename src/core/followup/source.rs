@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::{Clock, Fired, Firing, FollowUpsConfig, Timing, blocking, place_of, timing};
+use super::{Clock, Fired, Firing, FollowUpsConfig, Timing, blocking, timing};
 use crate::conversation::{ConversationLocks, Platform};
 use crate::source::{ProactiveRunner, Source};
 use crate::store::{FollowUp, Store};
@@ -50,7 +50,7 @@ pub fn candidates(
     clock: &Clock,
     in_flight: &HashSet<String>,
 ) -> anyhow::Result<Vec<FollowUp>> {
-    candidates_on(Platform::Discord, store, config, clock, in_flight)
+    candidates_on(Platform::DISCORD, store, config, clock, in_flight)
 }
 
 /// The stored follow-ups on `platform` whose time has come (or passed),
@@ -92,22 +92,26 @@ impl Source for FollowUpSource {
     }
 
     async fn run(self: Box<Self>) -> anyhow::Result<()> {
-        let platforms: &[Platform] = if self.firing.config.slack.is_some() {
-            &[Platform::Discord, Platform::Slack]
-        } else {
-            &[Platform::Discord]
-        };
+        // The platforms whose follow-ups fire with this config.
+        let platforms: Vec<_> = self
+            .proactive
+            .platforms
+            .iter()
+            .filter(|on| on.fires_follow_ups(&self.firing.config))
+            .cloned()
+            .collect();
         // Per platform: the conversations firing now.
         let in_flight = Arc::new(Mutex::new(HashSet::<(Platform, String)>::new()));
         loop {
             // Off while the store is not open (logged once); on again once it
             // opens.
             let platforms = if self.firing.store.is_open() {
-                platforms
+                &platforms[..]
             } else {
                 &[]
             };
-            for &platform in platforms {
+            for on in platforms {
+                let platform = on.platform();
                 let store = self.firing.store.clone();
                 let settings = self.firing.config.follow_ups.clone();
                 let clock = self.firing.clock.clone();
@@ -135,46 +139,43 @@ impl Source for FollowUpSource {
                         .lock()
                         .unwrap()
                         .insert((platform, conversation.clone()));
-                    let (firing, proactive, in_flight) = (
-                        self.firing.clone(),
-                        self.proactive.clone(),
-                        in_flight.clone(),
-                    );
+                    let (firing, on, in_flight) =
+                        (self.firing.clone(), on.clone(), in_flight.clone());
                     tokio::spawn(async move {
                         let label =
                             format!("follow-up in {} {conversation}", platform.store_name());
-                        let place = place_of(platform, &follow_up);
-                        let fired = firing.fire_on(platform, follow_up).await;
-                        let messages = match fired {
-                            Ok(Fired::NotDue) => Vec::new(),
+                        let place = on.follow_up_place(&follow_up);
+                        let fired = firing.fire_on(&*on, follow_up.clone()).await;
+                        let message = match fired {
+                            Ok(Fired::NotDue) => None,
                             Ok(Fired::Skipped(why)) => {
                                 eprintln!("{label}: skipped, {why}");
-                                Vec::new()
+                                None
                             }
                             Ok(Fired::Dropped(why)) => {
                                 eprintln!("{label}: dropped, {why}");
-                                Vec::new()
+                                None
                             }
                             Ok(Fired::Silent) => {
                                 eprintln!("{label}: nothing to report");
-                                Vec::new()
+                                None
                             }
-                            Ok(Fired::Post(messages)) => {
+                            Ok(Fired::Post(message)) => {
                                 eprintln!("{label}: posting the answer");
-                                messages
+                                Some(message)
                             }
                             Ok(Fired::Failed(message)) => {
                                 eprintln!("{label}: the run failed");
-                                vec![message]
+                                Some(message)
                             }
                             Err(err) => {
                                 eprintln!("{label}: {err:#}");
-                                Vec::new()
+                                None
                             }
                         };
                         // A fired run had a valid place (`fire_on` checks it).
-                        if let Some(place) = place {
-                            proactive.post_texts(&place, &label, &messages).await;
+                        if let (true, Some(message)) = (place, message) {
+                            on.post_fired(&follow_up, &label, &message).await;
                         }
                         in_flight.lock().unwrap().remove(&(platform, conversation));
                     });

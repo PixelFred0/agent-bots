@@ -278,37 +278,6 @@ fn the_daily_cap_counts_fired_follow_ups_over_a_rolling_day() {
     assert!(matches!(action, Action::Drop(why) if why == "daily limit"));
 }
 
-#[test]
-fn an_answer_with_the_follow_up_footer_part_still_continues_by_reply() {
-    let config = enabled();
-    let store = Store::open_in_memory().unwrap();
-    let result = handled(
-        &config,
-        &store,
-        "Started.\nFOLLOW_UP_IN: 2h | check the deploy",
-        T0,
-    );
-    let footer = footer_with(
-        discord::render_footer(
-            ExecutorKind::T3,
-            Duration::from_secs(133),
-            &Progress::default(),
-            Some("thread-1"),
-        ),
-        result.part.as_deref(),
-    );
-    let chunks = split_with_footer(&result.body, &footer, MESSAGE_LIMIT);
-    println!("{}", chunks[0]);
-    assert_eq!(
-        chunks,
-        vec!["Started.\n\n-# t3 `thread-1` · 2:13 · ⏰ follow-up in 2h: check the deploy"]
-    );
-    assert_eq!(
-        discord::continuation_in(&chunks[0]),
-        Some((ExecutorKind::T3, "thread-1".into()))
-    );
-}
-
 #[tokio::test]
 async fn check_in_and_event_runs_never_schedule() {
     // Check-ins, GitHub and Sentry events all run through
@@ -326,7 +295,7 @@ async fn check_in_and_event_runs_never_schedule() {
     let crate::source::Outcome::Report(message) = outcome else {
         panic!("expected a report");
     };
-    let message = message.discord;
+    let message = message.text();
     assert!(
         message.contains("FOLLOW_UP_IN: 2h | look again"),
         "{message}"

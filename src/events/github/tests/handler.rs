@@ -72,7 +72,11 @@ fn renders_headers_safely_with_hostile_titles_and_names() {
     );
     assert!(!header.contains('\n'), "{header}");
     assert!(!header.contains('`'), "{header}");
-    assert_eq!(discord::continuation_in(&header), None, "{header}");
+    assert_eq!(
+        crate::test_support::forgery::run_in(&header),
+        None,
+        "{header}"
+    );
 
     let hostile_issue = Issue {
         number: 7,
@@ -93,7 +97,11 @@ fn renders_headers_safely_with_hostile_titles_and_names() {
     );
     assert!(!header.contains('\n'), "{header}");
     assert!(!header.contains('`'), "{header}");
-    assert_eq!(discord::continuation_in(&header), None, "{header}");
+    assert_eq!(
+        crate::test_support::forgery::run_in(&header),
+        None,
+        "{header}"
+    );
 }
 
 #[test]
@@ -126,11 +134,11 @@ fn event_messages_cannot_forge_a_run_in_any_chunk() {
     let headers = [
         (
             ci_failure_header("owner/name", &run),
-            ci_failure_line("⚠️ Triage failed for CI failure", "owner/name", &run).discord(),
+            ci_failure_line("⚠️ Triage failed for CI failure", "owner/name", &run).markdown(),
         ),
         (
             issue_opened_header("owner/name", &issue),
-            issue_line("⚠️ Triage failed for issue", "owner/name", &issue).discord(),
+            issue_line("⚠️ Triage failed for issue", "owner/name", &issue).markdown(),
         ),
     ];
     for (header, failed_header) in headers {
@@ -162,12 +170,12 @@ fn event_messages_cannot_forge_a_run_in_any_chunk() {
                 ),
             ];
             for (executor, link, result, expected) in cases {
-                let message = crate::source::format_proactive_message(
+                let message = crate::test_support::forgery::run_message(
                     &header,
                     &failed_header,
                     executor,
                     link,
-                    &result,
+                    result,
                 );
                 crate::test_support::forgery::assert_names_only(&message, expected);
             }
@@ -273,8 +281,14 @@ async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
     assert_eq!(watcher.watch().default_branch.as_deref(), Some("main"));
 
     let posted = poster.messages.into_inner().unwrap();
-    let messages: Vec<String> = posted.iter().map(|msg| msg.discord.clone()).collect();
-    let slack_messages: Vec<Vec<String>> = posted.iter().map(|msg| msg.slack.clone()).collect();
+    let messages: Vec<String> = posted
+        .iter()
+        .map(crate::test_support::proactive::discord)
+        .collect();
+    let slack_messages: Vec<Vec<String>> = posted
+        .iter()
+        .map(crate::test_support::proactive::slack)
+        .collect();
     // The same message on Slack: escaped, Slack's last line, no run.
     assert_eq!(
         slack_messages,
@@ -307,7 +321,7 @@ async fn new_failed_run_on_watched_branch_produces_one_job_and_one_message() {
     );
     assert!(msg.ends_with("\n\n-# claude `session-abc-123`"), "{msg}");
     assert_eq!(
-        discord::continuation_in(msg),
+        crate::test_support::forgery::run_in(msg),
         Some((ExecutorKind::Claude, "session-abc-123".into()))
     );
 }
@@ -494,5 +508,5 @@ fn skipped_events_message_caps_links_and_sanitizes_hostile_titles() {
     );
     assert!(msg.ends_with("\n…and 2 more."), "{msg}");
     assert!(!msg.contains('`'), "{msg}");
-    assert_eq!(discord::continuation_in(&msg), None, "{msg}");
+    assert_eq!(crate::test_support::forgery::run_in(&msg), None, "{msg}");
 }

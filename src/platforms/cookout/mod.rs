@@ -25,6 +25,7 @@ pub mod board;
 pub mod config;
 pub mod connection;
 mod handler;
+pub mod proactive;
 mod render;
 pub mod text;
 
@@ -46,7 +47,7 @@ use board::Board;
 use connection::StreamConfig;
 use handler::{AgentBot, Cookout, Ledger};
 
-pub(crate) use render::render_footer;
+pub use proactive::CookoutPosts;
 /// Each agent's key, in `[[cookout.agent]]` order, from the variables their
 /// `key_env` names. The config check already made sure they are set.
 pub fn keys_from_env(
@@ -185,7 +186,3 @@ impl Source for CookoutSource {
 #[cfg(test)]
 #[path = "tests/source.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "tests/proactive.rs"]
-mod proactive_tests;

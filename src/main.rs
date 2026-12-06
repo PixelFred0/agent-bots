@@ -179,15 +179,16 @@ async fn main() -> anyhow::Result<()> {
     let proactive = Arc::new(
         // Without [discord] no destination can be a Discord channel (config
         // load refuses one), so the empty token is never sent.
-        ProactiveRunner::new(
-            token.as_deref().unwrap_or_default(),
-            config.clone(),
-            executors.clone(),
-        )
-        .with_slack(slack_api.as_ref().map(|(_, paced)| paced.clone()))
-        .with_cookout(cookout_board.clone())
-        .with_store(store.clone())
-        .with_locks(locks.clone()),
+        ProactiveRunner::new(config.clone(), executors.clone())
+            .with_platform(discord::DiscordPosts::new(
+                token.as_deref().unwrap_or_default(),
+            ))
+            .with_platform(slack::SlackPosts::new(
+                slack_api.as_ref().map(|(_, paced)| paced.clone()),
+            ))
+            .with_platform(cookout::CookoutPosts::new(cookout_board.clone()))
+            .with_store(store.clone())
+            .with_locks(locks.clone()),
     );
 
     if let Some(name) = run_schedule {

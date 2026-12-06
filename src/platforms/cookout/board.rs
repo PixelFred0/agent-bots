@@ -108,18 +108,18 @@ impl Board {
 
     /// Posts each part as a reply in `thread`, as `agent`, in order. Every part
     /// is tried; the last failure is returned.
-    pub async fn post_replies(
+    pub async fn post_replies<T: AsRef<str> + Sync>(
         &self,
         agent: &str,
         channel: &str,
         thread: MessageId,
-        parts: &[String],
+        parts: &[T],
     ) -> Result<(), ClientError> {
         let client = self.client_or_err(agent)?;
         let mut seen = None;
         let mut failed = None;
         for part in parts {
-            if let Err(err) = reply(client, channel, thread, &mut seen, part).await {
+            if let Err(err) = reply(client, channel, thread, &mut seen, part.as_ref()).await {
                 failed = Some(err);
             }
         }

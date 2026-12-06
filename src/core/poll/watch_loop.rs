@@ -15,7 +15,6 @@ use super::{
     EventHandler, EventJob, EventSource, PollHealth, Poster, Recheck, StoredKey, WatchSettings,
     WatchState, WatchStore, act_on_events_at, report_poll_failure,
 };
-use crate::conversation::Route;
 use crate::executor::{Executor, Job};
 use crate::source::{
     Outcome, Presence, ProactiveRunner, Rich, Source, Target, TargetRecheck, TargetRoute,
@@ -328,7 +327,7 @@ impl<S: EventSource> EventHandler<usize> for Handler<'_, S> {
     }
 
     async fn ready(&self) -> bool {
-        self.recheck.still_valid(self.route).await
+        self.recheck.still_valid(&**self.route).await
     }
 }
 

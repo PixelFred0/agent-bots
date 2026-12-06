@@ -83,7 +83,7 @@ impl Handler {
         }
         let (store, config) = (self.store.clone(), self.config.clone());
         let loaded = tokio::task::spawn_blocking(move || {
-            let stored = store.registrations_with_mention(Platform::Discord.store_name())?;
+            let stored = store.registrations_with_mention(Platform::DISCORD.store_name())?;
             anyhow::Ok(effective_registrations(
                 &config.discord,
                 register::load_routes_with_mention(&config.discord, &stored),
@@ -279,7 +279,7 @@ pub(crate) fn job_for(
     task: &str,
     continuation: Option<Conversation>,
 ) -> Job {
-    conversation::job_for(config, route, task, continuation, Platform::Discord)
+    conversation::job_for(config, route, task, continuation, Platform::DISCORD)
 }
 
 impl Handler {
@@ -412,7 +412,7 @@ impl Handler {
                     Ok(Some(run)) => {
                         let (store, project) = (self.store.clone(), route.project.clone());
                         let checked = tokio::task::spawn_blocking(move || {
-                            conversation::check_reply(&store, Platform::Discord, run, &project)
+                            conversation::check_reply(&store, Platform::DISCORD, run, &project)
                         })
                         .await
                         .map_err(anyhow::Error::from)
@@ -470,7 +470,7 @@ impl Handler {
 
 #[async_trait]
 impl TurnNotes for Discord {
-    const PLATFORM: Platform = Platform::Discord;
+    const PLATFORM: Platform = Platform::DISCORD;
     type Message = Message;
     type Note = Message;
     type Intake = DiscordIntake;

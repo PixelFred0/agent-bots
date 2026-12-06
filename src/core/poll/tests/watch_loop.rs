@@ -148,7 +148,7 @@ fn runner(config: Config, store: Arc<Store>, executor: Arc<Recording>) -> Proact
         (ExecutorKind::Claude, executor.clone()),
         (ExecutorKind::T3, executor),
     ]);
-    ProactiveRunner::new("unused", Arc::new(config), Arc::new(executors)).with_store(store)
+    crate::test_support::proactive::runner(Arc::new(config), Arc::new(executors)).with_store(store)
 }
 
 struct World {

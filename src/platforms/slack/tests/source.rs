@@ -13,6 +13,7 @@ use crate::platforms::slack::connection::MentionHandler;
 use crate::platforms::slack::handler::tests::*;
 use crate::platforms::slack::handler::{Mention, admitted};
 use crate::platforms::slack::render::tests::*;
+use crate::source::ProactivePosting;
 use crate::store::Conversation;
 
 #[test]
@@ -100,8 +101,8 @@ fn proactive(
 ) -> Arc<crate::source::ProactiveRunner> {
     let executors: Executors = HashMap::from([(ExecutorKind::T3, executor)]);
     Arc::new(
-        crate::source::ProactiveRunner::new("unused", config, Arc::new(executors))
-            .with_slack(Some(api))
+        crate::test_support::proactive::runner(config, Arc::new(executors))
+            .with_platform(crate::slack::SlackPosts::new(Some(api)))
             .with_store(store),
     )
 }
@@ -265,15 +266,19 @@ async fn a_slack_thread_follow_up_that_cannot_be_posted_is_logged_once_and_clear
             from_local: |local| Some(local.and_utc().timestamp()),
         },
     };
-    let Fired::Post(messages) = firing.fire_on(Platform::Slack, row.clone()).await.unwrap() else {
+    let Fired::Post(fired) = firing
+        .fire_on(&SlackPosts::new(None), row.clone())
+        .await
+        .unwrap()
+    else {
         panic!("expected a post");
     };
     // The thread is gone: Slack answers the next post with an error.
     let attempts = api.attempts.lock().unwrap().len();
     *api.limit_attempt.lock().unwrap() = Some((attempts, Duration::from_secs(1)));
-    let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
-    let place = followup::place_of(Platform::Slack, &row).unwrap();
-    runner.post_texts(&place, "test", &messages).await;
+    SlackPosts::new(Some(api.clone()))
+        .post_fired(&row, "test", &fired)
+        .await;
     assert_eq!(
         api.attempts.lock().unwrap().len(),
         attempts + 1,
@@ -281,7 +286,7 @@ async fn a_slack_thread_follow_up_that_cannot_be_posted_is_logged_once_and_clear
     );
     assert!(store.follow_up("slack", &key).unwrap().is_none(), "cleared");
     let again = followup::candidates_on(
-        Platform::Slack,
+        Platform::SLACK,
         &store,
         &config.follow_ups,
         &firing.clock,
@@ -337,10 +342,10 @@ async fn a_reply_while_a_split_proactive_post_is_still_posting_continues_its_run
         held.clone(),
         bot.store.clone(),
     );
+    // A notice Slack posts in two parts.
+    let text = format!("{}\npart 2", "x".repeat(MESSAGE_LIMIT - 1));
     let message = crate::source::Message {
-        discord: String::new(),
-        slack: vec!["part 1".into(), "part 2".into()],
-        cookout: Vec::new(),
+        body: crate::source::Body::Notice(crate::source::Rich::new().text(text)),
         run: Some((
             Conversation {
                 executor: ExecutorKind::T3,
@@ -461,7 +466,6 @@ async fn proactive_slack_posts_escape_hostile_text_split_and_are_paced() {
 #[tokio::test]
 async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
     use crate::followup::{self, Fired, Firing};
-    use crate::source::Place;
     use std::sync::atomic::AtomicI64;
 
     let thread = "1700000001.000001";
@@ -505,13 +509,7 @@ async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
     let row = store.follow_up("slack", &key).unwrap().unwrap();
     assert_eq!((row.channel_id, row.route_channel_id), (0, 0));
     assert_eq!(row.run.reference, "ref-1");
-    assert_eq!(
-        followup::place_of(Platform::Slack, &row),
-        Some(Place::Slack {
-            channel: CHANNEL.into(),
-            thread_ts: Some(thread.into()),
-        })
-    );
+    assert!(SlackPosts::new(None).follow_up_place(&row));
 
     // 2. Not yet due; then due: it continues the run in the thread.
     let now = Arc::new(AtomicI64::new(row.due_at - 60));
@@ -534,7 +532,7 @@ async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
     let none = std::collections::HashSet::new();
     let due = |store: &Store| {
         followup::candidates_on(
-            Platform::Slack,
+            Platform::SLACK,
             store,
             &config.follow_ups,
             &firing.clock,
@@ -546,9 +544,14 @@ async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
     now.store(row.due_at + 60, Ordering::SeqCst);
     let due = due(&store);
     assert_eq!(due, vec![row.clone()]);
-    let Fired::Post(messages) = firing.fire_on(Platform::Slack, row.clone()).await.unwrap() else {
+    let Fired::Post(fired) = firing
+        .fire_on(&SlackPosts::new(None), row.clone())
+        .await
+        .unwrap()
+    else {
         panic!("expected a post");
     };
+    let messages = crate::test_support::proactive::slack_fired(&fired);
     let jobs = executor.jobs.lock().unwrap().clone();
     assert_eq!(jobs[1].continue_from.as_deref(), Some("ref-1"));
     assert!(jobs[1].prompt.contains("check the deploy"));
@@ -558,9 +561,9 @@ async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
             "⏰ Follow-up in `example`\nThe deploy &lt;!here&gt; finished.\n\n`t3` · 0:00 · <{OUR_LINK}|open in T3>"
         )]
     );
-    let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
-    let place = followup::place_of(Platform::Slack, &row).unwrap();
-    runner.post_texts(&place, "test", &messages).await;
+    SlackPosts::new(Some(api.clone()))
+        .post_fired(&row, "test", &fired)
+        .await;
     let posted = api.posts.lock().unwrap().last().unwrap().clone();
     assert_eq!(posted["channel"], CHANNEL);
     assert_eq!(posted["thread_ts"], thread);
@@ -603,7 +606,7 @@ async fn a_slack_follow_up_is_dropped_when_its_key_or_run_does_not_match_and_new
         let mut bad = row.clone();
         bad.conversation_id = key.into();
         bad.channel_id = channel_id;
-        assert_eq!(followup::place_of(Platform::Slack, &bad), None, "{key}");
+        assert!(!SlackPosts::new(None).follow_up_place(&bad), "{key}");
     }
     let mut bad = row.clone();
     bad.channel_id = 5;
@@ -616,7 +619,7 @@ async fn a_slack_follow_up_is_dropped_when_its_key_or_run_does_not_match_and_new
         clock: followup::Clock::system(),
     };
     assert!(matches!(
-        firing.fire_on(Platform::Slack, bad).await.unwrap(),
+        firing.fire_on(&SlackPosts::new(None), bad).await.unwrap(),
         Fired::Dropped(_)
     ));
     assert!(store.follow_up("slack", CHANNEL).unwrap().is_none());

@@ -15,7 +15,6 @@ use anyhow::{Context, bail};
 use async_trait::async_trait;
 use tokio::task::JoinSet;
 
-use crate::config::Destination;
 use crate::source::{Outcome, Presence, ProactiveRunner, Source};
 
 pub use config::*;
@@ -71,15 +70,10 @@ pub async fn run_once(proactive: Arc<ProactiveRunner>, name: &str) -> anyhow::Re
                 known.join(", ")
             )
         })?;
-    // The daemon checks each cookout agent's key when its adapter starts; a
-    // one-shot run has no adapter, so it checks the one it will post as.
-    if let Destination::Cookout { agent, .. } = &schedule.target {
-        let board = runner
-            .proactive
-            .cookout
-            .as_ref()
-            .context("no [cookout] table")?;
-        board.check_identity(agent).await?;
+    // The daemon checks who it posts as when an adapter starts (cookout's
+    // agent keys); a one-shot run has no adapter, so it checks here.
+    if let Some(platform) = runner.proactive.platform_for(&schedule.target) {
+        platform.check_identity(&schedule.target).await?;
     }
     let mut presence = Presence::default();
     let label = format!("schedule {name}");
@@ -97,7 +91,7 @@ pub async fn run_once(proactive: Arc<ProactiveRunner>, name: &str) -> anyhow::Re
                 .try_post(&schedule.target, &label, &message)
                 .await
                 .context("could not post the failure")?;
-            bail!("{}", message.discord)
+            bail!("{}", message.text())
         }
     }
 }
