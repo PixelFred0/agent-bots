@@ -11,6 +11,7 @@ use crate::core::config::ExecutorKind;
 
 mod events;
 mod follow_ups;
+mod mailbox;
 mod registrations;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,7 +439,7 @@ impl Store {
 }
 
 /// The newest schema this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
     let tx = connection.transaction()?;
@@ -520,6 +521,19 @@ fn migrate(connection: &mut Connection) -> anyhow::Result<()> {
         PRAGMA user_version = 5;",
         )
         .context("migrating state schema to version 5")?;
+    }
+    if version < 6 {
+        // The assistant mailbox's delivery marks (`store::mailbox`). Times
+        // are unix milliseconds.
+        tx.execute_batch(
+            "CREATE TABLE mailbox_deliveries (
+            conversation TEXT NOT NULL, item_id INTEGER NOT NULL, text_hash INTEGER NOT NULL,
+            first_tried_at INTEGER NOT NULL, delivered INTEGER NOT NULL,
+            PRIMARY KEY(conversation, item_id)
+        );
+        PRAGMA user_version = 6;",
+        )
+        .context("migrating state schema to version 6")?;
     }
     tx.commit()?;
     Ok(())

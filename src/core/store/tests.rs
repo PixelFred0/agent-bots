@@ -179,7 +179,8 @@ fn version_4_database_migrates_in_place_and_old_registrations_require_a_mention(
         let store = Store::open(&path).unwrap();
         // Roll the file back to exactly what version 4 created.
         store.raw_batch(
-                "DROP TABLE registered_channels;
+                "DROP TABLE mailbox_deliveries;
+                 DROP TABLE registered_channels;
                  CREATE TABLE registered_channels (
                     platform TEXT NOT NULL, channel_id TEXT NOT NULL,
                     project TEXT NOT NULL, executor TEXT NOT NULL, worktree TEXT,
@@ -233,7 +234,7 @@ fn version_1_database_migrates_in_place_and_reopens() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, SCHEMA_VERSION);
     check_event_state_round_trip(&path);
     assert_eq!(
         store.conversation("discord", "123", P.as_ref()).unwrap(),
@@ -404,7 +405,7 @@ fn version_2_database_migrates_in_place_and_keeps_its_rows() {
         .unwrap()
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, SCHEMA_VERSION);
     check_event_state_round_trip(&path);
     assert_eq!(
         store.conversation("discord", "123", P.as_ref()).unwrap(),
@@ -481,6 +482,7 @@ fn version_3_database_migrates_in_place_and_keeps_its_rows() {
         // Roll the file back to exactly what version 3 created.
         store.raw_batch(
                 "DROP TABLE event_seen; DROP TABLE event_charges; DROP TABLE event_cutoffs;
+                 DROP TABLE mailbox_deliveries;
                  DROP TABLE registered_channels;
                  CREATE TABLE registered_channels (
                     platform TEXT NOT NULL, channel_id TEXT NOT NULL,
@@ -540,7 +542,7 @@ fn deletes_event_state_older_than_the_given_times() {
 fn refuses_a_newer_schema() {
     let connection = Connection::open_in_memory().unwrap();
     connection
-        .execute_batch("PRAGMA user_version = 6;")
+        .execute_batch("PRAGMA user_version = 7;")
         .unwrap();
     assert!(Store::from_connection(connection).is_err());
 }
@@ -573,4 +575,101 @@ fn a_store_that_cannot_be_opened_refuses_every_call_until_it_reopens() {
         store.conversation("discord", "123", P.as_ref()).unwrap(),
         Some(run())
     );
+}
+
+use super::mailbox::DeliveryMark;
+
+#[test]
+fn a_delivery_mark_keeps_its_first_time_turns_delivered_and_clears_on_ack() {
+    let store = Store::open_in_memory().unwrap();
+    assert_eq!(store.delivery_mark("owner", 7, 11).unwrap(), None);
+    store.mark_delivering("owner", 7, 11, 1_000).unwrap();
+    // A second attempt of the same item keeps the first time.
+    store.mark_delivering("owner", 7, 11, 2_000).unwrap();
+    let delivering = DeliveryMark {
+        first_tried_at: 1_000,
+        delivered: false,
+    };
+    assert_eq!(
+        store.delivery_mark("owner", 7, 11).unwrap(),
+        Some(delivering)
+    );
+    // Another conversation, another item or another text has no mark.
+    assert_eq!(store.delivery_mark("family", 7, 11).unwrap(), None);
+    assert_eq!(store.delivery_mark("owner", 8, 11).unwrap(), None);
+    assert_eq!(store.delivery_mark("owner", 7, 12).unwrap(), None);
+
+    store.mark_delivered("owner", 7).unwrap();
+    assert!(
+        store
+            .delivery_mark("owner", 7, 11)
+            .unwrap()
+            .unwrap()
+            .delivered
+    );
+    store.mark_delivering("owner", 9, 13, 3_000).unwrap();
+    store.mark_delivering("family", 8, 14, 3_000).unwrap();
+    // The acknowledgement is cumulative and per conversation.
+    store.clear_delivery_marks("owner", 8).unwrap();
+    assert_eq!(store.delivery_mark("owner", 7, 11).unwrap(), None);
+    assert!(store.delivery_mark("owner", 9, 13).unwrap().is_some());
+    assert!(store.delivery_mark("family", 8, 14).unwrap().is_some());
+}
+
+#[test]
+fn a_mark_of_another_text_under_the_same_id_is_replaced() {
+    let store = Store::open_in_memory().unwrap();
+    store.mark_delivering("owner", 1, 11, 1_000).unwrap();
+    store.mark_delivered("owner", 1).unwrap();
+    // The assistant started its ids again: item 1 is a new message.
+    store.mark_delivering("owner", 1, 22, 5_000).unwrap();
+    assert_eq!(store.delivery_mark("owner", 1, 11).unwrap(), None);
+    assert_eq!(
+        store.delivery_mark("owner", 1, 22).unwrap(),
+        Some(DeliveryMark {
+            first_tried_at: 5_000,
+            delivered: false
+        })
+    );
+}
+
+#[test]
+fn old_delivery_marks_are_pruned() {
+    let store = Store::open_in_memory().unwrap();
+    store.mark_delivering("owner", 1, 11, 1_000).unwrap();
+    store.mark_delivering("owner", 2, 12, 9_000).unwrap();
+    assert_eq!(store.prune_delivery_marks(5_000).unwrap(), 1);
+    assert_eq!(store.delivery_mark("owner", 1, 11).unwrap(), None);
+    assert!(store.delivery_mark("owner", 2, 12).unwrap().is_some());
+}
+
+#[test]
+fn version_5_database_migrates_to_delivery_marks_and_keeps_its_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.db");
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .set_conversation("discord", "123", &run(), P.as_ref())
+            .unwrap();
+        // Roll the file back to exactly what version 5 had.
+        store.raw_batch("DROP TABLE mailbox_deliveries; PRAGMA user_version = 5;");
+    }
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.conversation("discord", "123", P.as_ref()).unwrap(),
+        Some(run())
+    );
+    store.mark_delivering("owner", 1, 11, 1_000).unwrap();
+    assert!(store.delivery_mark("owner", 1, 11).unwrap().is_some());
+}
+
+#[test]
+fn an_unavailable_store_refuses_delivery_marks() {
+    let temp = tempfile::tempdir().unwrap();
+    let blocker = temp.path().join("state");
+    std::fs::write(&blocker, "not a folder").unwrap();
+    let store = Store::open_or_unavailable(&blocker.join("state.db"));
+    assert!(store.mark_delivering("owner", 1, 11, 1_000).is_err());
+    assert!(store.delivery_mark("owner", 1, 11).is_err());
 }
