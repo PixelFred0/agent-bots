@@ -925,3 +925,8 @@ pub(super) mod tests;
 #[cfg(test)]
 #[path = "tests/turn.rs"]
 mod turn_tests;
+
+/// The answer flow end to end, against a fake Discord on loopback.
+#[cfg(test)]
+#[path = "tests/answer.rs"]
+mod answer_tests;
