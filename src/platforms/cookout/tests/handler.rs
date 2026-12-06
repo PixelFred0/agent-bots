@@ -1,13 +1,15 @@
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::ExecutorKind;
-use crate::executor::{Executor, Job, ProgressSender, RunOutput};
+use crate::config::{Config, ExecutorKind};
+use crate::conversation::{Batches, ConversationLocks};
+use crate::executor::{Executor, Executors, Job, ProgressSender, RunOutput};
 use crate::platforms::cookout::board::Board;
+use crate::store::Store;
 use crate::test_support::fake_board::{FakeBoard, Reply, Seen, refused};
 
 pub(in crate::platforms::cookout) const AGENT: &str = "owner/shop";
@@ -225,13 +227,15 @@ pub(in crate::platforms::cookout) fn bot_on(
     let cookout = config.cookout.clone().unwrap();
     Arc::new(AgentBot {
         config,
-        agent: cookout.agents[0].clone(),
-        allowed: Arc::new(cookout.allowed_humans),
-        client,
         executors: Arc::new(executors),
         store,
         batches: Batches::new(Arc::new(ConversationLocks::default())),
-        ledger: Mutex::new(Ledger::default()),
+        platform: Cookout {
+            agent: cookout.agents[0].clone(),
+            allowed: Arc::new(cookout.allowed_humans),
+            client,
+            ledger: Mutex::new(Ledger::default()),
+        },
     })
 }
 

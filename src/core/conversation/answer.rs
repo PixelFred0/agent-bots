@@ -171,7 +171,8 @@ impl<P: ChatPlatform> Conversations<P> {
                         }
                     }
                 }
-                _ = tick.tick() => {
+                // Without a status message there is nothing to edit.
+                _ = tick.tick(), if status.is_some() => {
                     let text = status_text(&progress_rx.borrow(), None);
                     if text != shown && let Some(note) = &status {
                         platform.edit_status(&msg, note, &text).await;
@@ -258,22 +259,13 @@ impl<P: ChatPlatform> Conversations<P> {
                     reply
                 }
             }
-            Err(err) => {
-                eprintln!("{name}: run failed: {err:#}");
-                format!(
-                    "The run failed: {err}{}",
-                    if job.continue_from.is_some() {
-                        ". Send @bot new <task> to start a fresh run."
-                    } else {
-                        ""
-                    }
-                )
-            }
+            Err(err) => platform.run_failed(&err, job.continue_from.is_some()),
         };
         let parts = platform.answer_parts(
             &answer,
             &FooterView {
                 executor: kind,
+                project: &project,
                 elapsed,
                 progress: &progress,
                 notes,
