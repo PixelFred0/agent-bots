@@ -75,7 +75,7 @@ test that needs a platform or source other than its own is marked
 each feature alone; run the same before a PR that touches more than one folder:
 
 ```sh
-for f in "" discord slack cookout github sentry posthog; do cargo clippy --all-targets --locked --no-default-features --features "$f" -- -D warnings || break; done
+for f in "" discord slack cookout github sentry posthog mailbox; do cargo clippy --all-targets --locked --no-default-features --features "$f" -- -D warnings || break; done
 ```
 
 ## Pull requests

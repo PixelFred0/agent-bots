@@ -16,11 +16,13 @@
         feature = "cookout",
         feature = "github",
         feature = "sentry",
-        feature = "posthog"
+        feature = "posthog",
+        feature = "mailbox"
     )),
     allow(dead_code, unused_imports)
 )]
 
+mod bridges;
 mod core;
 mod events;
 mod executors;
@@ -66,7 +68,8 @@ DISCORD_TOKEN must be set when [discord] is configured (not needed for the --pol
 SENTRY_AUTH_TOKEN must be set when [[sentry.watch]] entries are configured.
 POSTHOG_API_KEY must be set when [[posthog.watch]] entries are configured.
 SLACK_APP_TOKEN and SLACK_BOT_TOKEN must be set when [slack] is configured.
-Each [[cookout.agent]]'s key_env (COOKOUT_KEY_…) must be set when [cookout] is configured.";
+Each [[cookout.agent]]'s key_env (COOKOUT_KEY_…) must be set when [cookout] is configured.
+[mailbox]'s token_env (MAILBOX_…), when given, must be set.";
 
 /// What the command line asked for.
 #[derive(Debug, PartialEq, Eq)]
@@ -346,6 +349,16 @@ pub async fn run() -> anyhow::Result<()> {
         )));
     } else {
         drop(shutdown_rx);
+    }
+    #[cfg(feature = "mailbox")]
+    if let Some(mailbox) = &config.mailbox {
+        // The chat platform that carries the assistant's conversations
+        // passes its side here and takes the inbox for what it receives.
+        // None does yet, so `start` refuses the config.
+        let chat: Option<Arc<dyn bridges::mailbox::MailboxChat>> = None;
+        let (_inbox, outbox) =
+            bridges::mailbox::start(mailbox, chat, store.clone(), |var| std::env::var(var).ok())?;
+        sources.push(Box::new(outbox));
     }
     #[cfg(feature = "discord")]
     if let Some(token) = token {

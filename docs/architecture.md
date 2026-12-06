@@ -33,6 +33,8 @@ src/
 │   ├── sentry/        Sentry REST API polling (new unresolved issues)
 │   ├── posthog/       PostHog error-tracking polling (threshold-based, baseline first poll)
 │   └── schedule/      Cron-like local-time check-ins (ScheduleSource)
+├── bridges/           Links to another local program, both ways (one folder each) + SECRET_ENV registry
+│   └── mailbox/       Assistant mailbox: inbox posts, outbox loop, MailboxChat seam
 ├── executors/         Coding-agent runners + SECRET_ENV registry
 │   ├── mod.rs         Executor trait, Job/RunOutput/Progress, shared run_process()
 │   ├── claude/        Claude Code headless (`claude -p --output-format json`)
@@ -40,6 +42,7 @@ src/
 └── test_support/      #[cfg(test)] helpers shared across modules
     ├── executor.rs    Fake command scripts for child-process tests
     ├── fake_board.rs  Loopback fake cookout server
+    ├── fake_mailbox.rs Loopback fake assistant mailbox (the three routes)
     ├── forgery.rs     Continuation-marker forgery corpora
     ├── pins.rs        Fixed inputs for proactive/follow-up posted-bytes pin tests
     ├── poll.rs        Polling and fake poster helpers
@@ -95,7 +98,19 @@ An `EventSource` never sees an executor, a route, or the read-only check.
 `WatchLoop::new(source, proactive, store)` (`src/core/poll/watch_loop.rs`)
 wraps it into a `Source` and runs one task per watch.
 
-### 3. `Executor` (`src/executors/mod.rs`)
+### 3. Bridges: `MailboxChat` (`src/bridges/mailbox/chat.rs`)
+
+A bridge carries a chat conversation to another program on this machine and
+back, on that program's time rather than as request and answer, so it does
+not go through an `Executor` or the shared answer flow. The assistant mailbox
+([mailbox.md](mailbox.md)) is the first: its `OutboxLoop` is a `Source` that
+long-polls the assistant's outbox and hands each item to the chat platform's
+`MailboxChat` (`deliver`, and optionally `already_sent` for an item an
+earlier attempt may have delivered); the platform posts what it receives with
+`Inbox::post` (`src/bridges/mailbox/inbox.rs`). No platform implements
+`MailboxChat` yet, so `[mailbox]` is refused at startup.
+
+### 4. `Executor` (`src/executors/mod.rs`)
 
 A coding-agent runner:
 
@@ -147,9 +162,9 @@ timeout with `kill_on_drop(true)`.
   message into `Escaped<P>`, and posts it.
 - **Secret list and stripping (`src/core/secrets.rs`)**:
   `DECLARED` collects `SecretEnv` slices from `src/platforms/mod.rs`,
-  `src/events/mod.rs`, and `src/executors/mod.rs`. `without_secrets()` removes
+  `src/events/mod.rs`, `src/bridges/mod.rs`, and `src/executors/mod.rs`. `without_secrets()` removes
   every listed variable and every variable matching a declared prefix
-  (`COOKOUT_`) from every child process (`t3`, `claude`, `gh`). Unit tests in
+  (`COOKOUT_`, `MAILBOX_`) from every child process (`t3`, `claude`, `gh`). Unit tests in
   `src/core/secrets.rs` scan production sources to verify that every
   `*_from_env` reader and every `env::var` read (other than `HOME` and passed
   lookups) names a stripped variable, and run a subprocess probe confirming no

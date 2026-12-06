@@ -43,6 +43,13 @@ when the agent answers `NOTHING_TO_REPORT`):
   a later check (`FOLLOW_UP_IN: 2h | …`) in the same Discord or Slack
   conversation.
 
+**Bridges:**
+
+- **[Assistant mailbox](docs/mailbox.md):** carries a chat conversation to a
+  separate assistant on this machine over its loopback mailbox (idempotent
+  posts in, an outbox of replies and reminders out, acknowledged after
+  delivery). The core is built; no chat platform is wired to it yet.
+
 **Executors:**
 
 - **[`t3` and `claude`](docs/executors.md):** T3 Code threads (`t3 thread start`
@@ -136,8 +143,8 @@ your user:
   read-only (`claude` with `permission_mode = "plan"`), and stranger text is
   capped, escaped, and wrapped in untrusted-data blocks.
 - **No shell, no leaked secrets, no pings:** prompts go over stdin, all declared
-  tokens (`DISCORD_TOKEN`, `SLACK_*`, `COOKOUT_*`, `SENTRY_AUTH_TOKEN`,
-  `POSTHOG_API_KEY`) are stripped from child processes, and replies cannot ping
+  tokens (`DISCORD_TOKEN`, `SLACK_*`, `COOKOUT_*`, `MAILBOX_*`,
+  `SENTRY_AUTH_TOKEN`, `POSTHOG_API_KEY`) are stripped from child processes, and replies cannot ping
   or forge continuation markers.
 
 Read the full threat model and what is not covered live yet in

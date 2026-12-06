@@ -8,7 +8,8 @@ use super::*;
     feature = "cookout",
     feature = "github",
     feature = "sentry",
-    feature = "posthog"
+    feature = "posthog",
+    feature = "mailbox"
 ))]
 #[test]
 fn no_error_quotes_a_value_from_the_file() {
@@ -80,7 +81,8 @@ fn no_error_quotes_a_value_from_the_file() {
     feature = "cookout",
     feature = "github",
     feature = "sentry",
-    feature = "posthog"
+    feature = "posthog",
+    feature = "mailbox"
 ))]
 #[test]
 fn errors_name_table_key_and_line() {

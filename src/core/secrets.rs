@@ -25,10 +25,12 @@ impl SecretEnv {
     };
 }
 
-/// Every declaration: the platforms', the event sources' and the executors'.
+/// Every declaration: the platforms', the event sources', the bridges' and
+/// the executors'.
 const DECLARED: &[&[SecretEnv]] = &[
     crate::platforms::SECRET_ENV,
     crate::events::SECRET_ENV,
+    crate::bridges::SECRET_ENV,
     crate::executors::SECRET_ENV,
 ];
 
@@ -70,22 +72,23 @@ mod env_tests {
     use super::*;
     use crate::executors::run_process;
 
-    /// Two `COOKOUT_` variables no list names: an agent key and another.
-    const COOKOUT_TEST_VARS: &[&str] = &["COOKOUT_KEY_SHOP", "COOKOUT_URL"];
+    /// Variables no list names but a prefix covers: two `COOKOUT_` ones
+    /// (an agent key and another) and the mailbox's token.
+    const PREFIXED_TEST_VARS: &[&str] = &["COOKOUT_KEY_SHOP", "COOKOUT_URL", "MAILBOX_TOKEN"];
 
     /// Runs in a re-executed test binary that has every secret variable set (see below),
     /// so this process never has to call the unsafe `set_var`.
     #[tokio::test]
     #[ignore = "run by child_processes_do_not_see_any_bot_token"]
     async fn probe_child_env() {
-        for var in secret_env_vars().chain(COOKOUT_TEST_VARS.iter().copied()) {
+        for var in secret_env_vars().chain(PREFIXED_TEST_VARS.iter().copied()) {
             assert_eq!(std::env::var(var).as_deref(), Ok("secret-token"), "{var}");
         }
         let dir = tempfile::tempdir().unwrap();
         let script = crate::test_support::executor::fake_command(
             dir.path(),
             "probe",
-            "printf '%s %s %s %s %s %s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\" \"${POSTHOG_API_KEY-unset}\" \"${SLACK_APP_TOKEN-unset}\" \"${SLACK_BOT_TOKEN-unset}\" \"${COOKOUT_KEY_SHOP-unset}\" \"${COOKOUT_URL-unset}\"",
+            "printf '%s %s %s %s %s %s %s %s' \"${DISCORD_TOKEN-unset}\" \"${SENTRY_AUTH_TOKEN-unset}\" \"${POSTHOG_API_KEY-unset}\" \"${SLACK_APP_TOKEN-unset}\" \"${SLACK_BOT_TOKEN-unset}\" \"${COOKOUT_KEY_SHOP-unset}\" \"${COOKOUT_URL-unset}\" \"${MAILBOX_TOKEN-unset}\"",
         );
         let output = run_process(
             &script.to_string_lossy(),
@@ -98,7 +101,7 @@ mod env_tests {
         .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            "unset unset unset unset unset unset unset"
+            "unset unset unset unset unset unset unset unset"
         );
     }
 
@@ -116,7 +119,10 @@ mod env_tests {
                 "SLACK_BOT_TOKEN"
             ]
         );
-        assert_eq!(secret_env_prefixes().collect::<Vec<_>>(), ["COOKOUT_"]);
+        assert_eq!(
+            secret_env_prefixes().collect::<Vec<_>>(),
+            ["COOKOUT_", "MAILBOX_"]
+        );
     }
 
     fn is_secret(var: &str) -> bool {
@@ -146,7 +152,8 @@ mod env_tests {
         feature = "slack",
         feature = "cookout",
         feature = "sentry",
-        feature = "posthog"
+        feature = "posthog",
+        feature = "mailbox"
     ))]
     #[test]
     fn every_credential_read_names_a_stripped_variable() {
@@ -160,7 +167,12 @@ mod env_tests {
         let config =
             crate::core::config::Config::parse_with_env(&config, &|_| Some("k".into())).unwrap();
         let cookout = config.cookout.as_ref().unwrap();
-        let readers: [(&str, Vec<String>); 6] = [
+        let mailbox = crate::core::config::MailboxConfig {
+            url: "http://127.0.0.1:8700".into(),
+            token_env: Some("MAILBOX_TOKEN".into()),
+            conversations: vec!["owner".into()],
+        };
+        let readers: [(&str, Vec<String>); 7] = [
             (
                 "discord::token_from_env",
                 asked_by(|env| drop(crate::platforms::discord::token_from_env(env))),
@@ -180,6 +192,10 @@ mod env_tests {
             (
                 "posthog::token_from_env",
                 asked_by(|env| drop(crate::events::posthog::token_from_env(env))),
+            ),
+            (
+                "mailbox::token_from_env",
+                asked_by(|env| drop(crate::bridges::mailbox::token_from_env(&mailbox, env))),
             ),
             (
                 "Config::parse_with_env",
@@ -213,6 +229,7 @@ mod env_tests {
         "platforms/cookout/source.rs: keys_from_env",
         "events/sentry/source.rs: token_from_env",
         "events/posthog/source.rs: token_from_env",
+        "bridges/mailbox/mod.rs: token_from_env",
     ];
 
     /// The production code outside test modules, file by file, relative
@@ -385,7 +402,7 @@ mod env_tests {
     #[test]
     fn child_processes_do_not_see_any_bot_token() {
         let env: Vec<(&str, &str)> = secret_env_vars()
-            .chain(COOKOUT_TEST_VARS.iter().copied())
+            .chain(PREFIXED_TEST_VARS.iter().copied())
             .map(|var| (var, "secret-token"))
             .collect();
         let probe =
