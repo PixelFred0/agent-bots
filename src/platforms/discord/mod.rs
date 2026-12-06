@@ -21,8 +21,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 
+use anyhow::Context as _;
+
 use crate::config::Config;
 use crate::conversation::{Batches, ConversationLocks, Platform};
+use crate::core::secrets::SecretEnv;
 use crate::executor::Executors;
 use crate::source::Source;
 use crate::store::Store;
@@ -39,6 +42,21 @@ pub use proactive::DiscordPosts;
 pub(crate) use handler::job_for;
 #[cfg(test)]
 pub use routing::continuation_in;
+
+/// The bot token's variable.
+pub const TOKEN_VAR: &str = "DISCORD_TOKEN";
+
+/// Discord's credentials come from [`TOKEN_VAR`].
+pub const SECRET_ENV: SecretEnv = SecretEnv {
+    vars: &[TOKEN_VAR],
+    prefix: None,
+};
+
+/// The bot token, through `lookup` so tests need not touch the process
+/// environment.
+pub fn token_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
+    lookup(TOKEN_VAR).context("DISCORD_TOKEN is not set")
+}
 
 /// Logged once when Discord refuses the Message Content intent.
 pub const INTENT_REFUSED: &str = "discord: Discord refused the connection because the Message Content intent is not enabled for this application, which a forum channel or `require_mention = false` needs. Turn it on in the Discord Developer Portal: your application, Bot, Privileged Gateway Intents, Message Content Intent. Then restart agent-bots. Discord stays off until then; everything else keeps running.";

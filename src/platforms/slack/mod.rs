@@ -31,7 +31,8 @@ use async_trait::async_trait;
 
 use crate::config::Config;
 use crate::conversation::{Batches, ConversationLocks};
-use crate::executor::{self, Executors};
+use crate::core::secrets::SecretEnv;
+use crate::executor::Executors;
 use crate::source::Source;
 use crate::store::Store;
 use api::{Paced, TokioClock, WebApi};
@@ -47,6 +48,16 @@ pub use render::MESSAGE_LIMIT;
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
+/// Slack's app-level token (Socket Mode) and bot token.
+pub const APP_TOKEN_VAR: &str = "SLACK_APP_TOKEN";
+pub const BOT_TOKEN_VAR: &str = "SLACK_BOT_TOKEN";
+
+/// Slack's credentials come from its two tokens' variables.
+pub const SECRET_ENV: SecretEnv = SecretEnv {
+    vars: &[APP_TOKEN_VAR, BOT_TOKEN_VAR],
+    prefix: None,
+};
+
 /// The two tokens, held only here and in the client; no `Debug`.
 pub struct Tokens {
     pub app: String,
@@ -61,16 +72,13 @@ pub fn tokens_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Resul
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    match (
-        get(executor::SLACK_APP_TOKEN_VAR),
-        get(executor::SLACK_BOT_TOKEN_VAR),
-    ) {
+    match (get(APP_TOKEN_VAR), get(BOT_TOKEN_VAR)) {
         (Some(app), Some(bot)) => Ok(Tokens { app, bot }),
         _ => bail!(
             "[slack] is configured but {} and {} are not both set; export the app-level token \
              and the bot token in them (they are never read from the config file)",
-            executor::SLACK_APP_TOKEN_VAR,
-            executor::SLACK_BOT_TOKEN_VAR
+            APP_TOKEN_VAR,
+            BOT_TOKEN_VAR
         ),
     }
 }

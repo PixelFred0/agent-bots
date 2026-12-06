@@ -15,7 +15,7 @@ use super::*;
 use crate::config::ChannelRoute;
 use crate::config::Destination;
 use crate::config::ExecutorKind;
-use crate::executor::{self, Executor, Job};
+use crate::executor::{Executor, Job};
 use crate::executor::{ProgressSender, RunOutput};
 use crate::executors::claude::config::PermissionMode;
 use crate::poll;

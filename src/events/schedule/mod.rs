@@ -20,6 +20,9 @@ use crate::source::{Outcome, Presence, ProactiveRunner, Source};
 pub use config::*;
 pub use handler::*;
 
+/// Reads no credentials: a schedule is a clock.
+pub const SECRET_ENV: crate::core::secrets::SecretEnv = crate::core::secrets::SecretEnv::NONE;
+
 /// The source that runs every `[[schedules]]` entry on its clock.
 pub struct ScheduleSource {
     runner: Arc<Runner>,

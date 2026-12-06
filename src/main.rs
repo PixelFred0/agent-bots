@@ -156,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
         .transpose()?;
     // Without a [discord] table the bot runs only its other sources.
     let token = if config.discord_configured {
-        Some(std::env::var(executor::DISCORD_TOKEN_VAR).context("DISCORD_TOKEN is not set")?)
+        Some(discord::token_from_env(|var| std::env::var(var).ok())?)
     } else {
         None
     };

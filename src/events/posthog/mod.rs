@@ -34,23 +34,32 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 
 use crate::config::Config;
-use crate::executor;
+use crate::core::secrets::SecretEnv;
 
 pub use api::*;
 pub use config::*;
 pub use dry_run::*;
 pub use handler::*;
 
+/// The PostHog personal API key's variable.
+pub const TOKEN_VAR: &str = "POSTHOG_API_KEY";
+
+/// PostHog's credentials come from [`TOKEN_VAR`].
+pub const SECRET_ENV: SecretEnv = SecretEnv {
+    vars: &[TOKEN_VAR],
+    prefix: None,
+};
+
 /// The key from `POSTHOG_API_KEY`, through `lookup` so tests need not touch
 /// the process environment.
 pub fn token_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
-    match lookup(executor::POSTHOG_API_KEY_VAR) {
+    match lookup(TOKEN_VAR) {
         Some(token) if !token.trim().is_empty() => Ok(token.trim().to_string()),
         _ => bail!(
             "[[posthog.watch]] is configured but {} is not set; export a PostHog personal API \
              key with the read-only scope error_tracking:read in that variable (it is never read \
              from the config file)",
-            executor::POSTHOG_API_KEY_VAR
+            TOKEN_VAR
         ),
     }
 }

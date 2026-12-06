@@ -11,6 +11,10 @@ use serde::Deserialize;
 use self::config::ClaudeConfig;
 use super::{Executor, Job, ProgressSender, RunOutput, run_process, stderr_tail};
 
+/// Reads no credentials from the environment: the CLI brings its own
+/// sign-in.
+pub const SECRET_ENV: crate::core::secrets::SecretEnv = crate::core::secrets::SecretEnv::NONE;
+
 pub struct ClaudeExecutor {
     config: ClaudeConfig,
 }
