@@ -141,12 +141,27 @@ fn a_long_fired_answer_continues_from_its_first_and_last_chunk() {
 
 #[test]
 fn an_answer_with_the_follow_up_footer_part_still_continues_by_reply() {
-    // What `followup::after_answer` makes of
-    // "Started.\nFOLLOW_UP_IN: 2h | check the deploy".
-    let result = crate::core::followup::Handled {
-        body: "Started.".into(),
-        part: Some("⏰ follow-up in 2h: check the deploy".into()),
+    use crate::core::followup::{FollowUpsConfig, Origin, after_answer};
+    let settings = FollowUpsConfig {
+        enabled: true,
+        ..Default::default()
     };
+    let store = crate::core::store::Store::open_in_memory().unwrap();
+    let origin = Origin {
+        conversation_id: "11".into(),
+        channel_id: 11,
+        route_channel_id: 10,
+        executor: ExecutorKind::T3,
+        reference: Some("thread-1".into()),
+        project: "/example".into(),
+    };
+    let result = after_answer(
+        &settings,
+        &store,
+        &origin,
+        "Started.\nFOLLOW_UP_IN: 2h | check the deploy",
+        1_700_000_000,
+    );
     let footer = footer_with(
         render_footer(
             ExecutorKind::T3,

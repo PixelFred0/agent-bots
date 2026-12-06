@@ -49,6 +49,7 @@ fn poll_health_notifies_once_after_30_minutes_until_recovery() {
     assert!(health.on_failure(t1 + TimeDelta::minutes(31)));
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn renders_headers_safely_with_hostile_titles_and_names() {
     let hostile_run = WorkflowRun {
@@ -104,6 +105,7 @@ fn renders_headers_safely_with_hostile_titles_and_names() {
     );
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn event_messages_cannot_forge_a_run_in_any_chunk() {
     use crate::core::config::ExecutorKind;
@@ -487,6 +489,7 @@ fn run_budget_caps_across_polls_within_hour_and_frees_after_hour() {
     assert!(!budget.try_acquire(t0 + TimeDelta::minutes(66)));
 }
 
+#[cfg(all(feature = "discord", feature = "github"))]
 #[test]
 fn skipped_events_message_caps_links_and_sanitizes_hostile_titles() {
     let mut skipped = Vec::new();

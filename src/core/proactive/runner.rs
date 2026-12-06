@@ -106,3 +106,39 @@ impl ProactiveRunner {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::core::config::{Config, Destination};
+
+    #[tokio::test]
+    async fn posting_where_no_platform_is_registered_is_an_error_naming_the_destination() {
+        let config = Config::parse("prompt_template = \"{task}\"\n").unwrap();
+        let runner = ProactiveRunner::new(Arc::new(config), Arc::new(HashMap::new()));
+        let message = Message::notice(&Rich::new().text("hello"));
+        for (destination, named) in [
+            (
+                Destination::Slack("C0EXAMPLE01".into()),
+                "Slack channel C0EXAMPLE01",
+            ),
+            (Destination::Discord(42), "Discord channel 42"),
+            (
+                Destination::Cookout {
+                    agent: "owner/shop".into(),
+                    channel: "ops".into(),
+                },
+                "cookout channel ops as owner/shop",
+            ),
+        ] {
+            let err = runner
+                .try_post(&destination, "test", &message)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), format!("no platform posts to {named}"));
+        }
+    }
+}

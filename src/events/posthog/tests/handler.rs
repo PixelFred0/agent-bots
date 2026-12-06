@@ -1,5 +1,6 @@
 use super::*;
 
+#[cfg(all(feature = "discord", feature = "posthog"))]
 #[test]
 fn renders_the_header_with_a_built_link_and_cleaned_title() {
     let mut hostile = issue(ID_A, 100, 1);

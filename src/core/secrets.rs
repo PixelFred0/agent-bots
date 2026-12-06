@@ -254,40 +254,124 @@ mod env_tests {
         out
     }
 
+    /// A function's name, when `line` declares one, whatever its
+    /// visibility (`pub`, `pub(crate)`, `pub(super)`, `pub(in …)`) and
+    /// qualifiers.
+    fn declared_fn(line: &str) -> Option<String> {
+        let mut rest = line.trim();
+        if let Some(after) = rest.strip_prefix("pub") {
+            rest = match after.strip_prefix('(') {
+                Some(scoped) => scoped.split_once(')')?.1,
+                None => after,
+            };
+            rest = rest.trim_start();
+        }
+        for qualifier in ["const ", "async ", "unsafe "] {
+            rest = rest.strip_prefix(qualifier).unwrap_or(rest);
+        }
+        let name: String = rest
+            .strip_prefix("fn ")?
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        Some(name)
+    }
+
+    /// One file's `*_from_env` readers (`file: name`), and the lines that
+    /// read the environment some other way: by a name the check cannot
+    /// see (an imported `var`, an alias, a glob), or by `env::var` with
+    /// anything but a reader's lookup passed on (`env::var(var)`) or
+    /// `HOME`.
+    fn env_reads(file: &str, code: &str) -> (Vec<String>, Vec<String>) {
+        let mut readers = Vec::new();
+        let mut unchecked = Vec::new();
+        for line in code.lines() {
+            let line = line.trim();
+            if let Some(name) = declared_fn(line)
+                && name.ends_with("_from_env")
+            {
+                readers.push(format!("{file}: {name}"));
+            }
+            // `use std::env;` keeps every read spelled `env::var`, which
+            // the check below sees; anything else imported from it would
+            // not be.
+            let import = line.starts_with("use ") || line.starts_with("pub use ");
+            if import && line.contains("std::env") && !line.ends_with("use std::env;") {
+                unchecked.push(line.to_string());
+                continue;
+            }
+            for (at, _) in line.match_indices("env::var") {
+                let call = &line[at..];
+                if call.starts_with("env::vars") {
+                    // Every variable at once (`without_secrets`), none by name.
+                    continue;
+                }
+                let passed_on = call.starts_with("env::var(var)");
+                let home = call.starts_with("env::var_os(\"HOME\")");
+                if !(passed_on || home) {
+                    unchecked.push(line.to_string());
+                }
+            }
+        }
+        (readers, unchecked)
+    }
+
+    #[test]
+    fn the_env_read_scan_sees_every_reader_and_every_read() {
+        let code = "pub fn a_from_env(lookup: L) {}
+            pub(crate) fn b_from_env() {}
+            pub(super) async fn c_from_env() {}
+            pub(in crate::core) fn d_from_env() {}
+            fn e_from_env() {}
+            fn not_a_reader() {}
+            use std::env::var;
+            let token = var(\"TOKEN\");
+            use std::env::{self, var_os};
+            use std::env as e;
+            use std::{env::var, path::Path};
+            use std::env;
+            std::env::var(\"TOKEN\")
+            lookup(|var| std::env::var(var).ok())
+            std::env::var_os(\"HOME\")
+            for (var, _) in std::env::vars_os() {}";
+        let (readers, unchecked) = env_reads("f.rs", code);
+        assert_eq!(
+            readers,
+            [
+                "f.rs: a_from_env",
+                "f.rs: b_from_env",
+                "f.rs: c_from_env",
+                "f.rs: d_from_env",
+                "f.rs: e_from_env"
+            ]
+        );
+        assert_eq!(
+            unchecked,
+            [
+                "use std::env::var;",
+                "use std::env::{self, var_os};",
+                "use std::env as e;",
+                "use std::{env::var, path::Path};",
+                "std::env::var(\"TOKEN\")"
+            ]
+        );
+    }
+
     /// Every `*_from_env` reader is one the test above calls, and every
     /// other environment read is either such a reader's lookup passed on
-    /// (`std::env::var(var)`) or `HOME`.
+    /// (`std::env::var(var)`) or `HOME` ([`env_reads`]).
     #[test]
     fn every_env_read_is_checked_here() {
         let mut readers = Vec::new();
         for (file, code) in production_sources() {
-            for line in code.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.strip_prefix("pub fn ").or(line.strip_prefix("fn ")) {
-                    let name: String = rest
-                        .chars()
-                        .take_while(|c| c.is_alphanumeric() || *c == '_')
-                        .collect();
-                    if name.ends_with("_from_env") {
-                        readers.push(format!("{file}: {name}"));
-                    }
-                }
-                for (at, _) in line.match_indices("env::var") {
-                    let call = &line[at..];
-                    if call.starts_with("env::vars") {
-                        // Every variable at once (`without_secrets`), none by name.
-                        continue;
-                    }
-                    let passed_on = call.starts_with("env::var(var)");
-                    let home = call.starts_with("env::var_os(\"HOME\")");
-                    assert!(
-                        passed_on || home,
-                        "{file}: `{line}` reads the environment; read a credential through \
-                         a `*_from_env` reader, declare its variable in the module's \
-                         SECRET_ENV and add the reader to the test above"
-                    );
-                }
-            }
+            let (found, unchecked) = env_reads(&file, &code);
+            readers.extend(found);
+            assert!(
+                unchecked.is_empty(),
+                "{file}: {unchecked:?} reads the environment; read a credential through a \
+                 `*_from_env` reader, declare its variable in the module's SECRET_ENV and add \
+                 the reader to the test above"
+            );
         }
         readers.sort();
         let mut checked = CHECKED_READERS.to_vec();
