@@ -321,7 +321,7 @@ async fn a_stream_of_items_the_bridge_skips_does_not_make_it_spin() {
     let pushing = {
         let fake = fake.clone();
         tokio::spawn(async move {
-            for i in 0.. {
+            for i in 0..10_000 {
                 let conversation = if i % 2 == 0 { "owner" } else { "someone-else" };
                 fake.push_item(conversation, "digest", 0, "A digest.");
                 tokio::time::sleep(Duration::from_millis(2)).await;
