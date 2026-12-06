@@ -93,6 +93,7 @@ from the environment of child processes (`t3`, `claude`, `gh`):
 | `SLACK_APP_TOKEN` | `[slack]` is configured (`xapp-…`, `connections:write`) |
 | `SLACK_BOT_TOKEN` | `[slack]` is configured (`xoxb-…`, `app_mentions:read`, `chat:write`) |
 | `COOKOUT_KEY_*` | `[cookout]` is configured (each agent's `key_env`; every `COOKOUT_*` var is stripped from children) |
+| `MAILBOX_*` | `[mailbox]` names it in `token_env` (every `MAILBOX_*` var is stripped from children); see [mailbox.md](mailbox.md) |
 | `SENTRY_AUTH_TOKEN` | `[[sentry.watch]]` is configured (`event:read`) |
 | `POSTHOG_API_KEY` | `[[posthog.watch]]` is configured (`error_tracking:read`) |
 
@@ -183,7 +184,9 @@ read it). The file gets mode 0600 at startup. `state_path` may not sit directly
 in the home folder or a filesystem root. The versioned schema currently stores
 the platform, conversation ID, executor, reference and last update time, plus
 registered channels (channel ID, project path, executor, worktree) and pending
-registration questions. It does not store message text. Deleting a conversation
+registration questions, and the assistant mailbox's delivery marks (an item's
+id and a hash of its text, see [mailbox.md](mailbox.md#after-a-restart)). It
+does not store message text. Deleting a conversation
 with `new` does not delete the agent's underlying thread or session.
 
 **A store that cannot be opened** (a folder in the way, a full disk, a broken

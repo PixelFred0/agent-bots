@@ -35,13 +35,14 @@ this machine, as your user. Read this page before running `agent-bots`.
   answer stay clickable, as the bot reads a run only from its own link form.
   The bot's own footer and header links remain usable for follow-ups.
 - Tokens and API keys come only from environment variables (`DISCORD_TOKEN`,
-  `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN`, `COOKOUT_KEY_*`, `SENTRY_AUTH_TOKEN`,
-  `POSTHOG_API_KEY`). The config file rejects unknown keys, so a token pasted
-  into it fails to load. Config errors name the table, key and line, never a
-  value from the file, so a token pasted into the wrong field does not reach
-  the log. Every declared secret variable (and every `COOKOUT_*` variable) is
-  removed from the environment of `t3`, `claude`, and `gh`, so the agent, its
-  tools and the project's scripts never see them.
+  `SLACK_APP_TOKEN`, `SLACK_BOT_TOKEN`, `COOKOUT_KEY_*`, `MAILBOX_*`,
+  `SENTRY_AUTH_TOKEN`, `POSTHOG_API_KEY`). The config file rejects unknown
+  keys, so a token pasted into it fails to load. Config errors name the
+  table, key and line, never a value from the file, so a token pasted into
+  the wrong field does not reach the log. Every declared secret variable (and
+  every `COOKOUT_*` and `MAILBOX_*` variable) is removed from the environment
+  of `t3`, `claude`, and `gh`, so the agent, its tools and the project's
+  scripts never see them.
 
 ## Allowed users
 
@@ -155,6 +156,8 @@ text.
   `wss://*.slack.com` and `https://slack.com/api/` host checks, token stripping)
 - [cookout security notes](cookout.md#security-notes) (`allowed_humans`, board
   visibility, `@name` defusing, `COOKOUT_*` stripping)
+- [Assistant mailbox](mailbox.md) (loopback address only, no proxy, the token
+  and message text never logged, `MAILBOX_*` stripping)
 
 ## What is not covered live yet
 
