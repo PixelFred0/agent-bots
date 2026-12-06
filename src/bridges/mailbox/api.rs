@@ -66,20 +66,42 @@ pub struct Posted {
 }
 
 /// An outbox item as the mailbox sends it. Only `id` and `conversation`
-/// must be there: an item of a kind this bridge does not know may carry
-/// other fields, and is skipped and acknowledged.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// must be there, the envelope an acknowledgement needs. Every other field
+/// is read only when it has the shape the protocol gives it, and is
+/// missing otherwise: an item of a kind this bridge does not know may shape
+/// its fields as it likes, and is still skipped and acknowledged.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: i64,
     pub conversation: String,
-    #[serde(default)]
     pub in_reply_to: Option<i64>,
-    #[serde(default)]
+    /// Empty when missing or not a string.
     pub kind: String,
-    #[serde(default)]
     pub recovered: bool,
-    #[serde(default)]
     pub text: Option<String>,
+}
+
+impl Item {
+    /// The item, or `None` without an integer `id` and a string
+    /// `conversation`.
+    fn read(value: &serde_json::Value) -> Option<Self> {
+        let field = |name: &str| value.get(name);
+        Some(Self {
+            id: field("id")?.as_i64()?,
+            conversation: field("conversation")?.as_str()?.to_string(),
+            in_reply_to: field("in_reply_to").and_then(serde_json::Value::as_i64),
+            kind: field("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            recovered: field("recovered")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            text: field("text")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -192,10 +214,10 @@ impl Client {
         let outbox: Outbox = serde_json::from_str(&body)
             .map_err(|_| anyhow::anyhow!("{route}: the answer is not {{messages: [...]}}"))?;
         let mut polled = Polled::default();
-        for value in outbox.messages {
-            match serde_json::from_value::<Item>(value) {
-                Ok(item) => polled.items.push(item),
-                Err(_) => polled.unreadable += 1,
+        for value in &outbox.messages {
+            match Item::read(value) {
+                Some(item) => polled.items.push(item),
+                None => polled.unreadable += 1,
             }
         }
         Ok(Answer::Done(polled))

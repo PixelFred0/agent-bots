@@ -16,11 +16,15 @@ use super::{Delivery, Mailbox, MailboxChat, Outgoing, Timing};
 use crate::core::store::Store;
 use crate::test_support::fake_mailbox::FakeMailbox;
 
-/// Short waits, so a test with retries takes milliseconds.
+/// Short backoffs, so a test with retries takes milliseconds. These tests
+/// talk to the fake over real loopback sockets, where tokio's paused clock
+/// would jump to the next timer (a request timeout) while a socket is
+/// waited on; so they run on the real clock, with a request timeout far
+/// above what a loopback answer takes and only lower bounds on time.
 fn fast() -> Timing {
     Timing {
         poll_wait: Duration::from_secs(0),
-        request_timeout: Duration::from_millis(500),
+        request_timeout: Duration::from_secs(10),
         backoff_base: Duration::from_millis(20),
         backoff_max: Duration::from_millis(80),
     }
@@ -161,6 +165,14 @@ impl TempStore {
     fn open(&self) -> Arc<Store> {
         Arc::new(Store::open(&self.path).unwrap())
     }
+}
+
+/// `future`'s output, failing the test if it takes over five seconds (a
+/// refusal retried forever would otherwise hang).
+async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), future)
+        .await
+        .expect("finished within five seconds")
 }
 
 /// Waits until `check` holds, for up to five seconds.

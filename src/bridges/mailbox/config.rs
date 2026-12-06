@@ -58,12 +58,20 @@ pub fn loopback_address(url: &str) -> Option<SocketAddr> {
 }
 
 /// A conversation name as the mailbox takes it: 1 to 128 ASCII letters,
-/// digits and `- _ . : ; @ + = / # ~ ,`.
+/// digits and `- _ . : ; @ + = / # ~ ,`, and not a dot segment (see
+/// [`dot_segment`]).
 pub fn valid_conversation(name: &str) -> bool {
     (1..=128).contains(&name.len())
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:;@+=/#~,".contains(&b))
+        && !dot_segment(name)
+}
+
+/// `.` and `..`: a URL path drops them (and their percent-encoded forms),
+/// so a post for such a conversation would go to another route.
+fn dot_segment(name: &str) -> bool {
+    name == "." || name == ".."
 }
 
 pub(crate) fn validate_mailbox(mailbox: &MailboxConfig, at: &Locator) -> anyhow::Result<()> {
@@ -96,6 +104,12 @@ pub(crate) fn validate_mailbox(mailbox: &MailboxConfig, at: &Locator) -> anyhow:
     }
     let mut seen = HashSet::new();
     for name in &mailbox.conversations {
+        if dot_segment(name) {
+            bail!(
+                "{}: `.` and `..` cannot be conversation names: a URL path drops them",
+                at.at("mailbox", None, "conversations")
+            );
+        }
         if !valid_conversation(name) {
             bail!(
                 "{}: an entry is not a conversation name (1-128 ASCII letters, digits and \

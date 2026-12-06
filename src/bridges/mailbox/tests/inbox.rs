@@ -57,7 +57,13 @@ async fn a_post_whose_answer_never_came_is_posted_again_and_stored_once() {
     // The first post is stored, and its answer never comes: the bridge
     // times out and cannot tell whether it arrived.
     fake.stall_posts(1);
-    let inbox = mailbox(&fake, &["owner"], None).inbox();
+    let timing = Timing {
+        request_timeout: Duration::from_millis(300),
+        ..fast()
+    };
+    let inbox = Mailbox::new(&config(&fake, &["owner"]), None, timing)
+        .unwrap()
+        .inbox();
     let posted = inbox
         .post("owner", &text("chat-msg-7", "Hi"))
         .await
@@ -93,8 +99,19 @@ async fn busy_and_failing_answers_are_retried_with_a_growing_wait() {
     // jitter but never past the cap.
     let waited = started.elapsed();
     assert!(waited >= Duration::from_millis(140), "{waited:?}");
-    assert!(waited < Duration::from_secs(2), "{waited:?}");
     assert_eq!(fake.posted().len(), 1);
+}
+
+#[tokio::test]
+async fn a_request_timeout_and_too_many_requests_are_retried() {
+    let fake = FakeMailbox::start(None).await;
+    fake.fail_posts(&[408, 429]);
+    let inbox = mailbox(&fake, &["owner"], None).inbox();
+    let posted = within(inbox.post("owner", &text("m1", "Hi")))
+        .await
+        .unwrap();
+    assert_eq!(posted.id, 1);
+    assert_eq!(fake.seen_on("POST messages").len(), 3);
 }
 
 #[tokio::test]
@@ -112,7 +129,11 @@ async fn a_lost_connection_is_retried() {
     let post = tokio::spawn(async move { inbox.post("owner", &text("m1", "Hi")).await });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!post.is_finished());
-    post.abort();
+    // The mailbox comes up: the post goes through.
+    let fake = FakeMailbox::start_at(address, None).await;
+    let posted = within(post).await.unwrap().unwrap();
+    assert_eq!(posted.id, 1);
+    assert_eq!(fake.posted().len(), 1);
 }
 
 #[tokio::test]
@@ -120,13 +141,14 @@ async fn a_key_used_for_another_message_and_a_bad_request_are_not_retried() {
     let fake = FakeMailbox::start(None).await;
     let inbox = mailbox(&fake, &["owner"], None).inbox();
     inbox.post("owner", &text("m1", "Hi")).await.unwrap();
-    let err = inbox
-        .post("owner", &text("m1", "Something else"))
+    let err = within(inbox.post("owner", &text("m1", "Something else")))
         .await
         .unwrap_err();
     assert_eq!(err, PostError::Refused(409));
     fake.fail_posts(&[400]);
-    let err = inbox.post("owner", &text("m2", "Hi")).await.unwrap_err();
+    let err = within(inbox.post("owner", &text("m2", "Hi")))
+        .await
+        .unwrap_err();
     assert_eq!(err, PostError::Refused(400));
     assert_eq!(fake.seen_on("POST messages").len(), 3);
     assert_eq!(fake.posted().len(), 1);
@@ -147,7 +169,9 @@ async fn what_the_mailbox_would_refuse_is_not_sent() {
     ];
     for (conversation, message, expected) in cases {
         assert_eq!(
-            inbox.post(conversation, &message).await.unwrap_err(),
+            within(inbox.post(conversation, &message))
+                .await
+                .unwrap_err(),
             expected
         );
     }
@@ -157,7 +181,7 @@ async fn what_the_mailbox_would_refuse_is_not_sent() {
         images: &[],
     };
     assert_eq!(
-        inbox.post("owner", &message).await.unwrap_err(),
+        within(inbox.post("owner", &message)).await.unwrap_err(),
         PostError::BadId
     );
     // 256 visible characters are a key.
@@ -217,7 +241,9 @@ async fn the_token_is_sent_as_a_bearer_and_a_wrong_one_is_refused_once() {
         Some("Bearer good-token")
     );
     let inbox = mailbox(&fake, &["owner"], Some("wrong-token")).inbox();
-    let err = inbox.post("owner", &text("m2", "Hi")).await.unwrap_err();
+    let err = within(inbox.post("owner", &text("m2", "Hi")))
+        .await
+        .unwrap_err();
     assert_eq!(err, PostError::Refused(401));
     assert!(!err.to_string().contains("wrong-token"));
     assert_eq!(fake.seen().len(), 2);

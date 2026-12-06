@@ -45,6 +45,9 @@ pub struct OutItem {
     pub recovered: bool,
     pub text: String,
     pub acked: bool,
+    /// Sent as it is instead of the fields above (but `id` and
+    /// `conversation`), for an item shaped as no known kind is.
+    pub raw: Option<Value>,
 }
 
 /// A request as the fake received it.
@@ -79,6 +82,8 @@ struct State {
     stalled_posts: usize,
     poll_failures: VecDeque<u16>,
     ack_failures: VecDeque<u16>,
+    /// Every poll is answered at once, whatever its `wait`.
+    polls_at_once: bool,
     parked: usize,
     seen: Vec<Seen>,
 }
@@ -101,6 +106,7 @@ impl State {
             recovered,
             text: text.into(),
             acked: false,
+            raw: None,
         });
         self.next_outbox_id
     }
@@ -135,7 +141,12 @@ impl FakeMailbox {
     /// Serves on a free loopback port; `token`, when given, is required as
     /// `Authorization: Bearer <token>`.
     pub async fn start(token: Option<&str>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_at("127.0.0.1:0".parse().unwrap(), token).await
+    }
+
+    /// [`Self::start`] on a given address.
+    pub async fn start_at(address: SocketAddr, token: Option<&str>) -> Self {
+        let listener = TcpListener::bind(address).await.unwrap();
         let address = listener.local_addr().unwrap();
         let state = Arc::new(Mutex::new(State {
             token: token.map(str::to_string),
@@ -200,6 +211,22 @@ impl FakeMailbox {
         );
         let unknown = state.push_item(conversation, "job_result", 9002, "A job finished.", false);
         (reminder, unknown)
+    }
+
+    /// Puts `item` into the outbox as it is, with an id and
+    /// `conversation` added. Returns the id.
+    pub fn push_raw(&self, conversation: &str, mut item: Value) -> i64 {
+        let mut state = self.state();
+        let id = state.push_item(conversation, "", 0, "", false);
+        item["id"] = json!(id);
+        item["conversation"] = json!(conversation);
+        state.outbox.last_mut().unwrap().raw = Some(item);
+        id
+    }
+
+    /// Every later poll is answered at once, whatever it asked to wait.
+    pub fn answer_polls_at_once(&self) {
+        self.state().polls_at_once = true;
     }
 
     /// The next posts are answered with these statuses, one each, before
@@ -470,6 +497,9 @@ fn pending(state: &State) -> Vec<Value> {
         .filter(|item| !item.acked)
         .take(MAX_ITEMS)
         .map(|item| {
+            if let Some(raw) = &item.raw {
+                return raw.clone();
+            }
             json!({
                 "id": item.id,
                 "conversation": item.conversation,
@@ -499,7 +529,7 @@ async fn poll(query: &str, state: &Arc<Mutex<State>>) -> Answer {
             return error(status, "failing as told");
         }
         let items = pending(&state);
-        if !items.is_empty() || wait == 0 {
+        if !items.is_empty() || wait == 0 || state.polls_at_once {
             return Answer::Json(200, json!({ "messages": items }));
         }
         if state.parked >= MAX_PARKED {

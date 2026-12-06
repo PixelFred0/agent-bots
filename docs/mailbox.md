@@ -40,7 +40,9 @@ conversations = ["owner"]          # the conversations the bridge carries
   tokens. Without `token_env` no token is sent. The token is never logged
   and never in an error.
 - `conversations` are names as the assistant takes them: 1 to 128 ASCII
-  letters, digits and `- _ . : ; @ + = / # ~ ,`, each listed once.
+  letters, digits and `- _ . : ; @ + = / # ~ ,`, each listed once. `.` and
+  `..` are refused: a URL path drops them, so their posts would reach
+  another route.
 - A build without the `mailbox` cargo feature (on by default) refuses the
   section.
 
@@ -80,6 +82,13 @@ stored once: its retry is answered `duplicate: true`. Into the assistant,
 delivery is therefore effectively once per conversation and key. A log line
 names the conversation and the message's id, never its text.
 
+A post still being retried lives only in the caller's task: when agent-bots
+stops, it is gone. So the chat platform that carries the mailbox must keep
+each received message durably until `Inbox::post` returned, and after its
+own restart post every one whose post may not have completed again, under
+the same message id. The mailbox then stores it once, or answers
+`duplicate: true` for one it had.
+
 ### Taking the outbox
 
 ```
@@ -99,8 +108,9 @@ as soon as it is answered.
 | Item | What the bridge does |
 |---|---|
 | `kind: "reply"` | delivered to the conversation's chat as a reply to the message the inbox stored as `in_reply_to` |
+| an item without an integer `id` or a string `conversation` | cannot be acknowledged: logged, and the loop waits before polling again |
 | `kind: "reminder"` | delivered as a new message of its own, like a reply but replying to nothing; its `in_reply_to` is the assistant's own note, which the bridge never posted, so it is never looked up and never an error |
-| any other `kind` | skipped and acknowledged: a later kind this bridge does not know yet |
+| any other `kind` | skipped and acknowledged, whatever shape its other fields have: a later kind this bridge does not know yet |
 | a conversation not in `conversations` | skipped and acknowledged, with a log line |
 | `recovered: true` | delivered as usual; the chat side is told, since the owner saw nothing of the turn before the assistant's restart |
 
@@ -133,6 +143,11 @@ conversation:
 - A failed poll or acknowledgement is retried the same way. An item the
   chat took but whose acknowledgement failed is not sent again: it is only
   acknowledged.
+- The loop also waits before polling again when the mailbox does not
+  behave as the protocol says, so it never polls in a tight loop: a poll
+  that asked to wait came back empty in less than half its wait, or an
+  acknowledgement was answered `404` or `409` (the marks of those items are
+  still forgotten).
 
 ## After a restart
 

@@ -56,8 +56,9 @@ async fn replies_are_delivered_in_order_and_acknowledged_after() {
     assert_eq!(acks.len(), 1);
     assert_eq!(acks[0].body, r#"{"conversation":"owner","through":3}"#);
     assert!(fake.outbox().iter().all(|item| item.acked));
-    // Nothing is delivered twice.
-    assert!(outbox.round().await);
+    // Nothing is delivered twice. (The poll came back empty without
+    // waiting, so the loop would wait before the next.)
+    assert!(!outbox.round().await);
     assert_eq!(chat.handed().len(), 3);
 }
 
@@ -109,7 +110,17 @@ async fn an_item_the_chat_refused_stays_and_is_tried_again_before_later_ones() {
 #[tokio::test]
 async fn a_reminder_is_a_new_message_and_an_unknown_kind_is_skipped_and_acknowledged() {
     let fake = FakeMailbox::start(None).await;
-    let (reminder, unknown) = fake.seed_fixture("owner");
+    let (reminder, _) = fake.seed_fixture("owner");
+    // A later kind may shape its fields as no known kind does.
+    let unknown = fake.push_raw(
+        "owner",
+        serde_json::json!({
+            "kind": "digest",
+            "in_reply_to": "note-3",
+            "recovered": "no",
+            "text": { "value": "A digest." },
+        }),
+    );
     let chat = Arc::new(Chat::default());
     let mut outbox = outbox(&fake, &["owner"], chat.clone(), memory_store());
     assert!(outbox.round().await);
@@ -175,23 +186,31 @@ async fn a_failed_poll_or_acknowledgement_is_retried() {
 async fn a_poll_waits_for_an_item_and_takes_it_when_it_comes() {
     let fake = FakeMailbox::start(None).await;
     let chat = Arc::new(Chat::default());
-    let mut timing = fast();
-    timing.poll_wait = Duration::from_secs(1);
-    let bridge = Mailbox::new(&config(&fake, &["owner"]), None, timing).unwrap();
+    let waiting = |seconds| {
+        let timing = Timing {
+            poll_wait: Duration::from_secs(seconds),
+            ..fast()
+        };
+        Mailbox::new(&config(&fake, &["owner"]), None, timing)
+            .unwrap()
+            .outbox(chat.clone(), memory_store())
+    };
     // Empty: the poll waits its second and answers nothing.
-    let mut outbox = bridge.outbox(chat.clone(), memory_store());
+    let mut outbox = waiting(1);
     let started = tokio::time::Instant::now();
     assert!(outbox.round().await);
     assert!(started.elapsed() >= Duration::from_secs(1));
     assert!(chat.handed().is_empty());
     assert_eq!(fake.seen()[0].target, "/v1/outbox?wait=1");
-    // An item that comes while the poll waits is taken at once.
+    // An item that comes while the poll waits is taken then, not when the
+    // wait is over.
+    let mut outbox = waiting(30);
     let round = tokio::spawn(async move { outbox.round().await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let started = tokio::time::Instant::now();
     fake.push_item("owner", "reply", 1, "Here.");
-    assert!(round.await.unwrap());
-    assert!(started.elapsed() < Duration::from_millis(700));
+    assert!(within(round).await.unwrap());
+    assert!(started.elapsed() < Duration::from_secs(15));
     assert_eq!(chat.texts(), ["Here."]);
 }
 
@@ -208,6 +227,82 @@ async fn the_loop_runs_until_the_bot_stops_and_backs_off_on_failures() {
     assert_eq!(chat.texts(), ["Done."]);
     assert!(!running.is_finished());
     running.abort();
+}
+
+/// How many polls the running loop sends in `window`.
+async fn polls_while_running(fake: &FakeMailbox, outbox: OutboxLoop, window: Duration) -> usize {
+    let running = tokio::spawn(Box::new(outbox).run());
+    tokio::time::sleep(window).await;
+    assert!(!running.is_finished());
+    running.abort();
+    let _ = running.await;
+    fake.seen_on("GET /v1/outbox").len()
+}
+
+/// At most this many polls in half a second: the backoff (20, 40, then 80
+/// ms) allows about eight; polling again at once would send hundreds.
+const BOUNDED_POLLS: usize = 20;
+
+#[tokio::test]
+async fn a_poll_that_should_have_waited_and_came_back_empty_at_once_backs_off() {
+    let fake = FakeMailbox::start(None).await;
+    fake.answer_polls_at_once();
+    let timing = Timing {
+        poll_wait: Duration::from_secs(30),
+        ..fast()
+    };
+    let bridge = Mailbox::new(&config(&fake, &["owner"]), None, timing).unwrap();
+    let chat = Arc::new(Chat::default());
+    assert!(!bridge.outbox(chat.clone(), memory_store()).round().await);
+    let fake_polls = fake.seen().len();
+    let outbox = bridge.outbox(chat, memory_store());
+    let polls = polls_while_running(&fake, outbox, Duration::from_millis(500)).await - fake_polls;
+    assert!((2..=BOUNDED_POLLS).contains(&polls), "{polls} polls");
+}
+
+#[tokio::test]
+async fn an_acknowledgement_the_mailbox_does_not_know_forgets_the_marks_and_backs_off() {
+    for status in [404, 409] {
+        let fake = FakeMailbox::start(None).await;
+        let id = fake.push_item("owner", "reply", 1, "Done.");
+        fake.fail_acks(&[status]);
+        let store = memory_store();
+        let chat = Arc::new(Chat::default());
+        let mut outbox = outbox(&fake, &["owner"], chat.clone(), store.clone());
+        assert!(!outbox.round().await, "{status}");
+        assert_eq!(chat.texts(), ["Done."]);
+        // Forgotten, unlike after a failed acknowledgement, whose
+        // delivered mark stays.
+        let hash = crate::bridges::mailbox::outbox::text_hash("Done.");
+        assert_eq!(store.delivery_mark("owner", id, hash).unwrap(), None);
+    }
+    // A mailbox that keeps answering so: bounded polls.
+    let fake = FakeMailbox::start(None).await;
+    fake.push_item("owner", "reply", 1, "Done.");
+    fake.fail_acks(&[404; 1000]);
+    let chat = Arc::new(Chat::default());
+    let outbox = outbox(&fake, &["owner"], chat, memory_store());
+    let polls = polls_while_running(&fake, outbox, Duration::from_millis(500)).await;
+    assert!((2..=BOUNDED_POLLS).contains(&polls), "{polls} polls");
+}
+
+#[tokio::test]
+async fn a_failed_acknowledgement_keeps_the_delivered_mark() {
+    let fake = FakeMailbox::start(None).await;
+    let id = fake.push_item("owner", "reply", 1, "Done.");
+    fake.fail_acks(&[500]);
+    let store = memory_store();
+    let chat = Arc::new(Chat::default());
+    let mut outbox = outbox(&fake, &["owner"], chat, store.clone());
+    assert!(!outbox.round().await);
+    let hash = crate::bridges::mailbox::outbox::text_hash("Done.");
+    assert!(
+        store
+            .delivery_mark("owner", id, hash)
+            .unwrap()
+            .unwrap()
+            .delivered
+    );
 }
 
 /// The bot stops while the chat has the item and has not answered.

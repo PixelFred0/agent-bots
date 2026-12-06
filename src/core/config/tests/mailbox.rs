@@ -129,12 +129,22 @@ fn conversations_must_be_names_the_mailbox_takes_listed_once() {
             "an entry is not a conversation name",
         ),
         ("[\"owner\", \"owner\"]", "a conversation is listed twice"),
+        // A URL path drops dot segments, so the post would reach another
+        // route.
+        (
+            "[\".\"]",
+            "mailbox.conversations (line 5): `.` and `..` cannot be conversation names",
+        ),
+        (
+            "[\"owner\", \"..\"]",
+            "mailbox.conversations (line 5): `.` and `..` cannot be conversation names",
+        ),
     ] {
         let err = mailbox_error(&format!("{at}{list}"));
         assert!(err.contains(expected), "{list}: {err}");
     }
     let name = "a".repeat(128);
-    let names = format!("[\"{name}\", \"team/chat#1;a=b,c@d:e+f~g\"]");
+    let names = format!("[\"{name}\", \"team/chat#1;a=b,c@d:e+f~g\", \"...\", \".a\"]");
     Config::parse(&with_mailbox(&format!("{at}{names}"))).unwrap();
 }
 

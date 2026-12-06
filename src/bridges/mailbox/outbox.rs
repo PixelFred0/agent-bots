@@ -62,7 +62,7 @@ fn plan<'a>(item: &'a Item, carried: bool) -> Plan<'a> {
 }
 
 /// FNV-1a of the text: what a delivery mark keeps instead of the text.
-fn text_hash(text: &str) -> i64 {
+pub(super) fn text_hash(text: &str) -> i64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.bytes() {
         hash ^= u64::from(byte);
@@ -211,11 +211,17 @@ impl OutboxLoop {
         }
     }
 
-    /// One poll, its items delivered and acknowledged. `false` when
-    /// something is left to retry (the poll failed, the chat did not take
-    /// an item, an acknowledgement failed): the loop then backs off, since
-    /// the next poll answers at once with what is left.
+    /// One poll, its items delivered and acknowledged. `false` when the
+    /// loop should wait before it polls again: something is left to retry
+    /// (the poll failed, the chat did not take an item, an acknowledgement
+    /// failed), so the next poll would answer at once with it; or the
+    /// mailbox is not behaving as the protocol says (a poll that should
+    /// have waited came back empty at once, the mailbox does not know the
+    /// items it just returned), and polling again at once could repeat
+    /// that without end.
     pub(super) async fn round(&mut self) -> bool {
+        let wait = self.client.timing.poll_wait;
+        let started = tokio::time::Instant::now();
         let polled = match self.client.poll().await {
             Ok(Answer::Done(polled)) => polled,
             Ok(Answer::Status(status)) => {
@@ -228,6 +234,12 @@ impl OutboxLoop {
             }
         };
         let mut done = true;
+        if polled.items.is_empty() && polled.unreadable == 0 && started.elapsed() < wait / 2 {
+            done = false;
+        }
+        if wait.is_zero() && polled.items.is_empty() {
+            done = false;
+        }
         if polled.unreadable > 0 {
             eprintln!(
                 "mailbox: {} outbox items have no id or conversation and cannot be acknowledged",
@@ -259,13 +271,15 @@ impl OutboxLoop {
             let forget = match self.client.ack(&conversation, through).await {
                 Ok(Answer::Done(())) => true,
                 // The mailbox has no such items (it was reset): nothing to
-                // acknowledge, and nothing will come back.
+                // acknowledge, and their marks go. It just returned them,
+                // though, so the loop waits before it polls again.
                 Ok(Answer::Status(status @ (404 | 409))) => {
                     eprintln!(
                         "mailbox: acknowledging {} through {through}: status {status}, the \
                          mailbox does not have these items",
                         shown(&conversation)
                     );
+                    done = false;
                     true
                 }
                 Ok(Answer::Status(status)) => {
