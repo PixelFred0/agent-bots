@@ -22,13 +22,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Each platform and event source is a feature (all on by default);
+      # Each platform, event source and bridge is a feature (all on by default);
       # the build must also stand with none and with each one alone. Clippy
       # costs what `cargo check` does and also fails on warnings.
       - name: Feature subsets
         run: |
           cargo clippy --locked --no-default-features -- -D warnings
-          for feature in discord slack cookout github sentry posthog; do
+          for feature in discord slack cookout github sentry posthog mailbox; do
             cargo clippy --locked --no-default-features --features "$feature" -- -D warnings
           done
       - run: cargo test --locked

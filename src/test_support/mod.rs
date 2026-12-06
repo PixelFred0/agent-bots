@@ -2,6 +2,8 @@
 
 pub mod executor;
 pub mod fake_board;
+#[cfg(feature = "mailbox")]
+pub mod fake_mailbox;
 pub mod forgery;
 pub mod pins;
 pub mod poll;

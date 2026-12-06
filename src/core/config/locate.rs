@@ -105,6 +105,7 @@ const TABLES: &[&str] = &[
     "slack.channels",
     "cookout",
     "cookout.agent",
+    "mailbox",
 ];
 
 /// Every key of the config file, as error messages may name them.
@@ -160,6 +161,8 @@ const KEYS: &[&str] = &[
     "key_env",
     "cookout_agent",
     "cookout_channel",
+    "token_env",
+    "conversations",
 ];
 
 /// The values a key with a fixed set of choices accepts.

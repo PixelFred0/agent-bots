@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+pub use crate::bridges::mailbox::config::MailboxConfig;
+use crate::bridges::mailbox::config::validate_mailbox;
 use crate::events::github::{MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
 use crate::executors::claude::config::ClaudeConfig;
 use crate::executors::t3::config::T3Config;
@@ -75,6 +77,9 @@ pub struct Config {
     /// A cookout board; absent means no cookout connection.
     #[serde(default)]
     pub cookout: Option<CookoutConfig>,
+    /// An assistant's mailbox on loopback; absent means no bridge.
+    #[serde(default)]
+    pub mailbox: Option<MailboxConfig>,
 }
 
 /// The config sections that need a cargo feature, named as the section is,
@@ -86,6 +91,7 @@ const FEATURE_SECTIONS: &[(&str, bool)] = &[
     ("github", cfg!(feature = "github")),
     ("sentry", cfg!(feature = "sentry")),
     ("posthog", cfg!(feature = "posthog")),
+    ("mailbox", cfg!(feature = "mailbox")),
 ];
 
 /// Refuses a section whose platform or event source this build leaves out
@@ -231,6 +237,9 @@ impl Config {
         }
         if let Some(cookout) = &mut config.cookout {
             validate_cookout(cookout, &at, env)?;
+        }
+        if let Some(mailbox) = &config.mailbox {
+            validate_mailbox(mailbox, &at)?;
         }
 
         let mut names = HashSet::new();

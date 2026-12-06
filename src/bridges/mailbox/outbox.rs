@@ -1,0 +1,319 @@
+//! Out of the assistant: one long poll at a time, each item handed to the
+//! chat in order per conversation, and acknowledged only once the chat has
+//! it.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+
+use super::api::{Answer, Client, Item};
+use super::chat::{Delivery, MailboxChat, Outgoing};
+use super::config::valid_conversation;
+use super::jitter;
+use crate::core::http::backoff;
+use crate::core::proactive::Source;
+use crate::core::store::Store;
+
+/// How long a delivery mark whose acknowledgement never went through is
+/// kept (the assistant forgot the item, or the conversation left the
+/// config).
+const KEEP_MARKS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The one consumer of the assistant's outbox.
+pub struct OutboxLoop {
+    client: Arc<Client>,
+    conversations: Arc<HashSet<String>>,
+    chat: Arc<dyn MailboxChat>,
+    store: Arc<Store>,
+    /// A store failure was logged and no store call has worked since.
+    store_warned: bool,
+}
+
+/// What to do with an item.
+enum Plan<'a> {
+    Deliver {
+        text: &'a str,
+        delivery: Delivery,
+    },
+    /// Acknowledge it without delivering it, for this reason.
+    Skip(&'static str),
+}
+
+fn plan<'a>(item: &'a Item, carried: bool) -> Plan<'a> {
+    if !carried {
+        return Plan::Skip("the bridge does not carry its conversation");
+    }
+    match (item.kind.as_str(), item.text.as_deref(), item.in_reply_to) {
+        ("reply", Some(text), Some(to)) => Plan::Deliver {
+            text,
+            delivery: Delivery::Reply { to },
+        },
+        // Its `in_reply_to` is the assistant's own note, which the bridge
+        // never posted: it is not looked at.
+        ("reminder", Some(text), _) => Plan::Deliver {
+            text,
+            delivery: Delivery::NewMessage,
+        },
+        ("reply" | "reminder", ..) => Plan::Skip("it has no text or nothing it answers"),
+        _ => Plan::Skip("its kind is one this bridge does not know"),
+    }
+}
+
+/// FNV-1a of the text: what a delivery mark keeps instead of the text.
+fn text_hash(text: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash as i64
+}
+
+fn unix_ms(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// A name from the mailbox, for a log line: only when it is one a
+/// conversation can have.
+fn shown(conversation: &str) -> &str {
+    if valid_conversation(conversation) {
+        conversation
+    } else {
+        "an unnamed conversation"
+    }
+}
+
+impl OutboxLoop {
+    pub(super) fn new(
+        client: Arc<Client>,
+        conversations: Arc<HashSet<String>>,
+        chat: Arc<dyn MailboxChat>,
+        store: Arc<Store>,
+    ) -> Self {
+        Self {
+            client,
+            conversations,
+            chat,
+            store,
+            store_warned: false,
+        }
+    }
+
+    /// Runs `work` on the store off the async threads. A failure is logged
+    /// (once until the store works again) and answers `None`: the item is
+    /// then delivered without its mark, so after a restart it may be sent
+    /// a second time, never not at all.
+    async fn store<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&Store) -> anyhow::Result<T> + Send + 'static,
+    ) -> Option<T> {
+        let store = self.store.clone();
+        let done = tokio::task::spawn_blocking(move || work(&store))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result);
+        match done {
+            Ok(value) => {
+                self.store_warned = false;
+                Some(value)
+            }
+            Err(err) => {
+                if !self.store_warned {
+                    eprintln!(
+                        "mailbox: the state store failed ({err:#}); delivering without delivery \
+                         marks until it works, so after a restart an item may be sent twice"
+                    );
+                    self.store_warned = true;
+                }
+                None
+            }
+        }
+    }
+
+    /// Hands one item to the chat, or skips it; `true` when it may be
+    /// acknowledged.
+    async fn handle(&mut self, item: &Item) -> bool {
+        let carried = self.conversations.contains(&item.conversation);
+        let (text, delivery) = match plan(item, carried) {
+            Plan::Deliver { text, delivery } => (text, delivery),
+            Plan::Skip(why) => {
+                eprintln!(
+                    "mailbox: skipping outbox item {} of {}: {why}; acknowledging it",
+                    item.id,
+                    shown(&item.conversation)
+                );
+                return true;
+            }
+        };
+        let (conversation, id, hash) = (item.conversation.clone(), item.id, text_hash(text));
+        let mark = {
+            let conversation = conversation.clone();
+            self.store(move |store| store.delivery_mark(&conversation, id, hash))
+                .await
+                .flatten()
+        };
+        if mark.is_some_and(|mark| mark.delivered) {
+            // Delivered before; only the acknowledgement is missing.
+            return true;
+        }
+        let earlier_attempt = mark.map(|mark| {
+            UNIX_EPOCH + Duration::from_millis(u64::try_from(mark.first_tried_at).unwrap_or(0))
+        });
+        if let Some(since) = earlier_attempt {
+            match self.chat.already_sent(&conversation, text, since).await {
+                Ok(true) => {
+                    eprintln!(
+                        "mailbox: outbox item {id} of {conversation} is in the chat already; \
+                         acknowledging it"
+                    );
+                    let conversation = conversation.clone();
+                    self.store(move |store| store.mark_delivered(&conversation, id))
+                        .await;
+                    return true;
+                }
+                Ok(false) => {}
+                Err(err) => eprintln!(
+                    "mailbox: could not tell whether outbox item {id} of {conversation} is in \
+                     the chat ({err:#}); sending it again"
+                ),
+            }
+        }
+        {
+            let conversation = conversation.clone();
+            let now = unix_ms(SystemTime::now());
+            self.store(move |store| store.mark_delivering(&conversation, id, hash, now))
+                .await;
+        }
+        let outgoing = Outgoing {
+            conversation: &conversation,
+            text,
+            delivery,
+            recovered: item.recovered,
+            earlier_attempt,
+        };
+        match self.chat.deliver(&outgoing).await {
+            Ok(()) => {
+                let conversation = conversation.clone();
+                self.store(move |store| store.mark_delivered(&conversation, id))
+                    .await;
+                true
+            }
+            Err(err) => {
+                eprintln!(
+                    "mailbox: the chat did not take outbox item {id} of {conversation} ({err:#}); \
+                     it stays in the outbox and is tried again"
+                );
+                false
+            }
+        }
+    }
+
+    /// One poll, its items delivered and acknowledged. `false` when
+    /// something is left to retry (the poll failed, the chat did not take
+    /// an item, an acknowledgement failed): the loop then backs off, since
+    /// the next poll answers at once with what is left.
+    pub(super) async fn round(&mut self) -> bool {
+        let polled = match self.client.poll().await {
+            Ok(Answer::Done(polled)) => polled,
+            Ok(Answer::Status(status)) => {
+                eprintln!("mailbox: polling the outbox failed: status {status}");
+                return false;
+            }
+            Err(err) => {
+                eprintln!("mailbox: polling the outbox failed: {err:#}");
+                return false;
+            }
+        };
+        let mut done = true;
+        if polled.unreadable > 0 {
+            eprintln!(
+                "mailbox: {} outbox items have no id or conversation and cannot be acknowledged",
+                polled.unreadable
+            );
+            done = false;
+        }
+        // A conversation whose item the chat did not take gets none of its
+        // later items this round, so they keep their order.
+        let mut blocked: HashSet<String> = HashSet::new();
+        // Per conversation, the newest item that may be acknowledged, in
+        // the order the conversations first came.
+        let mut through: Vec<(String, i64)> = Vec::new();
+        for item in &polled.items {
+            if blocked.contains(&item.conversation) {
+                continue;
+            }
+            if self.handle(item).await {
+                match through.iter_mut().find(|(c, _)| *c == item.conversation) {
+                    Some((_, last)) => *last = item.id,
+                    None => through.push((item.conversation.clone(), item.id)),
+                }
+            } else {
+                blocked.insert(item.conversation.clone());
+                done = false;
+            }
+        }
+        for (conversation, through) in through {
+            let forget = match self.client.ack(&conversation, through).await {
+                Ok(Answer::Done(())) => true,
+                // The mailbox has no such items (it was reset): nothing to
+                // acknowledge, and nothing will come back.
+                Ok(Answer::Status(status @ (404 | 409))) => {
+                    eprintln!(
+                        "mailbox: acknowledging {} through {through}: status {status}, the \
+                         mailbox does not have these items",
+                        shown(&conversation)
+                    );
+                    true
+                }
+                Ok(Answer::Status(status)) => {
+                    eprintln!(
+                        "mailbox: acknowledging {} through {through} failed: status {status}",
+                        shown(&conversation)
+                    );
+                    false
+                }
+                Err(err) => {
+                    eprintln!(
+                        "mailbox: acknowledging {} through {through} failed: {err:#}",
+                        shown(&conversation)
+                    );
+                    false
+                }
+            };
+            if forget {
+                self.store(move |store| store.clear_delivery_marks(&conversation, through))
+                    .await;
+            } else {
+                done = false;
+            }
+        }
+        done
+    }
+}
+
+#[async_trait]
+impl Source for OutboxLoop {
+    fn name(&self) -> &'static str {
+        "mailbox"
+    }
+
+    async fn run(mut self: Box<Self>) -> anyhow::Result<()> {
+        let before = unix_ms(SystemTime::now() - KEEP_MARKS);
+        self.store(move |store| store.prune_delivery_marks(before))
+            .await;
+        let timing = self.client.timing;
+        let mut failures = 0u32;
+        loop {
+            if self.round().await {
+                failures = 0;
+            } else {
+                failures = failures.saturating_add(1);
+                let wait = backoff(failures, timing.backoff_base, timing.backoff_max, jitter());
+                tokio::time::sleep(wait).await;
+            }
+        }
+    }
+}

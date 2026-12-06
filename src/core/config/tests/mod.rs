@@ -5,6 +5,7 @@ mod destination;
 mod discord;
 mod github;
 mod locate;
+mod mailbox;
 mod posthog;
 mod read_only;
 mod root;
@@ -114,6 +115,11 @@ conversation = "fresh"
 project = "{dir}"
 executor = "t3"
 worktree = "main"
+
+[mailbox]
+url = "http://127.0.0.1:8700"
+token_env = "MAILBOX_TOKEN"
+conversations = ["owner", "family"]
 "#,
         dir = repo_dir()
     )
