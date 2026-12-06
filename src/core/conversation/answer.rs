@@ -11,7 +11,7 @@ use tokio::time::MissedTickBehavior;
 use super::{
     Batches, ChatPlatform, CheckedReply, ConversationLocks, Decision, Escaped, FORGOTTEN_NOT_SAVED,
     FooterView, Platform, Route, StatusNotes, StatusView, Turn, TurnItem, TurnPolicy,
-    decide_message, is_reset_for, job_for, project_name, take_turn,
+    cannot_read_notice, decide_message, is_reset_for, job_for, project_name, take_turn,
 };
 use crate::config::{Config, ConversationMode};
 use crate::executor::{Executors, Progress};
@@ -114,8 +114,9 @@ impl<P: ChatPlatform> Conversations<P> {
         let stored = match stored {
             Ok(stored) => stored,
             Err(err) => {
-                let text = format!("Cannot read conversation: {err}. Send @bot new <task>.");
-                platform.say(&msg, &Escaped::note(&text)).await;
+                platform
+                    .say(&msg, &Escaped::note(&cannot_read_notice(&err)))
+                    .await;
                 return;
             }
         };
@@ -290,6 +291,8 @@ impl<P: ChatPlatform> Conversations<P> {
                         reference: reference.clone(),
                         project: route.project().to_path_buf(),
                     };
+                    // Posted as it is if the handling fails.
+                    let unhandled = out.reply.clone();
                     let handled = follow_up_after_answer(
                         self.store.clone(),
                         P::PLATFORM,
@@ -305,7 +308,7 @@ impl<P: ChatPlatform> Conversations<P> {
                         }
                         Err(err) => {
                             eprintln!("{name}: follow-up handling failed: {err:#}");
-                            String::new()
+                            unhandled
                         }
                     }
                 } else {

@@ -330,6 +330,30 @@ async fn follow_ups_add_the_paragraph_and_turn_the_directive_into_a_footer_part(
     assert_eq!(texts[3], "again\n\n`t3` · 0:00");
 }
 
+/// When handling a follow-up directive fails (here it panics: the delay
+/// bounds contradict each other, which config loading refuses), the
+/// agent's answer is still posted, as it wrote it (escaped), and nothing is
+/// stored (#80).
+#[tokio::test]
+async fn the_answer_is_posted_when_follow_up_handling_fails() {
+    let api = FakeApi::new(SOCKET_URL);
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let executor = Arc::new(Script::answering(&[Ok(
+        "Looking.\nFOLLOW_UP_IN: 2h | check <CI>",
+    )]));
+    let mut bot = bot_on(api.clone(), executor.clone(), store.clone());
+    let mut config = bot_config(ConversationMode::Continue);
+    config.follow_ups.min_delay_minutes = 600;
+    config.follow_ups.max_delay_hours = 1;
+    bot.config = Arc::new(config);
+    bot.handle(admitted(mention("task", "1.1"))).await;
+    assert_eq!(
+        texts(&api)[1],
+        "Looking.\nFOLLOW_UP_IN: 2h | check &lt;CI&gt;\n\n`t3` · 0:00"
+    );
+    assert!(store.follow_up("slack", CHANNEL).unwrap().is_none());
+}
+
 /// With follow-ups off, a new run gets no paragraph and a directive stays
 /// in the answer as the agent wrote it (escaped).
 #[tokio::test]

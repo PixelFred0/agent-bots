@@ -44,6 +44,22 @@ impl StatusNotes {
 /// The reply to `@bot new` alone when the stored run could not be deleted.
 pub const FORGOTTEN_NOT_SAVED: &str = "Conversation forgotten until the bot restarts (⚠️ could not save that). Mention me with a task to start a new run.";
 
+/// The longest store error [`cannot_read_notice`] quotes, in characters:
+/// with it the notice fits in one message on every platform (Discord's
+/// 2,000 characters are the fewest), the hint at its end included.
+const STORE_ERROR_MAX: usize = 500;
+
+/// What a message is told when its conversation's stored run cannot be
+/// read: the error, cut to [`STORE_ERROR_MAX`] characters, and how to go on.
+pub fn cannot_read_notice(err: &anyhow::Error) -> String {
+    let mut err = err.to_string();
+    if let Some((cut, _)) = err.char_indices().nth(STORE_ERROR_MAX) {
+        err.truncate(cut);
+        err.push('…');
+    }
+    format!("Cannot read conversation: {err}. Send @bot new <task>.")
+}
+
 /// Refusal for a reply that names a run the store knows under another project.
 pub const OTHER_PROJECT: &str =
     "That run belongs to another project. Send @bot new <task> to start fresh here.";

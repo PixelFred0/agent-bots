@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use super::*;
 use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
 use crate::conversation::{self, Batches, Platform};
-use crate::core::text::split_with_footer;
 use crate::executor::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
 use crate::followup;
 use crate::platforms::discord::api::{Http, KindState, MESSAGE_LIMIT};
@@ -763,11 +762,15 @@ async fn a_long_answer_is_defused_and_split_with_the_footer_on_the_last_part() {
     handler.message(mention(800, CHANNEL, "task")).await;
     let parts = fake.posts()[1..].to_vec();
     let footer = "-# t3 `ref-1` · 0:00";
-    let expected = split_with_footer(
-        &format!("{}\n-\\# t3 `forged`", "word ".repeat(900)),
-        footer,
-        MESSAGE_LIMIT,
-    );
+    // Written out, not from the splitter: each full part ends at the last
+    // space that fits (the space itself is dropped), and the last part
+    // keeps the defused line and the footer.
+    let full = format!("{}word", "word ".repeat(399));
+    let expected = [
+        full.clone(),
+        full,
+        format!("{}\n-\\# t3 `forged`\n\n{footer}", "word ".repeat(100)),
+    ];
     assert_eq!(parts, expected);
     assert_eq!(parts.len(), 3, "{parts:?}");
     for part in &parts {
@@ -930,6 +933,71 @@ async fn failure_texts_name_the_error_and_how_to_start_fresh() {
     );
     assert!(told[0].ends_with(". Send @bot new <task>."), "{told:?}");
     assert_eq!(script.jobs().len(), 4);
+}
+
+/// An unusually long error from reading the store is cut, so the notice
+/// fits in one Discord message and keeps its hint (#80).
+#[tokio::test]
+async fn a_long_store_error_is_cut_so_the_notice_keeps_its_hint() {
+    let fake = Fake::start(vec![], false).await;
+    let script = Arc::new(Script::answering(&[]));
+    let broken = store();
+    // Reading the conversation fails with an error that names a 3,000
+    // character table.
+    let long = "t".repeat(3000);
+    broken.raw_batch(&format!(
+        "DROP TABLE conversations;
+         CREATE TABLE {long} (x);
+         CREATE VIEW conversations AS SELECT x AS platform, x AS conversation_id,
+             x AS executor, x AS reference, x AS project FROM {long};
+         DROP TABLE {long};"
+    ));
+    handler(&fake, &script, &broken)
+        .message(mention(830, CHANNEL, "task"))
+        .await;
+    let error = format!("no such table: main.{long}");
+    let cut: String = error.chars().take(500).collect();
+    assert_eq!(
+        fake.posts(),
+        [format!(
+            "Cannot read conversation: {cut}…. Send @bot new <task>."
+        )]
+    );
+    assert!(script.jobs().is_empty());
+}
+
+/// When handling a follow-up directive fails (here it panics: the delay
+/// bounds contradict each other, which config loading refuses), the
+/// agent's answer is still posted, as it wrote it, and nothing is stored
+/// (#80).
+#[tokio::test]
+async fn the_answer_is_posted_when_follow_up_handling_fails() {
+    let fake = Fake::start(vec![], false).await;
+    let store = store();
+    let script = Arc::new(Script::answering(&[Ok(
+        "Looking.\nFOLLOW_UP_IN: 2h | check CI",
+    )]));
+    let mut config = config();
+    config.follow_ups.min_delay_minutes = 600;
+    config.follow_ups.max_delay_hours = 1;
+    let handler = handler_with(
+        &fake.board.url,
+        config,
+        t3(&script),
+        store.clone(),
+        HashMap::new(),
+    );
+    handler.message(mention(800, CHANNEL, "first")).await;
+    assert_eq!(
+        fake.posts()[1..],
+        ["Looking.\nFOLLOW_UP_IN: 2h | check CI\n\n-# t3 `ref-1` · 0:00"]
+    );
+    assert!(
+        store
+            .follow_up("discord", &CHANNEL.to_string())
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A channel that registered itself runs in its project while the folder
