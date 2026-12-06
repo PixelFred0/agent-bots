@@ -219,12 +219,17 @@ mod env_tests {
                     }
                 } else if name.ends_with(".rs") && name != "tests.rs" && name != "live_tests.rs" {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    // An inline test module ends a file here.
-                    let code = text
-                        .split("\n#[cfg(test)]\nmod ")
-                        .next()
-                        .unwrap()
-                        .to_string();
+                    // An inline test module (`#[cfg(test)] mod name {`) ends
+                    // a file here; `#[cfg(test)] mod name;` does not.
+                    let marker = "\n#[cfg(test)]\nmod ";
+                    let inline = text.match_indices(marker).map(|(at, _)| at).find(|&at| {
+                        let rest = &text[at + marker.len()..];
+                        let name = rest
+                            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                            .unwrap_or(rest.len());
+                        rest[name..].starts_with(" {")
+                    });
+                    let code = text[..inline.unwrap_or(text.len())].to_string();
                     let relative = path
                         .strip_prefix(root)
                         .unwrap()
