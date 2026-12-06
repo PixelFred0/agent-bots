@@ -6,7 +6,6 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
-use async_trait::async_trait;
 
 use super::board::{Board, conversation_key};
 use super::render::render_footer;
@@ -84,7 +83,6 @@ pub fn render(message: &Message) -> Vec<String> {
     }
 }
 
-#[async_trait]
 impl ProactivePlatform for CookoutPosts {
     const PLATFORM: Platform = Platform::COOKOUT;
 

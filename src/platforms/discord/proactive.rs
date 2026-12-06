@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use async_trait::async_trait;
 
 use super::api::{Http, MESSAGE_LIMIT, post, post_texts};
 use super::register;
@@ -130,7 +129,6 @@ fn follow_up_channel(follow_up: &FollowUp) -> Option<u64> {
     (channel == follow_up.channel_id).then_some(channel)
 }
 
-#[async_trait]
 impl ProactivePlatform for DiscordPosts {
     const PLATFORM: Platform = Platform::DISCORD;
 

@@ -2,6 +2,7 @@
 //! ([`ProactivePlatform`]), and the object-safe face core keeps of it
 //! ([`ProactivePosting`]) in [`super::ProactiveRunner`]'s registry.
 
+use std::future::Future;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -61,7 +62,6 @@ impl PostContext<'_> {
 /// looks there and how it is posted. It posts only [`Escaped`] text, made
 /// from its own [`Self::render`] or [`Self::render_follow_up`]. Follow-ups
 /// are off unless a platform implements the follow-up methods.
-#[async_trait]
 pub trait ProactivePlatform: Send + Sync + Sized + 'static {
     const PLATFORM: Platform;
 
@@ -71,11 +71,11 @@ pub trait ProactivePlatform: Send + Sync + Sized + 'static {
     /// The route of this platform's `destination` as things stand: `None`
     /// when it is neither configured nor (where the platform has them)
     /// registered.
-    async fn route(
+    fn route(
         &self,
         cx: &PostContext<'_>,
         destination: &Destination,
-    ) -> anyhow::Result<Option<TargetRoute>>;
+    ) -> impl Future<Output = anyhow::Result<Option<TargetRoute>>> + Send;
 
     /// The message as this platform's posts, in order, every part of it
     /// escaped as the platform needs.
@@ -83,14 +83,14 @@ pub trait ProactivePlatform: Send + Sync + Sized + 'static {
 
     /// Posts the parts [`Self::render`] wrote for `message` to
     /// `destination`.
-    async fn post(
+    fn post(
         &self,
         cx: &PostContext<'_>,
         destination: &Destination,
         label: &str,
         message: &Message,
         parts: Vec<Escaped<Self>>,
-    ) -> anyhow::Result<()>;
+    ) -> impl Future<Output = anyhow::Result<()>> + Send;
 
     /// The run a reply to `text`, posted here, continues; `None` on a
     /// platform that reads no run from posted text. Tests use it to check
@@ -102,8 +102,11 @@ pub trait ProactivePlatform: Send + Sync + Sized + 'static {
 
     /// Checks, before a one-shot run (`--run-schedule`) that has no adapter
     /// running, that the bot may post to `destination` as whom it would.
-    async fn check_identity(&self, _destination: &Destination) -> anyhow::Result<()> {
-        Ok(())
+    fn check_identity(
+        &self,
+        _destination: &Destination,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        async { Ok(()) }
     }
 
     /// Whether this platform's stored follow-ups fire with this config.
@@ -124,12 +127,12 @@ pub trait ProactivePlatform: Send + Sync + Sized + 'static {
     }
 
     /// The route the follow-up's conversation runs under now.
-    async fn follow_up_route(
+    fn follow_up_route(
         &self,
         _cx: &PostContext<'_>,
         _follow_up: &FollowUp,
-    ) -> anyhow::Result<Option<TargetRoute>> {
-        Ok(None)
+    ) -> impl Future<Output = anyhow::Result<Option<TargetRoute>>> + Send {
+        async { Ok(None) }
     }
 
     /// A fired follow-up as this platform's posts, in order.
@@ -139,12 +142,13 @@ pub trait ProactivePlatform: Send + Sync + Sized + 'static {
 
     /// Posts the parts [`Self::render_follow_up`] wrote in the follow-up's
     /// conversation; each failure is logged and the rest are still tried.
-    async fn post_follow_up(
+    fn post_follow_up(
         &self,
         _follow_up: &FollowUp,
         _label: &str,
         _parts: Vec<Escaped<Self>>,
-    ) {
+    ) -> impl Future<Output = ()> + Send {
+        async {}
     }
 }
 

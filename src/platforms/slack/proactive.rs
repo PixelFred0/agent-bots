@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use async_trait::async_trait;
 
 use super::render::{
     MESSAGE_LIMIT, answer_messages, escape, message_body, render_footer, split_escaped,
@@ -160,7 +159,6 @@ fn follow_up_place(follow_up: &FollowUp) -> Option<(&str, Option<&str>)> {
     valid.then_some((channel, thread_ts))
 }
 
-#[async_trait]
 impl ProactivePlatform for SlackPosts {
     const PLATFORM: Platform = Platform::SLACK;
 
