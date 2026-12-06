@@ -152,3 +152,7 @@ impl Source for DiscordSource {
         after_client_stopped(gateway.run(&on_event).await).await
     }
 }
+
+#[cfg(test)]
+#[path = "tests/proactive.rs"]
+mod proactive_tests;

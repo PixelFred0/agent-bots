@@ -3,5 +3,6 @@
 pub mod executor;
 pub mod fake_board;
 pub mod forgery;
+pub mod pins;
 pub mod poll;
 pub mod probe;

@@ -157,3 +157,7 @@ impl Source for SlackSource {
 #[cfg(test)]
 #[path = "tests/source.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/proactive.rs"]
+mod proactive_tests;

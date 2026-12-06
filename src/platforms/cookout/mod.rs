@@ -185,3 +185,7 @@ impl Source for CookoutSource {
 #[cfg(test)]
 #[path = "tests/source.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tests/proactive.rs"]
+mod proactive_tests;

@@ -89,6 +89,23 @@ mod env_tests {
     }
 
     #[test]
+    fn the_stripped_variables_are_exactly_these() {
+        let mut names: Vec<&str> = SECRET_ENV_VARS.to_vec();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "DISCORD_TOKEN",
+                "POSTHOG_API_KEY",
+                "SENTRY_AUTH_TOKEN",
+                "SLACK_APP_TOKEN",
+                "SLACK_BOT_TOKEN"
+            ]
+        );
+        assert_eq!(SECRET_ENV_PREFIX, "COOKOUT_");
+    }
+
+    #[test]
     fn child_processes_do_not_see_any_bot_token() {
         let env: Vec<(&str, &str)> = SECRET_ENV_VARS
             .iter()

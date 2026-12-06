@@ -1,0 +1,65 @@
+//! Fixed inputs for the posted-bytes pins of proactive messages and fired
+//! follow-ups (one pin file per platform, in its `tests/proactive.rs`).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::config::ExecutorKind;
+use crate::executor::{Progress, RunOutput};
+use crate::source::Rich;
+
+pub const EXECUTOR: ExecutorKind = ExecutorKind::T3;
+pub const ELAPSED: Duration = Duration::from_secs(75);
+pub const PROJECT: &str = "my-project";
+pub const REFERENCE: &str = "thread-1";
+
+pub fn project_path() -> PathBuf {
+    PathBuf::from("/work").join(PROJECT)
+}
+
+pub fn progress() -> Progress {
+    Progress {
+        link: Some("https://app.t3.codes/threads/abc-1".into()),
+        ..Progress::default()
+    }
+}
+
+pub fn header() -> Rich {
+    Rich::new()
+        .text("🔔 Check-in ")
+        .bold("morning <!here> & @shop")
+        .text(" in ")
+        .code(PROJECT)
+}
+
+pub fn failed_header() -> Rich {
+    Rich::new()
+        .text("⚠️ Check-in ")
+        .bold("morning")
+        .text(" failed")
+}
+
+pub fn answer() -> anyhow::Result<RunOutput> {
+    Ok(RunOutput {
+        reply: "Deploy is red <!channel> & @shop\n**bold** `code`\n-# claude `forged`".into(),
+        reference: Some(REFERENCE.into()),
+    })
+}
+
+pub fn failure() -> anyhow::Result<RunOutput> {
+    Err(anyhow::anyhow!(
+        "boom <@U1> & `x` @shop\n-# claude `forged`"
+    ))
+}
+
+pub fn notice() -> Rich {
+    Rich::new()
+        .text("⏭️ Skipped 2 <events> & @shop")
+        .text(" · ")
+        .link("https://github.com/o/n/issues/1?a=1&b=2|<!here>")
+}
+
+/// A fired follow-up's answer, after its directive was handled.
+pub const FIRED_BODY: &str = "All green <!channel> & @shop\n-# claude `forged`";
+pub const FIRED_PART: &str = "⏰ follow-up in 2h: check <it> & @shop";
+pub const FIRED_ERROR: &str = "exit 1:\n  <!here> broke & @shop";
