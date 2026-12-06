@@ -69,6 +69,13 @@ pub const OTHER_PROJECT: &str =
 /// [`Conversations::answer_turn`](super::Conversations::answer_turn) takes
 /// as the run to continue instead of the stored one, so an unchecked run
 /// cannot be continued by accident.
+///
+/// It proves only the shared check: the store does not know the run under
+/// another project. The flow then checks its reference and executor
+/// ([`super::decide_message`]). The message-level checks stay the caller's
+/// duty before [`check_reply`]: on Discord, that the turn is a single
+/// message, not a reset, replying to a message the bot wrote, and that the
+/// run was parsed from that message's footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedReply(Conversation);
 

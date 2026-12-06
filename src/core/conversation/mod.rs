@@ -430,6 +430,10 @@ pub trait TurnNotes: Sized + Sync {
     type Message: Clone + Send + Sync;
     /// A posted note, for later edits and its removal.
     type Note: Clone + Send + Sync;
+    /// The platform's intake key: the brand of every [`TurnItem`] this
+    /// platform answers. Its value can be made only in the platform's
+    /// intake module, so only that module can [`admit`] a message.
+    type Intake: IntakeKey<Message = Self::Message>;
 
     /// Bot-written note text escaped as the platform needs: the only way a
     /// note becomes [`Escaped`] ([`Escaped::note`]).
@@ -455,18 +459,19 @@ pub trait TurnNotes: Sized + Sync {
 /// [`Conversations::answer`] and [`take_turn`] take, so a message reaches
 /// the answer flow only through intake.
 ///
-/// The proof of intake: its fields are private to this module and its only
-/// constructor is [`admit`], beside the shared intake rule.
-#[derive(Debug, Clone)]
-pub struct TurnItem<M> {
-    msg: M,
+/// The proof of intake, branded with the platform's intake key `K`
+/// ([`TurnNotes::Intake`]): its fields are private to this module and its
+/// only constructor, [`admit`], takes a value of `K`, which only the
+/// platform's intake module can make.
+pub struct TurnItem<K: IntakeKey> {
+    msg: K::Message,
     task: String,
     mentions_bot: bool,
 }
 
-impl<M> TurnItem<M> {
+impl<K: IntakeKey> TurnItem<K> {
     /// The message, for where it was posted.
-    pub fn msg(&self) -> &M {
+    pub fn msg(&self) -> &K::Message {
         &self.msg
     }
 }
@@ -526,10 +531,10 @@ pub struct TurnPolicy {
 /// queue full is told `policy.when_full`, when given. `None` when nothing
 /// more is to be done for this message.
 pub async fn take_turn<P: TurnNotes>(
-    batches: &Batches<TurnItem<P::Message>, P::Note>,
+    batches: &Batches<TurnItem<P::Intake>, P::Note>,
     notes: &P,
     id: &str,
-    item: TurnItem<P::Message>,
+    item: TurnItem<P::Intake>,
     policy: TurnPolicy,
 ) -> Option<Turn<P::Message>> {
     let TurnPolicy {

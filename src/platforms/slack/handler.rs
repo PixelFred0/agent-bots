@@ -16,8 +16,7 @@ use super::render::{
 };
 use crate::config::{ExecutorKind, SlackChannel, SlackConfig};
 use crate::conversation::{
-    self, Admission, Conversations, Escaped, FooterView, Platform, StatusView, TurnItem, TurnNotes,
-    TurnPolicy,
+    self, Conversations, Escaped, FooterView, Platform, StatusView, TurnItem, TurnNotes, TurnPolicy,
 };
 use crate::executor::Job;
 use crate::platforms::ChatPlatform;
@@ -73,6 +72,8 @@ pub enum Ignored {
     /// An `app_mention` in a channel with `require_mention = false`: the
     /// message event for the same message is acted on instead.
     MentionFreeChannel,
+    /// Slack delivered an event or message again ([`first_delivery`]).
+    Redelivered,
     /// A plain `message` event that is not a task (see
     /// [`conversation::intake`]). Silent: carries no text, is not logged.
     Plain(conversation::Ignore),
@@ -330,31 +331,71 @@ pub fn task_text(text: &str, bot_user: &str) -> String {
         .to_string()
 }
 
-/// The last step of Slack's intake, after [`mention_from`] (workspace,
-/// channel, allow-list, bots and apps) and [`first_delivery`]: the mention
-/// as the shared flow takes it. Its author is checked against the
-/// allow-list and the bot again, from what the mention keeps.
-pub fn admit_mention(
-    mention: Mention,
-    first_delivery: bool,
-    config: &SlackConfig,
-    bot_user: &str,
-) -> Option<TurnItem<Mention>> {
-    let facts = Admission {
-        allowlisted: config.allowed_user_ids.contains(&mention.user),
-        from_bot: mention.user == bot_user,
-        first_delivery,
-    };
-    let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
-    conversation::admit(facts, mention, task, mentions_bot)
+/// Slack's intake: the only module that can make [`SlackIntake`], so the
+/// only place a Slack message becomes a [`TurnItem`].
+mod intake {
+    use std::sync::Mutex;
+
+    use serde_json::Value;
+
+    use super::{Ignored, Mention, SeenEvents, first_delivery, mention_from};
+    use crate::config::SlackConfig;
+    use crate::conversation::{self, Admission, IntakeKey, TurnItem};
+
+    /// Slack's intake key ([`IntakeKey`]); the private field keeps every
+    /// other module from making one.
+    pub struct SlackIntake(());
+
+    impl IntakeKey for SlackIntake {
+        type Message = Mention;
+    }
+
+    /// Slack's intake end to end: [`mention_from`] (workspace, channel,
+    /// allow-list, bots and apps), then [`first_delivery`] (Slack's
+    /// redeliveries), then [`conversation::admit`] with the author checked
+    /// against the allow-list and the bot again, from what the mention
+    /// keeps.
+    pub(in crate::platforms::slack) fn accept_event(
+        kind: &str,
+        payload: &Value,
+        config: &SlackConfig,
+        bot_user: &str,
+        seen: &Mutex<SeenEvents>,
+    ) -> Result<TurnItem<SlackIntake>, Ignored> {
+        let mention = mention_from(kind, payload, config, bot_user)?;
+        let first = first_delivery(&mut seen.lock().unwrap(), &mention);
+        if !first {
+            return Err(Ignored::Redelivered);
+        }
+        let facts = Admission {
+            allowlisted: config.allowed_user_ids.contains(&mention.user),
+            from_bot: mention.user == bot_user,
+            first_delivery: first,
+        };
+        let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
+        // `mention_from` refused what `admit` would; never reached.
+        conversation::admit(SlackIntake(()), facts, mention, task, mentions_bot)
+            .ok_or(Ignored::NotAllowlisted)
+    }
+
+    /// A mention handed straight to the flow by a test, past intake.
+    #[cfg(test)]
+    pub(crate) fn admitted(mention: Mention) -> TurnItem<SlackIntake> {
+        let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
+        conversation::admit(
+            SlackIntake(()),
+            conversation::ADMITTED,
+            mention,
+            task,
+            mentions_bot,
+        )
+        .expect("every fact passes")
+    }
 }
 
-/// A mention handed straight to the flow by a test, past intake.
 #[cfg(test)]
-pub(crate) fn admitted(mention: Mention) -> TurnItem<Mention> {
-    let (task, mentions_bot) = (mention.task.clone(), mention.mentions_bot);
-    conversation::admitted(mention, &task, mentions_bot)
-}
+pub(crate) use intake::admitted;
+pub(in crate::platforms::slack) use intake::{SlackIntake, accept_event};
 
 /// Whether a message is new: neither its event id nor its channel and ts
 /// were seen. Records both.
@@ -432,6 +473,7 @@ impl TurnNotes for Slack {
     const PLATFORM: Platform = PLATFORM;
     type Message = Mention;
     type Note = String;
+    type Intake = SlackIntake;
 
     fn escape(text: &str) -> String {
         escape(text)
@@ -540,7 +582,7 @@ impl MentionHandler for SlackBot {
     /// Answers a mention in its channel's conversation (see
     /// [`Conversations::answer`]): a mention-free channel batches the
     /// messages that arrive during a run, elsewhere each queues on its own.
-    async fn handle(&self, item: TurnItem<Mention>) {
+    async fn handle(&self, item: TurnItem<SlackIntake>) {
         let mention = item.msg();
         let Some(route) = self
             .config

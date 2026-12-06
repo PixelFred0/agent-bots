@@ -27,7 +27,7 @@ pub struct Conversations<P: ChatPlatform> {
     /// The batches waiting in mention-free routes, and the conversation
     /// locks they wait for (shared with every platform and the follow-up
     /// source).
-    pub batches: Batches<TurnItem<P::Message>, P::Note>,
+    pub batches: Batches<TurnItem<P::Intake>, P::Note>,
     pub platform: P,
 }
 
@@ -62,7 +62,7 @@ impl<P: ChatPlatform> Conversations<P> {
     pub async fn answer(
         &self,
         id: &str,
-        item: TurnItem<P::Message>,
+        item: TurnItem<P::Intake>,
         route: &P::Route,
         policy: TurnPolicy,
     ) {

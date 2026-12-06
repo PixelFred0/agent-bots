@@ -376,11 +376,19 @@ struct FakeNotes {
     release: tokio::sync::Notify,
 }
 
+/// The fake platform's intake key.
+struct TestIntake;
+
+impl IntakeKey for TestIntake {
+    type Message = &'static str;
+}
+
 #[async_trait::async_trait]
 impl TurnNotes for FakeNotes {
     const PLATFORM: Platform = Platform::Slack;
     type Message = &'static str;
     type Note = usize;
+    type Intake = TestIntake;
 
     fn escape(text: &str) -> String {
         text.to_string()
@@ -438,7 +446,7 @@ async fn the_default_say_queued_goes_through_say() {
 }
 
 struct TurnWorld {
-    batches: Arc<Batches<TurnItem<&'static str>, usize>>,
+    batches: Arc<Batches<TurnItem<TestIntake>, usize>>,
     notes: Arc<FakeNotes>,
 }
 
@@ -465,7 +473,8 @@ impl TurnWorld {
     ) -> tokio::task::JoinHandle<Option<Turn<&'static str>>> {
         let (batches, notes) = (self.batches.clone(), self.notes.clone());
         tokio::spawn(async move {
-            let item = admitted(msg, msg, mentions_bot);
+            let item = admit(TestIntake, ADMITTED, msg, msg.to_string(), mentions_bot)
+                .expect("every fact passes");
             let policy = TurnPolicy {
                 batching,
                 when_full: full,

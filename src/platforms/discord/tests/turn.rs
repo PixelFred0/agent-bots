@@ -135,10 +135,7 @@ fn turn(
     let (handler, task) = (handler.clone(), task.to_string());
     tokio::spawn(async move {
         handler
-            .take_turn(
-                conversation::admitted(incoming(id), &task, mentions_bot),
-                route.as_ref(),
-            )
+            .take_turn(admitted(incoming(id), &task, mentions_bot), route.as_ref())
             .await
     })
 }
