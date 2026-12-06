@@ -1,6 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -8,8 +8,7 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
-use crate::conversation::{self, Batches, Platform};
-use crate::platforms::discord::api::*;
+use crate::conversation::{self, Platform};
 use crate::platforms::discord::model::*;
 use crate::store::Store;
 use crate::test_support::fake_board::{FakeBoard, Reply, Seen};
@@ -92,22 +91,13 @@ fn handler(fake: &FakeDiscord) -> Arc<Handler> {
         "prompt_template = \"Template: {task}\"\n[discord]\nallowed_user_ids = [1]\n",
     )
     .unwrap();
-    Arc::new(Handler {
-        http: Arc::new(Http::for_tests("test-token-not-real", &fake.board.url)),
-        config: Arc::new(config),
-        executors: Arc::new(HashMap::new()),
-        store: Arc::new(Store::open_in_memory().unwrap()),
-        bot_id: OnceLock::new(),
-        batches: Batches::new(Arc::default()),
-        parents: Mutex::new(HashMap::new()),
-        registered: Mutex::new(Some(HashMap::new())),
-        kinds: Arc::new(KindState {
-            forums: Mutex::new(HashSet::new()),
-            unknown: Mutex::new(Vec::new()),
-        }),
-        retrying: std::sync::Once::new(),
-        mention_free: true,
-    })
+    super::answer_tests::handler_with(
+        &fake.board.url,
+        config,
+        HashMap::new(),
+        Arc::new(Store::open_in_memory().unwrap()),
+        HashMap::new(),
+    )
 }
 
 /// The channel's route; mention-free routes batch.

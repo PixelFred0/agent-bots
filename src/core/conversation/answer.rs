@@ -3,7 +3,7 @@
 //! and the run.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -57,9 +57,7 @@ impl<P: ChatPlatform> Conversations<P> {
     }
 
     /// Waits for the message's turn in conversation `id` (see
-    /// [`take_turn`]), then answers it under `route`: starts, continues or
-    /// resets the conversation's run, or says why not, and posts the status
-    /// while the run goes and the answer after.
+    /// [`take_turn`]), then answers it under `route` ([`Self::answer_turn`]).
     pub async fn answer(
         &self,
         id: &str,
@@ -67,16 +65,32 @@ impl<P: ChatPlatform> Conversations<P> {
         route: &P::Route,
         policy: TurnPolicy,
     ) {
-        let Some(Turn {
+        if let Some(turn) = take_turn(&self.batches, &self.platform, id, item, policy).await {
+            self.answer_turn(id, turn, route, None).await;
+        }
+    }
+
+    /// Answers a message whose turn in conversation `id` came, under
+    /// `route`: starts, continues or resets the conversation's run, or says
+    /// why not, and posts the status while the run goes and the answer
+    /// after. `reply` is a run the message selected (by replying to a
+    /// message that names it, already checked by the platform): it is
+    /// continued instead of the stored run, and saved as the
+    /// conversation's run before the executor starts.
+    pub async fn answer_turn(
+        &self,
+        id: &str,
+        turn: Turn<P::Message>,
+        route: &P::Route,
+        reply: Option<Conversation>,
+    ) {
+        let Turn {
             guard: _guard,
             msg,
             task,
             mentions_bot,
             ..
-        }) = take_turn(&self.batches, &self.platform, id, item, policy).await
-        else {
-            return;
-        };
+        } = turn;
         let platform = &self.platform;
         let name = P::PLATFORM.store_name();
 
@@ -84,6 +98,7 @@ impl<P: ChatPlatform> Conversations<P> {
         let memory_off = !self.store.is_open();
         let stored = if is_reset_for(&task, mentions_bot)
             || memory_off
+            || reply.is_some()
             || route.conversation() == ConversationMode::Fresh
             || self.locks().is_forgotten(P::PLATFORM, id)
         {
@@ -104,7 +119,7 @@ impl<P: ChatPlatform> Conversations<P> {
             }
         };
         let (task, continuation, reset) =
-            match decide_message(route, &task, mentions_bot, None, stored.as_ref()) {
+            match decide_message(route, &task, mentions_bot, reply.as_ref(), stored.as_ref()) {
                 Decision::Run {
                     task,
                     continuation,
@@ -151,14 +166,34 @@ impl<P: ChatPlatform> Conversations<P> {
             .filter(|stored| continuation.as_ref() == Some(stored))
             .map(|stored| stored.reference);
         let job = job_for(&self.config, route, &task, continuation, P::PLATFORM);
+        // A run a reply selected is the conversation's run from now on, also
+        // when it fails before reporting anything.
+        if let Some(reference) = job.continue_from.clone()
+            && saved.as_deref() != Some(reference.as_str())
+        {
+            let run = Conversation {
+                executor: kind,
+                reference: reference.clone(),
+            };
+            if self.remember(id, run, route).await {
+                saved = Some(reference);
+            } else {
+                notes.not_saved = true;
+            }
+        }
         platform.log_run(&msg, kind, &job);
 
         let project = project_name(&job.project);
         let started = Instant::now();
+        let started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default();
         let status_text = |progress: &Progress, outcome| {
             platform.status(&StatusView {
                 executor: kind,
                 project: &project,
+                started_at,
                 elapsed: started.elapsed(),
                 progress,
                 outcome,
@@ -166,6 +201,7 @@ impl<P: ChatPlatform> Conversations<P> {
         };
         let mut shown = status_text(&Progress::default(), None);
         let status = platform.post_status(&msg, &shown).await;
+        let _typing = platform.typing(&msg);
         let (progress_tx, mut progress_rx) = watch::channel(Progress::default());
         let run = executor.run(&job, &progress_tx);
         tokio::pin!(run);
@@ -207,6 +243,7 @@ impl<P: ChatPlatform> Conversations<P> {
             let text = platform.status(&StatusView {
                 executor: kind,
                 project: &project,
+                started_at,
                 elapsed,
                 progress: &progress,
                 outcome: Some(result.is_ok()),
@@ -235,12 +272,13 @@ impl<P: ChatPlatform> Conversations<P> {
                 let reply = if P::PLATFORM.supports_follow_ups() {
                     // A directive on the last line is stripped and stored,
                     // and the footer says so.
+                    let (channel_id, route_channel_id) = platform.follow_up_channels(&msg, route);
                     let origin = followup::Origin {
                         conversation_id: id.to_string(),
-                        channel_id: 0,
-                        route_channel_id: 0,
+                        channel_id,
+                        route_channel_id,
                         executor: kind,
-                        reference,
+                        reference: reference.clone(),
                         project: route.project().to_path_buf(),
                     };
                     let handled = follow_up_after_answer(
@@ -279,6 +317,7 @@ impl<P: ChatPlatform> Conversations<P> {
                 project: &project,
                 elapsed,
                 progress: &progress,
+                reference: reference.as_deref(),
                 notes,
                 follow_up: part.as_deref(),
             },

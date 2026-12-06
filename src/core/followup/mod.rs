@@ -273,6 +273,7 @@ pub struct Handled {
 /// (one a user's message started or continued, or a follow-up run) and stores
 /// the follow-up. Check-in and event runs never come here. With follow-ups
 /// off, the answer stays as it is.
+#[cfg(test)]
 pub fn after_answer(
     settings: &FollowUpsConfig,
     store: &Store,
