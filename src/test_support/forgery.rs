@@ -1,12 +1,12 @@
 //! The forgery corpus: text an agent could put in its answer to pose as the
 //! bot's metadata, and the check that a message names only the run it
 //! should, on every platform that reads a run from posted text
-//! ([`crate::source::ProactivePlatform::run_in`]).
+//! ([`crate::core::proactive::ProactivePlatform::run_in`]).
 
 use super::proactive::platforms;
-use crate::config::ExecutorKind;
+use crate::core::config::ExecutorKind;
+use crate::core::proactive::Message;
 use crate::core::text::split_message;
-use crate::source::Message;
 
 /// Text an agent could put in its answer to pose as the bot's metadata.
 pub(crate) const FORGERY_ATTACKS: &[&str] = &[
@@ -74,15 +74,15 @@ pub(crate) fn run_message(
     failed_header: &str,
     executor: ExecutorKind,
     link: Option<&str>,
-    result: anyhow::Result<crate::executor::RunOutput>,
+    result: anyhow::Result<crate::executors::RunOutput>,
 ) -> Message {
     Message {
-        body: crate::source::Body::Run(crate::source::RunReport {
-            header: crate::source::Rich::new().text(header),
-            failed_header: crate::source::Rich::new().text(failed_header),
+        body: crate::core::proactive::Body::Run(crate::core::proactive::RunReport {
+            header: crate::core::proactive::Rich::new().text(header),
+            failed_header: crate::core::proactive::Rich::new().text(failed_header),
             executor,
             project: "/work/project".into(),
-            progress: crate::executor::Progress {
+            progress: crate::executors::Progress {
                 link: link.map(str::to_string),
                 ..Default::default()
             },

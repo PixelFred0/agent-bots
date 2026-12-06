@@ -7,12 +7,12 @@ use chrono::{NaiveDateTime, TimeDelta};
 
 use super::{DAY_SECS, fired_prompt};
 #[cfg(test)]
-use crate::config::ChannelRoute;
-use crate::config::Config;
-use crate::conversation::Route;
-use crate::executor::Job;
-use crate::schedule::QuietHours;
-use crate::store::{FollowUp, valid_reference};
+use crate::core::config::ChannelRoute;
+use crate::core::config::Config;
+use crate::core::conversation::Route;
+use crate::core::store::{FollowUp, valid_reference};
+use crate::events::schedule::QuietHours;
+use crate::executors::Job;
 
 /// When a follow-up stands, by local wall-clock time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

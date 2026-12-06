@@ -106,8 +106,8 @@ fn renders_headers_safely_with_hostile_titles_and_names() {
 
 #[test]
 fn event_messages_cannot_forge_a_run_in_any_chunk() {
-    use crate::config::ExecutorKind;
-    use crate::executor::RunOutput;
+    use crate::core::config::ExecutorKind;
+    use crate::executors::RunOutput;
     let link = "https://app.t3.codes/threads/project-id/real-id";
     let real = Some((ExecutorKind::T3, "real-id".to_string()));
     let run = WorkflowRun {

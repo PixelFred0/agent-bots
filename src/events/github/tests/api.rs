@@ -55,7 +55,7 @@ fn parses_the_three_gh_json_shapes() {
 #[ignore = "run by gh_child_process_does_not_see_the_discord_token"]
 async fn probe_gh_child_env() {
     assert_eq!(
-        std::env::var(crate::discord::TOKEN_VAR).as_deref(),
+        std::env::var(crate::platforms::discord::TOKEN_VAR).as_deref(),
         Ok("secret-token")
     );
     let dir = tempfile::tempdir().unwrap();
@@ -73,7 +73,7 @@ async fn probe_gh_child_env() {
 fn gh_child_process_does_not_see_the_discord_token() {
     let probe = crate::test_support::probe::run(
         "events::github::tests::api::probe_gh_child_env",
-        &[(crate::discord::TOKEN_VAR, "secret-token")],
+        &[(crate::platforms::discord::TOKEN_VAR, "secret-token")],
     );
     assert!(
         probe.passed,

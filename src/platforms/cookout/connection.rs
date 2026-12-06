@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::api::{Client, Error, InboxItem, RefusalBody, refusal};
-use crate::http;
+use crate::core::http;
 
 /// The most one event may hold in memory (its unfinished line plus the data
 /// lines read so far) before the stream counts as broken.

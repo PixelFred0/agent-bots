@@ -19,9 +19,9 @@ use tokio::process::Command;
 pub use claude::ClaudeExecutor;
 pub use t3::T3Executor;
 
-use crate::config::{Config, ExecutorKind};
+use crate::core::config::{Config, ExecutorKind};
 
-// Old path for what moved into core/secrets.rs, so `crate::executor::without_secrets`
+// Old path for what moved into core/secrets.rs, so `crate::executors::without_secrets`
 // still resolves. The last slice of stage 2 removes it.
 use crate::core::secrets::SecretEnv;
 pub use crate::core::secrets::without_secrets;

@@ -7,8 +7,8 @@ use std::time::Duration;
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 
-use crate::config::Config;
-use crate::poll::{self, StoredKey};
+use crate::core::config::Config;
+use crate::core::poll::{self, StoredKey};
 
 use super::api::{IssueId, PosthogClient, PosthogIssue};
 use super::client_for;
@@ -117,10 +117,10 @@ pub(super) fn open_read_only(path: &std::path::Path) -> Result<rusqlite::Connect
             }
             _ => format!("cannot read the state store: {}", sqlite_reason(&err)),
         })?;
-    if version != crate::store::SCHEMA_VERSION {
+    if version != crate::core::store::SCHEMA_VERSION {
         return Err(format!(
             "the state file has schema {version} while this build reads {}",
-            crate::store::SCHEMA_VERSION
+            crate::core::store::SCHEMA_VERSION
         ));
     }
     Ok(connection)

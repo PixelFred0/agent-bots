@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use anyhow::Context;
 use chrono::{TimeDelta, Utc};
 
-use crate::config::Config;
+use crate::core::config::Config;
 
 pub use api::*;
 pub use config::*;
@@ -27,7 +27,7 @@ pub use handler::*;
 pub const SECRET_ENV: crate::core::secrets::SecretEnv = crate::core::secrets::SecretEnv::NONE;
 
 /// The source that polls every `[[github.watch]]` entry; core runs it
-/// ([`crate::poll::WatchLoop`]).
+/// ([`crate::core::poll::WatchLoop`]).
 pub struct GithubSource {
     gh: Box<dyn GhClient>,
     watches: Vec<GithubWatch>,

@@ -4,10 +4,10 @@
 use std::path::Path;
 
 use super::{Platform, TurnItem};
-use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
-use crate::executor::Job;
-use crate::followup;
-use crate::store::{Conversation, valid_reference};
+use crate::core::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
+use crate::core::followup;
+use crate::core::store::{Conversation, valid_reference};
+use crate::executors::Job;
 
 /// What the shared code needs to know about a configured channel.
 pub trait Route {
@@ -192,7 +192,7 @@ pub fn is_reset_for(task: &str, mentions_bot: bool) -> bool {
 
 /// Whether a message is the `unregister` command: only with a mention.
 pub fn is_unregister_for(task: &str, mentions_bot: bool) -> bool {
-    mentions_bot && crate::register::is_unregister(task)
+    mentions_bot && crate::platforms::discord::register::is_unregister(task)
 }
 
 #[derive(Debug, PartialEq, Eq)]

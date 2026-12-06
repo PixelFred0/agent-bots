@@ -2,12 +2,12 @@
 
 use std::time::Duration;
 
-use crate::conversation::clock;
-use crate::executor::Progress;
+use crate::core::conversation::clock;
+use crate::executors::Progress;
 
 /// The answer's last line: executor, project, time, and the T3 link.
 pub(crate) fn render_footer(
-    kind: crate::config::ExecutorKind,
+    kind: crate::core::config::ExecutorKind,
     project: &str,
     elapsed: Duration,
     progress: &Progress,

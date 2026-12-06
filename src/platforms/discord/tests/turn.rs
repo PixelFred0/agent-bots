@@ -7,10 +7,10 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
-use crate::conversation::{self, Platform};
+use crate::core::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
+use crate::core::conversation::{self, Platform};
+use crate::core::store::Store;
 use crate::platforms::discord::model::*;
-use crate::store::Store;
 use crate::test_support::fake_board::{FakeBoard, Reply, Seen};
 
 const CHANNEL: u64 = 10;

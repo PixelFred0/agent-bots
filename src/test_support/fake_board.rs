@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::cookout::api::Client;
+use crate::platforms::cookout::api::Client;
 
 /// The agent key every fake-board client uses.
 pub const KEY: &str = "ak_test_secret_123";

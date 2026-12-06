@@ -13,10 +13,10 @@ use super::{
     FooterView, Platform, Route, StatusNotes, StatusView, Turn, TurnItem, TurnPolicy,
     cannot_read_notice, decide_message, is_reset_for, job_for, project_name, take_turn,
 };
-use crate::config::{Config, ConversationMode};
-use crate::executor::{Executors, Progress};
-use crate::followup::{self, FollowUpsConfig};
-use crate::store::{Conversation, Store, valid_reference};
+use crate::core::config::{Config, ConversationMode};
+use crate::core::followup::{self, FollowUpsConfig};
+use crate::core::store::{Conversation, Store, valid_reference};
+use crate::executors::{Executors, Progress};
 
 /// The conversations on one chat platform: what every platform's answer
 /// flow shares, and the platform.

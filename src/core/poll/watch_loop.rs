@@ -15,12 +15,12 @@ use super::{
     EventHandler, EventJob, EventSource, PollHealth, Poster, Recheck, StoredKey, WatchSettings,
     WatchState, WatchStore, act_on_events_at, report_poll_failure,
 };
-use crate::executor::{Executor, Job};
-use crate::source::{
+use crate::core::proactive::{
     Outcome, Presence, ProactiveRunner, Rich, Source, Target, TargetRecheck, TargetRoute,
     run_proactive_job,
 };
-use crate::store::Store;
+use crate::core::store::Store;
+use crate::executors::{Executor, Job};
 
 /// Runs every watch of one event source, each in its own task.
 pub struct WatchLoop<S> {

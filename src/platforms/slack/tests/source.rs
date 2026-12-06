@@ -5,16 +5,16 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use super::*;
-use crate::config::{ConversationMode, ExecutorKind};
-use crate::conversation::{MEMORY_OFF_NOTE, Platform};
-use crate::executor::{Executor, Job, ProgressSender, RunOutput};
+use crate::core::config::{ConversationMode, ExecutorKind};
+use crate::core::conversation::{MEMORY_OFF_NOTE, Platform};
+use crate::core::proactive::ProactivePosting;
+use crate::core::store::Conversation;
+use crate::executors::{Executor, Job, ProgressSender, RunOutput};
 use crate::platforms::slack::api::tests::*;
 use crate::platforms::slack::connection::MentionHandler;
 use crate::platforms::slack::handler::tests::*;
 use crate::platforms::slack::handler::{Mention, admitted};
 use crate::platforms::slack::render::tests::*;
-use crate::source::ProactivePosting;
-use crate::store::Conversation;
 
 #[test]
 fn tokens_come_from_both_variables_and_errors_name_only_the_variables() {
@@ -98,11 +98,11 @@ fn proactive(
     executor: Arc<dyn Executor>,
     api: Arc<dyn SlackApi>,
     store: Arc<Store>,
-) -> Arc<crate::source::ProactiveRunner> {
+) -> Arc<crate::core::proactive::ProactiveRunner> {
     let executors: Executors = HashMap::from([(ExecutorKind::T3, executor)]);
     Arc::new(
         crate::test_support::proactive::runner(config, Arc::new(executors))
-            .with_platform(crate::slack::SlackPosts::new(Some(api)))
+            .with_platform(crate::platforms::slack::SlackPosts::new(Some(api)))
             .with_store(store),
     )
 }
@@ -144,7 +144,9 @@ async fn a_slack_schedule_posts_once_and_a_mention_in_its_thread_continues_it() 
     let before = api.posts.lock().unwrap().len();
 
     let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
-    crate::schedule::run_once(runner, "check").await.unwrap();
+    crate::events::schedule::run_once(runner, "check")
+        .await
+        .unwrap();
 
     let posts = api.posts.lock().unwrap().clone();
     assert_eq!(posts.len(), before + 1, "{posts:?}");
@@ -199,8 +201,8 @@ async fn two_schedules_into_one_slack_channel_at_once_get_two_threads() {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let runner = proactive(config, executor.clone(), api.clone(), store.clone());
     let (a, b) = tokio::join!(
-        crate::schedule::run_once(runner.clone(), "one"),
-        crate::schedule::run_once(runner.clone(), "two")
+        crate::events::schedule::run_once(runner.clone(), "one"),
+        crate::events::schedule::run_once(runner.clone(), "two")
     );
     a.unwrap();
     b.unwrap();
@@ -228,7 +230,7 @@ async fn two_schedules_into_one_slack_channel_at_once_get_two_threads() {
 
 #[tokio::test]
 async fn a_slack_thread_follow_up_that_cannot_be_posted_is_logged_once_and_cleared() {
-    use crate::followup::{self, Fired, Firing};
+    use crate::core::followup::{self, Fired, Firing};
     let thread = "1700000001.000001";
     let key = format!("{CHANNEL}:{thread}");
     let config = Arc::new(bot_config(ConversationMode::Continue));
@@ -344,8 +346,8 @@ async fn a_reply_while_a_split_proactive_post_is_still_posting_continues_its_run
     );
     // A notice Slack posts in two parts.
     let text = format!("{}\npart 2", "x".repeat(MESSAGE_LIMIT - 1));
-    let message = crate::source::Message {
-        body: crate::source::Body::Notice(crate::source::Rich::new().text(text)),
+    let message = crate::core::proactive::Message {
+        body: crate::core::proactive::Body::Notice(crate::core::proactive::Rich::new().text(text)),
         run: Some((
             Conversation {
                 executor: ExecutorKind::T3,
@@ -357,7 +359,7 @@ async fn a_reply_while_a_split_proactive_post_is_still_posting_continues_its_run
     let posting = tokio::spawn({
         let runner = runner.clone();
         async move {
-            let destination = crate::config::Destination::Slack(CHANNEL.into());
+            let destination = crate::core::config::Destination::Slack(CHANNEL.into());
             runner.post(&destination, "test", &message).await;
         }
     });
@@ -394,7 +396,7 @@ async fn a_reply_while_a_split_proactive_post_is_still_posting_continues_its_run
 
 #[tokio::test]
 async fn proactive_slack_posts_escape_hostile_text_split_and_are_paced() {
-    use crate::source::{Message, Rich, run_proactive_job};
+    use crate::core::proactive::{Message, Rich, run_proactive_job};
     let api = FakeApi::new(SOCKET_URL);
     let clock = Arc::new(FakeClock::default());
     *api.clock.lock().unwrap() = Some(clock.clone());
@@ -421,12 +423,12 @@ async fn proactive_slack_posts_escape_hostile_text_split_and_are_paced() {
         .text(format!("📝 New issue #1 in owner/name: {HOSTILE}"))
         .text(" · ")
         .link("https://github.com/owner/name/issues/1");
-    let crate::source::Outcome::Report(message) =
+    let crate::core::proactive::Outcome::Report(message) =
         run_proactive_job(&job, ExecutorKind::T3, executor.as_ref(), &header, &header).await
     else {
         panic!("expected a report");
     };
-    let destination = crate::config::Destination::Slack(CHANNEL.into());
+    let destination = crate::core::config::Destination::Slack(CHANNEL.into());
     runner.post(&destination, "test", &message).await;
     // A notice (skipped events, a failing poll) is escaped the same way.
     let notice = Message::notice(&Rich::new().text(HOSTILE));
@@ -465,7 +467,7 @@ async fn proactive_slack_posts_escape_hostile_text_split_and_are_paced() {
 
 #[tokio::test]
 async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
-    use crate::followup::{self, Fired, Firing};
+    use crate::core::followup::{self, Fired, Firing};
     use std::sync::atomic::AtomicI64;
 
     let thread = "1700000001.000001";
@@ -578,7 +580,7 @@ async fn follow_ups_work_in_a_slack_thread_from_directive_to_fired_post() {
 
 #[tokio::test]
 async fn a_slack_follow_up_is_dropped_when_its_key_or_run_does_not_match_and_new_clears_it() {
-    use crate::followup::{self, Fired};
+    use crate::core::followup::{self, Fired};
     let config = Arc::new(bot_config(ConversationMode::Continue));
     let executor = Answers::new(&["Started.\nFOLLOW_UP_IN: 1h | look"]);
     let executors: Executors =
@@ -663,7 +665,9 @@ async fn a_store_that_cannot_be_opened_keeps_check_ins_and_comes_back_without_a_
 
     // The scheduled check-in still runs and posts.
     let runner = proactive(config.clone(), executor.clone(), api.clone(), store.clone());
-    crate::schedule::run_once(runner, "check").await.unwrap();
+    crate::events::schedule::run_once(runner, "check")
+        .await
+        .unwrap();
     let posts = texts(&api);
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert!(posts[0].starts_with("🔔 Check-in *check*"), "{posts:?}");

@@ -5,10 +5,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::config::ExecutorKind;
+use crate::core::config::ExecutorKind;
+use crate::core::store::Conversation;
 use crate::core::untrusted;
-use crate::executor::{Progress, RunOutput};
-use crate::store::Conversation;
+use crate::executors::{Progress, RunOutput};
 
 /// One piece of bot-written text. `Text`, `Bold` and `Code` may hold outside
 /// text (already cut and cleaned by the caller); a link holds a URL the

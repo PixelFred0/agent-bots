@@ -4,8 +4,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::ExecutorKind;
-use crate::executor::Executor;
+use crate::core::config::ExecutorKind;
+use crate::executors::Executor;
 use crate::platforms::cookout::api::MAX_TEXT_CHARS;
 use crate::platforms::cookout::handler::tests::*;
 use crate::test_support::fake_board::{FakeBoard, KEY, Reply};
@@ -214,7 +214,7 @@ async fn a_schedule_opens_a_thread_as_the_agent_and_a_mention_there_continues_it
         },
     )
     .await;
-    crate::schedule::run_once(f.proactive(), "morning")
+    crate::events::schedule::run_once(f.proactive(), "morning")
         .await
         .unwrap();
 
@@ -262,7 +262,7 @@ async fn a_continued_report_mentions_nobody_the_answer_quotes() {
         },
     )
     .await;
-    crate::schedule::run_once(f.proactive(), "morning")
+    crate::events::schedule::run_once(f.proactive(), "morning")
         .await
         .unwrap();
     f.mention(item(
@@ -292,7 +292,7 @@ async fn a_one_shot_schedule_with_another_agents_key_runs_and_posts_nothing() {
     .await;
     let err = format!(
         "{:#}",
-        crate::schedule::run_once(f.proactive(), "morning")
+        crate::events::schedule::run_once(f.proactive(), "morning")
             .await
             .unwrap_err()
     );
@@ -316,7 +316,7 @@ async fn a_long_report_opens_the_thread_and_continues_in_replies() {
         },
     )
     .await;
-    crate::schedule::run_once(f.proactive(), "morning")
+    crate::events::schedule::run_once(f.proactive(), "morning")
         .await
         .unwrap();
     let posts = f.posts();
@@ -344,12 +344,13 @@ async fn a_refused_post_is_logged_once_and_not_sent_again() {
     )
     .await;
     let runner = f.proactive();
-    let destination = crate::config::Destination::Cookout {
+    let destination = crate::core::config::Destination::Cookout {
         agent: AGENT.into(),
         channel: "ops".into(),
     };
-    let message =
-        crate::source::Message::notice(&crate::source::Rich::new().text("a\n".repeat(30_000)));
+    let message = crate::core::proactive::Message::notice(
+        &crate::core::proactive::Rich::new().text("a\n".repeat(30_000)),
+    );
     assert_eq!(crate::test_support::proactive::cookout(&message).len(), 2);
     // The daemon's path: the failure is logged, nothing is retried, and
     // no reply is attempted without a thread.

@@ -33,7 +33,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, bail};
 
-use crate::config::Config;
+use crate::core::config::Config;
 use crate::core::secrets::SecretEnv;
 
 pub use api::*;
@@ -65,7 +65,7 @@ pub fn token_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result
 }
 
 /// The source that polls every `[[posthog.watch]]` entry; core runs it
-/// ([`crate::poll::WatchLoop`]).
+/// ([`crate::core::poll::WatchLoop`]).
 pub struct PosthogSource {
     client: PosthogClient,
     watches: Vec<PosthogWatch>,

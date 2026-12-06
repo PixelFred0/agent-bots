@@ -10,7 +10,7 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use crate::core::http::{HttpResponse, Redirects, Request, ReqwestTransport, Settings, Transport};
-use crate::poll::{POSTHOG_KEY_PREFIX, StoredKey};
+use crate::core::poll::{POSTHOG_KEY_PREFIX, StoredKey};
 
 use super::config::PosthogWatch;
 

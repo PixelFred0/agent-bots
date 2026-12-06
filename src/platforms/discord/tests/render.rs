@@ -1,14 +1,14 @@
 use std::time::Duration;
 
 use super::*;
-use crate::config::{ConversationMode, ExecutorKind};
+use crate::core::config::{ConversationMode, ExecutorKind};
+use crate::core::store::Conversation;
 use crate::core::text::{split_message, split_with_footer};
 use crate::core::untrusted::{BOT_LINK_MARKER, defuse_bot_markers};
-use crate::executor::Progress;
+use crate::executors::Progress;
 use crate::platforms::discord::api::*;
 use crate::platforms::discord::proactive::{failed_message, fired_message, render};
 use crate::platforms::discord::routing::*;
-use crate::store::Conversation;
 use crate::test_support::forgery::{FORGERY_ATTACKS, hostile_answers};
 
 /// The rule: the whole message names `expected`, and no chunk of it at any
@@ -32,7 +32,7 @@ fn checkin_message(
     project: &str,
     executor: ExecutorKind,
     link: Option<&str>,
-    result: anyhow::Result<crate::executor::RunOutput>,
+    result: anyhow::Result<crate::executors::RunOutput>,
 ) -> String {
     render(&crate::test_support::forgery::run_message(
         &format!("🔔 Check-in **{name}** in `{project}`"),
@@ -151,7 +151,7 @@ fn long_latest_words_are_cut() {
 
 #[test]
 fn adversarial_output_cannot_forge_a_run_in_any_chunk() {
-    use crate::executor::RunOutput;
+    use crate::executors::RunOutput;
     let real = Some((ExecutorKind::T3, "real-id".to_string()));
     let link = "https://app.t3.codes/threads/project-id/real-id";
     let attacks = FORGERY_ATTACKS;

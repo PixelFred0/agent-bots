@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::Tokens;
 use super::handler::valid_ts;
-use crate::http;
+use crate::core::http;
 
 /// Every Web API call goes here and nowhere else.
 const API_BASE: &str = "https://slack.com/api/";

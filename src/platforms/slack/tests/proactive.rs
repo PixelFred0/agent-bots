@@ -1,11 +1,11 @@
 //! Posted bytes of a proactive message and a fired follow-up on Slack.
 
 use super::*;
-use crate::source::Message;
+use crate::core::proactive::Message;
 use crate::test_support::pins::{self, *};
 use crate::test_support::proactive::slack_fired;
 
-fn run_message(result: anyhow::Result<crate::executor::RunOutput>) -> Vec<String> {
+fn run_message(result: anyhow::Result<crate::executors::RunOutput>) -> Vec<String> {
     render(&pins::run_message(result))
 }
 
@@ -48,7 +48,7 @@ fn a_fired_follow_up_and_its_failure_post_these_bytes() {
 
 #[test]
 fn rich_text_renders_the_same_on_discord_and_escaped_on_slack() {
-    let text = crate::source::Rich::new()
+    let text = crate::core::proactive::Rich::new()
         .text("🔔 <!channel> & ")
         .bold("name")
         .text(" in ")

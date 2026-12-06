@@ -27,7 +27,7 @@ use std::sync::Arc;
 use anyhow::{Context, bail};
 use chrono::{TimeDelta, Utc};
 
-use crate::config::Config;
+use crate::core::config::Config;
 use crate::core::secrets::SecretEnv;
 
 pub use api::*;
@@ -57,7 +57,7 @@ pub fn token_from_env(lookup: impl Fn(&str) -> Option<String>) -> anyhow::Result
 }
 
 /// The source that polls every `[[sentry.watch]]` entry; core runs it
-/// ([`crate::poll::WatchLoop`]).
+/// ([`crate::core::poll::WatchLoop`]).
 pub struct SentrySource {
     client: SentryClient,
     watches: Vec<SentryWatch>,

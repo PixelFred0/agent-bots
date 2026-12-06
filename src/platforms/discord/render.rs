@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
-use crate::config::ExecutorKind;
+use crate::core::config::ExecutorKind;
 #[cfg(test)]
-use crate::conversation::{self, Platform};
-use crate::conversation::{clock, one_line};
-use crate::executor::Progress;
+use crate::core::conversation::{self, Platform};
+use crate::core::conversation::{clock, one_line};
+use crate::executors::Progress;
 
 pub(super) fn reference_in_link(text: &str) -> Option<String> {
     let after = text.split("app.t3.codes/threads/").nth(1)?;

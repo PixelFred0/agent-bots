@@ -6,17 +6,17 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::config::{Config, ConversationMode, ExecutorKind};
-use crate::conversation::{
+use crate::core::config::{Config, ConversationMode, ExecutorKind};
+use crate::core::conversation::{
     Batches, ConversationLocks, FORGOTTEN_NOT_SAVED, NEW_CONVERSATION_NOTE, NOT_SAVED_NOTE,
     QUEUED_NOTE, is_reset_for,
 };
-use crate::executor::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
+use crate::core::store::{Conversation, Store};
+use crate::executors::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
 use crate::platforms::slack::api::tests::*;
 use crate::platforms::slack::connection::tests::*;
 use crate::platforms::slack::connection::{SocketMessage, ack, parse_socket_message};
 use crate::platforms::slack::render::tests::*;
-use crate::store::{Conversation, Store};
 
 pub(in crate::platforms::slack) const BOT: &str = "U0EXAMPLEBOT";
 pub(in crate::platforms::slack) const USER: &str = "U0EXAMPLE01";

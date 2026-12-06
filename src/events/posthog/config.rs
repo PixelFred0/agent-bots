@@ -7,9 +7,9 @@ use reqwest::Url;
 use serde::Deserialize;
 
 use super::api::PosthogIssue;
-use crate::config::{Config, Destination, ReadOnlyReason};
 use crate::core::config::locate::Locator;
-use crate::poll;
+use crate::core::config::{Config, Destination, ReadOnlyReason};
+use crate::core::poll;
 
 /// Default polling interval in seconds.
 pub const DEFAULT_POLL_SECS: u64 = 300;
@@ -100,11 +100,12 @@ pub struct PosthogWatch {
 impl PosthogWatch {
     /// Where the watch posts; the config load checked the fields.
     pub fn destination(&self) -> Destination {
-        crate::config::destination("", self.destination_fields()).expect("checked at config load")
+        crate::core::config::destination("", self.destination_fields())
+            .expect("checked at config load")
     }
 
-    pub fn destination_fields(&self) -> crate::config::DestinationFields<'_> {
-        crate::config::DestinationFields {
+    pub fn destination_fields(&self) -> crate::core::config::DestinationFields<'_> {
+        crate::core::config::DestinationFields {
             channel_id: self.channel_id,
             slack_channel_id: self.slack_channel_id.as_deref(),
             cookout_agent: self.cookout_agent.as_deref(),
@@ -171,12 +172,12 @@ const READ_ONLY: ReadOnlyReason = ReadOnlyReason {
 
 impl Config {
     /// The `[[posthog.watch]]` entries; none without `[posthog]`.
-    pub fn posthog_watches(&self) -> &[crate::posthog::PosthogWatch] {
+    pub fn posthog_watches(&self) -> &[crate::events::posthog::PosthogWatch] {
         self.posthog.as_ref().map_or(&[], |p| p.watch.as_slice())
     }
 
     pub(crate) fn validate_posthog(&self, at: &Locator) -> anyhow::Result<()> {
-        use crate::posthog;
+        use crate::events::posthog;
         let Some(config) = &self.posthog else {
             return Ok(());
         };

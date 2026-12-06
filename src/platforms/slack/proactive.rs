@@ -12,14 +12,14 @@ use super::render::{
     MESSAGE_LIMIT, answer_messages, escape, message_body, render_footer, split_escaped,
 };
 use super::{SlackApi, valid_ts};
-use crate::config::{Config, Destination, ExecutorKind};
-use crate::conversation::{Escaped, Platform};
-use crate::executor::Progress;
-use crate::followup::FollowUpMessage;
-use crate::source::{
+use crate::core::config::{Config, Destination, ExecutorKind};
+use crate::core::conversation::{Escaped, Platform};
+use crate::core::followup::FollowUpMessage;
+use crate::core::proactive::{
     Body, Message, NO_ANSWER, Part, PostContext, ProactivePlatform, Rich, RunReport, TargetRoute,
 };
-use crate::store::FollowUp;
+use crate::core::store::FollowUp;
+use crate::executors::Progress;
 
 impl Platform {
     pub const SLACK: Platform = Platform::new("slack", "Slack", true);
@@ -155,7 +155,8 @@ fn follow_up_place(follow_up: &FollowUp) -> Option<(&str, Option<&str>)> {
         Some((channel, thread)) => (channel, Some(thread)),
         None => (key, None),
     };
-    let valid = crate::config::valid_slack_id(channel, "CG") && thread_ts.is_none_or(valid_ts);
+    let valid =
+        crate::core::config::valid_slack_id(channel, "CG") && thread_ts.is_none_or(valid_ts);
     valid.then_some((channel, thread_ts))
 }
 

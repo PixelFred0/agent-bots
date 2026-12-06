@@ -5,11 +5,11 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::{Config, ExecutorKind};
-use crate::conversation::{Batches, ConversationLocks};
-use crate::executor::{Executor, Executors, Job, ProgressSender, RunOutput};
+use crate::core::config::{Config, ExecutorKind};
+use crate::core::conversation::{Batches, ConversationLocks};
+use crate::core::store::Store;
+use crate::executors::{Executor, Executors, Job, ProgressSender, RunOutput};
 use crate::platforms::cookout::board::Board;
-use crate::store::Store;
 use crate::test_support::fake_board::{FakeBoard, Reply, Seen, refused};
 
 pub(in crate::platforms::cookout) const AGENT: &str = "owner/shop";
@@ -292,13 +292,17 @@ impl Fixture {
 impl Fixture {
     /// The proactive runner as the daemon builds it: the agent's client
     /// shared through a [`Board`], the same store.
-    pub(in crate::platforms::cookout) fn proactive(&self) -> Arc<crate::source::ProactiveRunner> {
+    pub(in crate::platforms::cookout) fn proactive(
+        &self,
+    ) -> Arc<crate::core::proactive::ProactiveRunner> {
         let executors: Executors =
             HashMap::from([(ExecutorKind::T3, self.executor.clone() as Arc<dyn Executor>)]);
         let board = Board::from_clients(vec![(AGENT.into(), self.board.client())]);
         Arc::new(
             crate::test_support::proactive::runner(self.bot.config.clone(), Arc::new(executors))
-                .with_platform(crate::cookout::CookoutPosts::new(Some(Arc::new(board))))
+                .with_platform(crate::platforms::cookout::CookoutPosts::new(Some(
+                    Arc::new(board),
+                )))
                 .with_store(self.store.clone())
                 .with_locks(self.bot.locks().clone()),
         )

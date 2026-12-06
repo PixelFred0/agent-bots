@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::poll::WatchStore;
+use crate::core::poll::WatchStore;
 use crate::test_support::poll::RecordingPoster;
 
 /// `gh issue list` JSON for issues `(number, created at)`.
@@ -112,7 +112,7 @@ async fn a_watch_posts_to_a_cookout_channel_as_its_agent_and_mentions_nobody() {
         "{text}"
     );
     assert!(
-        crate::cookout::text::board_mentions(text).is_empty(),
+        crate::platforms::cookout::text::board_mentions(text).is_empty(),
         "{text}"
     );
     // The untrusted-data block and the run budget are the same as for

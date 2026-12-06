@@ -1,17 +1,17 @@
 //! Posted bytes of a proactive message and a fired follow-up on Discord.
 
 use super::*;
-use crate::source::Message;
+use crate::core::proactive::Message;
 use crate::test_support::pins::{self, *};
 use anyhow::anyhow;
 
+use crate::core::followup::clean_note;
 use crate::core::text::split_message;
-use crate::discord::continuation_in;
-use crate::executor::RunOutput;
-use crate::followup::clean_note;
+use crate::executors::RunOutput;
+use crate::platforms::discord::continuation_in;
 use crate::test_support::proactive::discord_fired;
 
-fn run_message(result: anyhow::Result<crate::executor::RunOutput>) -> String {
+fn run_message(result: anyhow::Result<crate::executors::RunOutput>) -> String {
     render(&pins::run_message(result))
 }
 
@@ -143,7 +143,7 @@ fn a_long_fired_answer_continues_from_its_first_and_last_chunk() {
 fn an_answer_with_the_follow_up_footer_part_still_continues_by_reply() {
     // What `followup::after_answer` makes of
     // "Started.\nFOLLOW_UP_IN: 2h | check the deploy".
-    let result = crate::followup::Handled {
+    let result = crate::core::followup::Handled {
         body: "Started.".into(),
         part: Some("⏰ follow-up in 2h: check the deploy".into()),
     };

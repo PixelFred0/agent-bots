@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
-use crate::store::{Conversation, Store};
+use crate::core::config::{ChannelRoute, Config, ConversationMode, ExecutorKind};
+use crate::core::store::{Conversation, Store};
 
 #[test]
 fn reset_markers_are_bounded_and_dropped_when_the_store_is_right_again() {

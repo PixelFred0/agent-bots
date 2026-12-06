@@ -9,17 +9,6 @@ mod platforms;
 #[cfg(test)]
 mod test_support;
 
-// Old paths for modules that moved into core/, events/, executors/ and
-// platforms/, so `crate::store::...`, `crate::discord::...` and the like still
-// resolve.
-// The last slice of stage 2 removes these.
-use crate::core::proactive as source;
-use crate::core::{config, conversation, followup, http, poll, store};
-use crate::events::{github, posthog, schedule, sentry};
-use crate::executors as executor;
-use crate::platforms::discord::{self, register};
-use crate::platforms::{cookout, slack};
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,15 +16,15 @@ use std::time::Duration;
 use anyhow::Context;
 use tokio::task::JoinSet;
 
-use crate::config::Config;
-use crate::cookout::CookoutSource;
-use crate::discord::DiscordSource;
-use crate::github::GithubSource;
-use crate::posthog::PosthogSource;
-use crate::schedule::ScheduleSource;
-use crate::sentry::SentrySource;
-use crate::slack::SlackSource;
-use crate::source::{ProactiveRunner, Source};
+use crate::core::config::Config;
+use crate::core::proactive::{ProactiveRunner, Source};
+use crate::events::github::GithubSource;
+use crate::events::posthog::PosthogSource;
+use crate::events::schedule::ScheduleSource;
+use crate::events::sentry::SentrySource;
+use crate::platforms::cookout::CookoutSource;
+use crate::platforms::discord::DiscordSource;
+use crate::platforms::slack::SlackSource;
 
 const USAGE: &str =
     "usage: agent-bots [CONFIG] [--run-schedule NAME | --poll-github-once | --poll-sentry-once |
@@ -111,23 +100,23 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::PollGithubOnce { config } => {
             let config = Config::load(&config)?;
-            return github::poll_once(&config).await;
+            return events::github::poll_once(&config).await;
         }
         Command::PollSentryOnce { config } => {
             let config = Config::load(&config)?;
             if config.sentry.watch.is_empty() {
-                return sentry::poll_once(&config, String::new()).await;
+                return events::sentry::poll_once(&config, String::new()).await;
             }
-            let token = sentry::token_from_env(|var| std::env::var(var).ok())?;
-            return sentry::poll_once(&config, token).await;
+            let token = events::sentry::token_from_env(|var| std::env::var(var).ok())?;
+            return events::sentry::poll_once(&config, token).await;
         }
         Command::PollPosthogOnce { config } => {
             let config = Config::load(&config)?;
             if config.posthog_watches().is_empty() {
-                return posthog::poll_once(&config, String::new()).await;
+                return events::posthog::poll_once(&config, String::new()).await;
             }
-            let token = posthog::token_from_env(|var| std::env::var(var).ok())?;
-            return posthog::poll_once(&config, token).await;
+            let token = events::posthog::token_from_env(|var| std::env::var(var).ok())?;
+            return events::posthog::poll_once(&config, token).await;
         }
         Command::Serve { config } => (config, None),
         Command::RunSchedule { config, name } => (config, Some(name)),
@@ -137,41 +126,51 @@ async fn main() -> anyhow::Result<()> {
     let sentry_token = if config.sentry.watch.is_empty() {
         None
     } else {
-        Some(sentry::token_from_env(|var| std::env::var(var).ok())?)
+        Some(events::sentry::token_from_env(|var| {
+            std::env::var(var).ok()
+        })?)
     };
     let posthog_token = if config.posthog_watches().is_empty() {
         None
     } else {
-        Some(posthog::token_from_env(|var| std::env::var(var).ok())?)
+        Some(events::posthog::token_from_env(|var| {
+            std::env::var(var).ok()
+        })?)
     };
     let slack_tokens = if config.slack.is_some() {
-        Some(slack::tokens_from_env(|var| std::env::var(var).ok())?)
+        Some(platforms::slack::tokens_from_env(|var| {
+            std::env::var(var).ok()
+        })?)
     } else {
         None
     };
     let cookout_keys = config
         .cookout
         .as_ref()
-        .map(|cookout| cookout::keys_from_env(cookout, |var| std::env::var(var).ok()))
+        .map(|cookout| platforms::cookout::keys_from_env(cookout, |var| std::env::var(var).ok()))
         .transpose()?;
     // Without a [discord] table the bot runs only its other sources.
     let token = if config.discord_configured {
-        Some(discord::token_from_env(|var| std::env::var(var).ok())?)
+        Some(platforms::discord::token_from_env(|var| {
+            std::env::var(var).ok()
+        })?)
     } else {
         None
     };
-    let executors = Arc::new(executor::from_config(&config));
+    let executors = Arc::new(executors::from_config(&config));
     // A store that cannot be opened is logged once and does not stop the
     // daemon: check-ins still run, and what needs the store waits for it.
-    let store = Arc::new(store::Store::open_or_unavailable(&config.state_path));
+    let store = Arc::new(core::store::Store::open_or_unavailable(&config.state_path));
     // Shared so a follow-up or a proactive post never runs beside a user's run
     // in its conversation.
-    let locks = Arc::new(conversation::ConversationLocks::default());
-    let slack_api = slack_tokens.map(slack::web_api).transpose()?;
+    let locks = Arc::new(core::conversation::ConversationLocks::default());
+    let slack_api = slack_tokens.map(platforms::slack::web_api).transpose()?;
     // One client per cookout agent, shared by the adapter (which holds each
     // agent's only event stream) and proactive posts.
     let cookout_board = match (&config.cookout, cookout_keys) {
-        (Some(cookout), Some(keys)) => Some(Arc::new(cookout::board::Board::new(cookout, keys)?)),
+        (Some(cookout), Some(keys)) => Some(Arc::new(platforms::cookout::board::Board::new(
+            cookout, keys,
+        )?)),
         _ => None,
     };
     // One client for every proactive post: Discord over REST, Slack over the
@@ -180,19 +179,19 @@ async fn main() -> anyhow::Result<()> {
         // Without [discord] no destination can be a Discord channel (config
         // load refuses one), so the empty token is never sent.
         ProactiveRunner::new(config.clone(), executors.clone())
-            .with_platform(discord::DiscordPosts::new(
+            .with_platform(platforms::discord::DiscordPosts::new(
                 token.as_deref().unwrap_or_default(),
             ))
-            .with_platform(slack::SlackPosts::new(
+            .with_platform(platforms::slack::SlackPosts::new(
                 slack_api.as_ref().map(|(_, paced)| paced.clone()),
             ))
-            .with_platform(cookout::CookoutPosts::new(cookout_board.clone()))
+            .with_platform(platforms::cookout::CookoutPosts::new(cookout_board.clone()))
             .with_store(store.clone())
             .with_locks(locks.clone()),
     );
 
     if let Some(name) = run_schedule {
-        return schedule::run_once(proactive, &name).await;
+        return events::schedule::run_once(proactive, &name).await;
     }
 
     if !store.is_open() {
@@ -208,28 +207,28 @@ async fn main() -> anyhow::Result<()> {
         sources.push(Box::new(ScheduleSource::new(proactive.clone())));
     }
     if !config.github.watch.is_empty() {
-        sources.push(Box::new(poll::WatchLoop::new(
+        sources.push(Box::new(core::poll::WatchLoop::new(
             GithubSource::new(&config),
             proactive.clone(),
             store.clone(),
         )));
     }
     if let Some(sentry_token) = sentry_token {
-        sources.push(Box::new(poll::WatchLoop::new(
+        sources.push(Box::new(core::poll::WatchLoop::new(
             SentrySource::new(&config, sentry_token)?,
             proactive.clone(),
             store.clone(),
         )));
     }
     if let Some(posthog_token) = posthog_token {
-        sources.push(Box::new(poll::WatchLoop::new(
+        sources.push(Box::new(core::poll::WatchLoop::new(
             PosthogSource::new(&config, posthog_token)?,
             proactive.clone(),
             store.clone(),
         )));
     }
     if config.follow_ups.enabled {
-        sources.push(Box::new(followup::FollowUpSource::new(
+        sources.push(Box::new(core::followup::FollowUpSource::new(
             proactive.clone(),
             store.clone(),
             locks.clone(),
@@ -312,9 +311,9 @@ async fn main() -> anyhow::Result<()> {
 
 /// Tries to open a store that could not be opened, every
 /// [`store::REOPEN_EVERY`], until it opens.
-async fn keep_reopening(store: Arc<store::Store>) {
+async fn keep_reopening(store: Arc<core::store::Store>) {
     loop {
-        tokio::time::sleep(store::REOPEN_EVERY).await;
+        tokio::time::sleep(core::store::REOPEN_EVERY).await;
         let store = store.clone();
         if tokio::task::spawn_blocking(move || store.try_reopen())
             .await

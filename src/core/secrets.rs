@@ -149,28 +149,29 @@ mod env_tests {
              project = \"{}\"\nexecutor = \"t3\"\n",
             dir.path().display()
         );
-        let config = crate::config::Config::parse_with_env(&config, &|_| Some("k".into())).unwrap();
+        let config =
+            crate::core::config::Config::parse_with_env(&config, &|_| Some("k".into())).unwrap();
         let cookout = config.cookout.as_ref().unwrap();
         let readers: [(&str, Vec<String>); 6] = [
             (
                 "discord::token_from_env",
-                asked_by(|env| drop(crate::discord::token_from_env(env))),
+                asked_by(|env| drop(crate::platforms::discord::token_from_env(env))),
             ),
             (
                 "slack::tokens_from_env",
-                asked_by(|env| drop(crate::slack::tokens_from_env(env))),
+                asked_by(|env| drop(crate::platforms::slack::tokens_from_env(env))),
             ),
             (
                 "cookout::keys_from_env",
-                asked_by(|env| drop(crate::cookout::keys_from_env(cookout, env))),
+                asked_by(|env| drop(crate::platforms::cookout::keys_from_env(cookout, env))),
             ),
             (
                 "sentry::token_from_env",
-                asked_by(|env| drop(crate::sentry::token_from_env(env))),
+                asked_by(|env| drop(crate::events::sentry::token_from_env(env))),
             ),
             (
                 "posthog::token_from_env",
-                asked_by(|env| drop(crate::posthog::token_from_env(env))),
+                asked_by(|env| drop(crate::events::posthog::token_from_env(env))),
             ),
             (
                 "Config::parse_with_env",
@@ -182,7 +183,7 @@ mod env_tests {
                          project = \"{}\"\nexecutor = \"t3\"\n",
                         dir.path().display()
                     );
-                    drop(crate::config::Config::parse_with_env(&text, env));
+                    drop(crate::core::config::Config::parse_with_env(&text, env));
                 }),
             ),
         ];

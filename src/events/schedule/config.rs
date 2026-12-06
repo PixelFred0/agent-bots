@@ -6,7 +6,7 @@ use anyhow::{Context, anyhow, bail};
 use chrono::{Datelike, Days, NaiveDate, NaiveDateTime, Weekday};
 use serde::Deserialize;
 
-use crate::config::Destination;
+use crate::core::config::Destination;
 
 const MINUTES_PER_DAY: u32 = 24 * 60;
 
@@ -173,9 +173,9 @@ impl TryFrom<RawSchedule> for Schedule {
         if raw.prompt.trim().is_empty() {
             bail!("schedule `{name}` has an empty prompt");
         }
-        let target = crate::config::destination(
+        let target = crate::core::config::destination(
             &format!("schedule `{name}`"),
-            crate::config::DestinationFields {
+            crate::core::config::DestinationFields {
                 channel_id: raw.channel_id,
                 slack_channel_id: raw.slack_channel_id.as_deref(),
                 cookout_agent: raw.cookout_agent.as_deref(),

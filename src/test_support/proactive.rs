@@ -4,14 +4,14 @@
 
 use std::sync::Arc;
 
-use crate::config::Config;
-use crate::cookout::CookoutPosts;
-use crate::discord::DiscordPosts;
-use crate::executor::Executors;
-use crate::followup::{Fired, Firing, FollowUpMessage};
-use crate::slack::SlackPosts;
-use crate::source::{Message, ProactivePosting, ProactiveRunner};
-use crate::store::FollowUp;
+use crate::core::config::Config;
+use crate::core::followup::{Fired, Firing, FollowUpMessage};
+use crate::core::proactive::{Message, ProactivePosting, ProactiveRunner};
+use crate::core::store::FollowUp;
+use crate::executors::Executors;
+use crate::platforms::cookout::CookoutPosts;
+use crate::platforms::discord::DiscordPosts;
+use crate::platforms::slack::SlackPosts;
 
 /// Every platform's proactive side, none of them able to post.
 pub fn platforms() -> Vec<Arc<dyn ProactivePosting>> {
@@ -32,17 +32,17 @@ pub fn runner(config: Arc<Config>, executors: Arc<Executors>) -> ProactiveRunner
 
 /// The message as Discord posts it.
 pub fn discord(message: &Message) -> String {
-    crate::discord::proactive::render(message)
+    crate::platforms::discord::proactive::render(message)
 }
 
 /// The message as Slack posts it.
 pub fn slack(message: &Message) -> Vec<String> {
-    crate::slack::proactive::render(message)
+    crate::platforms::slack::proactive::render(message)
 }
 
 /// The message as cookout posts it.
 pub fn cookout(message: &Message) -> Vec<String> {
-    crate::cookout::proactive::render(message)
+    crate::platforms::cookout::proactive::render(message)
 }
 
 /// Fires a Discord follow-up.
@@ -57,12 +57,12 @@ pub async fn fire_slack(firing: &Firing, row: FollowUp) -> anyhow::Result<Fired>
 
 /// A fired follow-up as Discord posts it.
 pub fn discord_fired(fired: &FollowUpMessage) -> Vec<String> {
-    use crate::source::ProactivePlatform;
+    use crate::core::proactive::ProactivePlatform;
     DiscordPosts::new("unused").render_follow_up(fired)
 }
 
 /// A fired follow-up as Slack posts it.
 pub fn slack_fired(fired: &FollowUpMessage) -> Vec<String> {
-    use crate::source::ProactivePlatform;
+    use crate::core::proactive::ProactivePlatform;
     SlackPosts::new(None).render_follow_up(fired)
 }

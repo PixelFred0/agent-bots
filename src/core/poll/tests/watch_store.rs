@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use super::*;
-use crate::config::Destination;
+use crate::core::config::Destination;
 use crate::core::poll::tests::CountingHandler;
 use crate::core::poll::{act_on_events_at, select_new};
 use crate::test_support::poll::{RecordingPoster, utc};

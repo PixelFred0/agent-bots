@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::config::ExecutorKind;
-use crate::conversation::{clock, one_line};
-use crate::executor::Progress;
+use crate::core::config::ExecutorKind;
+use crate::core::conversation::{clock, one_line};
+use crate::executors::Progress;
 
 /// Answers are split below this many characters. Slack advises keeping
 /// `text` to 4,000 characters and truncates at 40,000.

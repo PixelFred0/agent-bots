@@ -9,7 +9,7 @@ use std::sync::Arc;
 use chrono::{DateTime, TimeDelta, Utc};
 
 use super::{CHARGE_RETENTION, RunBudget, StoredKey};
-use crate::store::Store;
+use crate::core::store::Store;
 
 /// How far back a watch looks: at startup it resumes from its stored cutoff
 /// but never from further back than this, so a long outage is not replayed in

@@ -37,12 +37,12 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::config::{Config, CookoutConfig};
-use crate::conversation::{Batches, ConversationLocks};
+use crate::core::config::{Config, CookoutConfig};
+use crate::core::conversation::{Batches, ConversationLocks};
+use crate::core::proactive::Source;
 use crate::core::secrets::SecretEnv;
-use crate::executor::Executors;
-use crate::source::Source;
-use crate::store::Store;
+use crate::core::store::Store;
+use crate::executors::Executors;
 use api::{Client, Error as ClientError, IdentityKind};
 use board::Board;
 use connection::StreamConfig;

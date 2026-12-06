@@ -13,12 +13,12 @@ use super::api::{Client, InboxItem, MAX_TEXT_CHARS, MessageId};
 use super::board::{self, conversation_key};
 use super::connection::{StopReason, StreamConfig, StreamEvent};
 use super::render::render_footer;
-use crate::config::{CookoutAgent, ExecutorKind};
-use crate::conversation::{
+use crate::core::config::{CookoutAgent, ExecutorKind};
+use crate::core::conversation::{
     self, Admission, ChatPlatform, Conversations, Escaped, FooterView, Platform, StatusView,
     TurnItem, TurnNotes, TurnPolicy,
 };
-use crate::executor::Job;
+use crate::executors::Job;
 
 const PLATFORM: Platform = Platform::COOKOUT;
 
@@ -368,7 +368,7 @@ impl AgentBot {
 /// the only place a mention on the board becomes a [`TurnItem`].
 mod intake {
     use super::*;
-    use crate::conversation::IntakeKey;
+    use crate::core::conversation::IntakeKey;
 
     /// cookout's intake key ([`IntakeKey`]); the private field keeps every
     /// other module from making one.

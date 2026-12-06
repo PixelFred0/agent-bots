@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tokio::process::Command;
 
 use crate::core::untrusted::cap_tail;
-use crate::executor;
+use crate::executors;
 
 use super::config::{validate_branch, validate_repo};
 
@@ -208,7 +208,7 @@ impl GhCli {
 
     pub(super) async fn run_gh(&self, args: &[String]) -> anyhow::Result<String> {
         // Never let the bot's own tokens reach a child process.
-        let child = executor::without_secrets(&mut Command::new(&self.command))
+        let child = executors::without_secrets(&mut Command::new(&self.command))
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

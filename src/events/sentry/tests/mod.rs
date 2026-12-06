@@ -14,15 +14,15 @@ use chrono::{DateTime, Utc};
 use reqwest::Url;
 
 use super::*;
-use crate::config::ChannelRoute;
-use crate::config::{ConversationMode, ExecutorKind};
+use crate::core::config::ChannelRoute;
+use crate::core::config::{ConversationMode, ExecutorKind};
 use crate::core::http::{HttpResponse, Request, Transport};
-use crate::executor::{Executor, Job};
-use crate::executor::{ProgressSender, RunOutput};
+use crate::core::poll::Watcher;
+use crate::core::proactive::{ProactiveRunner, SILENCE_SENTINEL};
+use crate::core::store::Store;
 use crate::executors::claude::config::PermissionMode;
-use crate::poll::Watcher;
-use crate::source::{ProactiveRunner, SILENCE_SENTINEL};
-use crate::store::Store;
+use crate::executors::{Executor, Job};
+use crate::executors::{ProgressSender, RunOutput};
 use crate::test_support::poll::{RecordingPoster, utc};
 
 /// Shape from Sentry's "List an Organization's Issues" example response,

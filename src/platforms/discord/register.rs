@@ -8,10 +8,12 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{AutoRegister, ChannelRoute, ConversationMode, DiscordConfig, ExecutorKind};
+use crate::core::config::{
+    AutoRegister, ChannelRoute, ConversationMode, DiscordConfig, ExecutorKind,
+};
+use crate::core::store::{Registration, Store};
 use crate::core::untrusted::defuse_bot_markers;
-use crate::github::validate_branch;
-use crate::store::{Registration, Store};
+use crate::events::github::validate_branch;
 
 const PLATFORM: &str = "discord";
 

@@ -10,9 +10,9 @@ use anyhow::Context as _;
 use super::board::{Board, conversation_key};
 use super::render::render_footer;
 use super::text;
-use crate::config::Destination;
-use crate::conversation::{Escaped, Platform, project_name};
-use crate::source::{
+use crate::core::config::Destination;
+use crate::core::conversation::{Escaped, Platform, project_name};
+use crate::core::proactive::{
     Body, Message, NO_ANSWER, Part, PostContext, ProactivePlatform, Rich, RunReport, TargetRoute,
 };
 

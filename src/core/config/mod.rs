@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::events::github::{MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
 use crate::executors::claude::config::ClaudeConfig;
 use crate::executors::t3::config::T3Config;
-use crate::github::{MIN_MAX_RUNS_PER_HOUR, MIN_POLL_SECS, validate_repo};
 
 use self::checks::check_state_path;
 pub(crate) use self::checks::{ReadOnlyReason, check_branch};
@@ -68,7 +68,7 @@ pub struct Config {
     pub posthog: Option<PosthogConfig>,
     /// Follow-ups the agent schedules for itself; see `followup.rs`.
     #[serde(default)]
-    pub follow_ups: crate::followup::FollowUpsConfig,
+    pub follow_ups: crate::core::followup::FollowUpsConfig,
     /// Slack over Socket Mode; absent means no Slack connection.
     #[serde(default)]
     pub slack: Option<SlackConfig>,
@@ -276,7 +276,7 @@ impl Config {
                 &at,
                 &here,
                 watch.destination_fields(),
-                &crate::github::READ_ONLY,
+                &crate::events::github::READ_ONLY,
             )?;
         }
 

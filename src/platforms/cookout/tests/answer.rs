@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 use super::tests::*;
-use crate::config::ExecutorKind;
-use crate::executor::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
+use crate::core::config::ExecutorKind;
+use crate::core::store::{Conversation, Store};
+use crate::executors::{Executor, Executors, Job, Progress, ProgressSender, RunOutput};
 use crate::platforms::cookout::api::MAX_TEXT_CHARS;
-use crate::store::{Conversation, Store};
 
 /// The footer of every answer here: the executor, the project's folder
 /// name and the time.

@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
-use crate::config::Destination;
-use crate::poll::Poster;
-use crate::source::Message;
+use crate::core::config::Destination;
+use crate::core::poll::Poster;
+use crate::core::proactive::Message;
 
 pub fn utc(text: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(text)

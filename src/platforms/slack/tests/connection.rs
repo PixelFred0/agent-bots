@@ -5,8 +5,8 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 use super::*;
-use crate::config::ConversationMode;
-use crate::executor::{Executor, Job, ProgressSender, RunOutput};
+use crate::core::config::ConversationMode;
+use crate::executors::{Executor, Job, ProgressSender, RunOutput};
 use crate::platforms::slack::api::tests::*;
 use crate::platforms::slack::handler::tests::*;
 
@@ -159,7 +159,7 @@ struct BlockingHandler {
 
 #[async_trait]
 impl MentionHandler for BlockingHandler {
-    async fn handle(&self, _mention: crate::conversation::TurnItem<SlackIntake>) {
+    async fn handle(&self, _mention: crate::core::conversation::TurnItem<SlackIntake>) {
         self.started.fetch_add(1, Ordering::SeqCst);
         self.release.notified().await;
         self.finished.fetch_add(1, Ordering::SeqCst);

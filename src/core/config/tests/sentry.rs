@@ -33,7 +33,7 @@ fn parses_sentry_watch_with_defaults() {
     assert_eq!(watch.org, "example-org");
     assert_eq!(watch.project, "example-project");
     assert_eq!(watch.environment, None);
-    assert_eq!(watch.min_level, crate::sentry::SentryLevel::Error);
+    assert_eq!(watch.min_level, crate::events::sentry::SentryLevel::Error);
     assert_eq!(watch.poll_secs, 120);
     assert_eq!(watch.max_runs_per_hour, 6);
 
@@ -44,7 +44,7 @@ fn parses_sentry_watch_with_defaults() {
     assert_eq!(config.sentry.base_url, "https://de.sentry.io");
     let watch = &config.sentry.watch[0];
     assert_eq!(watch.environment.as_deref(), Some("production"));
-    assert_eq!(watch.min_level, crate::sentry::SentryLevel::Fatal);
+    assert_eq!(watch.min_level, crate::events::sentry::SentryLevel::Fatal);
 }
 
 #[test]

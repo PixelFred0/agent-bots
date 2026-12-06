@@ -17,8 +17,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use super::api::{MAX_RETRY_WAIT, SlackApi, retry_after};
 use super::handler::{Ignored, SeenEvents, SlackIntake, accept_event};
-use crate::config::SlackConfig;
-use crate::conversation::TurnItem;
+use crate::core::config::SlackConfig;
+use crate::core::conversation::TurnItem;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SocketMessage {

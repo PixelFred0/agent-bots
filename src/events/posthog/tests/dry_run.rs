@@ -83,7 +83,7 @@ async fn poll_posthog_once_does_not_migrate_an_older_store() {
         err,
         format!(
             "the state file has schema 3 while this build reads {}",
-            crate::store::SCHEMA_VERSION
+            crate::core::store::SCHEMA_VERSION
         )
     );
     let client = PosthogClient::new(FakeTransport::new(both(&[(ID_A, 100, 1)])), base());

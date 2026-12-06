@@ -6,9 +6,11 @@ use std::time::Duration;
 use anyhow::Context;
 use chrono::{NaiveDateTime, TimeDelta};
 
-use crate::conversation::{Route, project_name};
-use crate::executor::{Executor, Job};
-use crate::source::{self, Message, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL};
+use crate::core::conversation::{Route, project_name};
+use crate::core::proactive::{
+    self, Message, Outcome, Presence, ProactiveRunner, Rich, SILENCE_SENTINEL,
+};
+use crate::executors::{Executor, Job};
 
 use super::config::Schedule;
 
@@ -79,7 +81,7 @@ pub async fn check_in(
             .code(&project)
             .text(suffix)
     };
-    source::run_proactive_job(
+    proactive::run_proactive_job(
         &job,
         route.executor(),
         executor,

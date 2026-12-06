@@ -284,15 +284,15 @@ async fn check_in_and_event_runs_never_schedule() {
     // `run_proactive_job`, which never looks for a directive or a store.
     let executor = Scripted::new(vec![Ok("Found it.\nFOLLOW_UP_IN: 2h | look again")]);
     let job = discord::job_for(&enabled(), &enabled().discord.channels[0], "x", None);
-    let outcome = crate::source::run_proactive_job(
+    let outcome = crate::core::proactive::run_proactive_job(
         &job,
         ExecutorKind::T3,
         &executor,
-        &crate::source::Rich::new().text("🔔 header"),
-        &crate::source::Rich::new().text("⚠️ failed"),
+        &crate::core::proactive::Rich::new().text("🔔 header"),
+        &crate::core::proactive::Rich::new().text("⚠️ failed"),
     )
     .await;
-    let crate::source::Outcome::Report(message) = outcome else {
+    let crate::core::proactive::Outcome::Report(message) = outcome else {
         panic!("expected a report");
     };
     let message = message.text();

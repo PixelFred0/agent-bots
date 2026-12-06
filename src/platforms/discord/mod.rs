@@ -23,12 +23,12 @@ use async_trait::async_trait;
 
 use anyhow::Context as _;
 
-use crate::config::Config;
-use crate::conversation::{Batches, ConversationLocks, Platform};
+use crate::core::config::Config;
+use crate::core::conversation::{Batches, ConversationLocks, Platform};
+use crate::core::proactive::Source;
 use crate::core::secrets::SecretEnv;
-use crate::executor::Executors;
-use crate::source::Source;
-use crate::store::Store;
+use crate::core::store::Store;
+use crate::executors::Executors;
 use api::{KIND_LOOKUP_TIMEOUT, KIND_LOOKUPS_TIMEOUT, KindState, fetch_kinds, kind_dependent};
 use connection::{Event, Fatal, Gateway};
 use handler::{Discord, Handler};

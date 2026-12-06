@@ -14,11 +14,11 @@ use super::connection::MentionHandler;
 use super::render::{
     MESSAGE_LIMIT, answer_messages, escape, message_body, render_footer, render_status,
 };
-use crate::config::{ExecutorKind, SlackChannel, SlackConfig};
-use crate::conversation::{
+use crate::core::config::{ExecutorKind, SlackChannel, SlackConfig};
+use crate::core::conversation::{
     self, Conversations, Escaped, FooterView, Platform, StatusView, TurnItem, TurnNotes, TurnPolicy,
 };
-use crate::executor::Job;
+use crate::executors::Job;
 use crate::platforms::ChatPlatform;
 
 /// How many event ids are remembered to drop Slack's redeliveries.
@@ -339,8 +339,8 @@ mod intake {
     use serde_json::Value;
 
     use super::{Ignored, Mention, SeenEvents, first_delivery, mention_from};
-    use crate::config::SlackConfig;
-    use crate::conversation::{self, Admission, IntakeKey, TurnItem};
+    use crate::core::config::SlackConfig;
+    use crate::core::conversation::{self, Admission, IntakeKey, TurnItem};
 
     /// Slack's intake key ([`IntakeKey`]); the private field keeps every
     /// other module from making one.

@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::*;
-use crate::config::{Config, Destination, ExecutorKind};
-use crate::executor::{ProgressSender, RunOutput};
-use crate::poll::EventJob;
-use crate::store::Registration;
+use crate::core::config::{Config, Destination, ExecutorKind};
+use crate::core::poll::EventJob;
+use crate::core::store::Registration;
+use crate::executors::{ProgressSender, RunOutput};
 use crate::test_support::poll::RecordingPoster;
 
 const REGISTERED: u64 = 2002;

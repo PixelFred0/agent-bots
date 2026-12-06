@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 
 use super::StoredKey;
-use crate::config::Destination;
-use crate::source::Rich;
+use crate::core::config::Destination;
+use crate::core::proactive::Rich;
 
 /// One polling event source (GitHub, Sentry, PostHog).
 ///

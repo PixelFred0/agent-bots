@@ -16,12 +16,12 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
-use crate::config::ExecutorKind;
-use crate::conversation::Platform;
+use crate::core::config::ExecutorKind;
+use crate::core::conversation::Platform;
+use crate::core::proactive::SILENCE_SENTINEL;
+use crate::core::store::{Conversation, FollowUp, Store, valid_reference};
 use crate::core::untrusted;
-use crate::schedule::QuietHours;
-use crate::source::SILENCE_SENTINEL;
-use crate::store::{Conversation, FollowUp, Store, valid_reference};
+use crate::events::schedule::QuietHours;
 
 pub use firing::*;
 pub use plan::*;

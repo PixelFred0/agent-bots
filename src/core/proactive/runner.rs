@@ -9,9 +9,9 @@ use super::is_silent;
 use super::{
     Body, Message, Outcome, PostContext, ProactivePosting, ProactiveRunner, Rich, RunReport,
 };
-use crate::config::{Destination, ExecutorKind};
-use crate::executor::{Executor, Job, Progress};
-use crate::store::{Conversation, valid_reference};
+use crate::core::config::{Destination, ExecutorKind};
+use crate::core::store::{Conversation, valid_reference};
+use crate::executors::{Executor, Job, Progress};
 
 /// Runs one proactive job to its end and builds the message. Posting is the
 /// caller's job.

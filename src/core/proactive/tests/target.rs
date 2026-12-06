@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::core::proactive::{Outcome, Rich};
-use crate::store::{Registration, Store};
+use crate::core::store::{Registration, Store};
 
 const REGISTERED: u64 = 2002;
 
@@ -170,7 +170,7 @@ struct Unregistering<'a> {
 }
 
 #[async_trait]
-impl crate::poll::EventHandler<u64> for Unregistering<'_> {
+impl crate::core::poll::EventHandler<u64> for Unregistering<'_> {
     fn describe(&self, event: &u64) -> String {
         event.to_string()
     }
@@ -185,13 +185,13 @@ impl crate::poll::EventHandler<u64> for Unregistering<'_> {
         Rich::new()
     }
     async fn ready(&self) -> bool {
-        crate::poll::Recheck::still_valid(&self.recheck, &*self.route).await
+        crate::core::poll::Recheck::still_valid(&self.recheck, &*self.route).await
     }
 }
 
 #[tokio::test]
 async fn a_registration_removed_during_a_run_stops_the_rest_of_the_batch_unseen() {
-    use crate::poll::{RunBudget, WatchStore, act_on_events_at};
+    use crate::core::poll::{RunBudget, WatchStore, act_on_events_at};
     use crate::test_support::poll::RecordingPoster;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

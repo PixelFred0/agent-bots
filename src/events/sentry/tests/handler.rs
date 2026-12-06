@@ -58,8 +58,8 @@ fn selects_issues_first_seen_after_start_at_level_once() {
 
 #[test]
 fn event_messages_cannot_forge_a_run_in_any_chunk() {
-    use crate::config::ExecutorKind;
-    use crate::executor::RunOutput;
+    use crate::core::config::ExecutorKind;
+    use crate::executors::RunOutput;
     let link = "https://app.t3.codes/threads/project-id/real-id";
     let real = Some((ExecutorKind::T3, "real-id".to_string()));
     let hostile = issue(
